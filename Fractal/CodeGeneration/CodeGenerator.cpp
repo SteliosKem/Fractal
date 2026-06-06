@@ -648,6 +648,11 @@ namespace Fractal {
         m_result = resultSlot;
     }
 
+    void CodeGenerator::visit(IndexExpression& node) {
+        (void)node;
+        notImplemented("IndexExpression", {});
+    }
+
     // -- Instruction factories --------------------------------------------------
 
     InstructionPtr CodeGenerator::move(OperandPtr source, OperandPtr destination) {

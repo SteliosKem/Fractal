@@ -214,6 +214,24 @@ namespace Fractal {
 		Token operatorToken;
 	};
 
+	class IndexExpression : public Expression {
+	public:
+		IndexExpression(ExpressionPtr expr, Token bracketToken, ExpressionPtr index)
+			: expr{ std::move(expr) }, bracketToken{ std::move(bracketToken) }, index{ std::move(index) } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << "Index ";
+			expr->print();
+			std::cout << "[";
+			index->print();
+			std::cout << "]";
+		}
+	public:
+		ExpressionPtr expr;
+		Token bracketToken;
+		ExpressionPtr index;
+	};
+
 	class CastExpression : public Expression {
 	public:
 		CastExpression(ExpressionPtr expr, TypePtr target) : expr{ std::move(expr) }, target{ target } {}

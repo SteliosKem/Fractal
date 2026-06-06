@@ -44,6 +44,7 @@ namespace Fractal {
         void visit(CastExpression& node) override;
         void visit(DereferenceExpression& node) override;
         void visit(AddressOfExpression& node) override;
+        void visit(IndexExpression& node) override;
 
         // StatementVisitor — plain statements
         void visit(NullStatement& node) override;

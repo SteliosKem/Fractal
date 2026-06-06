@@ -38,6 +38,7 @@ class MemberAccess;
 class CastExpression;
 class DereferenceExpression;
 class AddressOfExpression;
+class IndexExpression;
 
 // Statements
 class NullStatement;
@@ -74,6 +75,7 @@ public:
     virtual void visit(CastExpression &) = 0;
     virtual void visit(DereferenceExpression &) = 0;
     virtual void visit(AddressOfExpression &) = 0;
+    virtual void visit(IndexExpression &) = 0;
 };
 
 class StatementVisitor {

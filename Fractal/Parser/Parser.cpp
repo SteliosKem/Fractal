@@ -9,6 +9,7 @@ namespace Fractal {
 uint8_t tokenBindingPower(const Token& token) {
     switch (token.type) {
         case DOT:
+        case LEFT_BRACKET:
         case ARROW:           return 110;
         case AT:
         case AMPERSAND:       return 100;
@@ -239,6 +240,11 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
             BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr right = parseExpression(bindingPower);
             return std::make_unique<MemberAccess>(std::move(left), token, std::move(right));
+        }
+        case LEFT_BRACKET: {
+            ExpressionPtr index = parseExpression();
+            consume(RIGHT_BRACKET, "Expected ']'");
+            return std::make_unique<IndexExpression>(std::move(left), token, std::move(index));
         }
         default:
             return nullptr;

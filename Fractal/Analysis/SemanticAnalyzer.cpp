@@ -6,6 +6,7 @@
 // bool down a deep call chain.
 
 #include "SemanticAnalyzer.h"
+#include "Parser/Nodes.h"
 
 namespace Fractal {
 
@@ -340,6 +341,12 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
     }
 }
 
+void SemanticAnalyzer::visit(IndexExpression& node) {
+    (void)node;
+    m_errorHandler->reportError({"Index expression is not yet supported in semantic analysis (array layouts are not implemented)", {}});
+    m_ok = false;
+}
+
 // -- Statements -------------------------------------------------------------
 
 void SemanticAnalyzer::visit(NullStatement& node) { (void)node; }
@@ -498,7 +505,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_ok = false;
         }
     }
-    
+
     if (node.isGlobal) {
         if (findNameGlobal(node.nameToken)) {
             m_errorHandler->reportError(
