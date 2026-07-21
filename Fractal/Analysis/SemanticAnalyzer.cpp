@@ -148,7 +148,7 @@ void SemanticAnalyzer::visit(ArrayList& node) {
         }
     }
 
-    node.expressionType = std::make_shared<ArrayType>(firstType);
+    node.expressionType = std::make_shared<ArrayType>(firstType, node.elements.size());
     node.elementType = firstType;
 }
 

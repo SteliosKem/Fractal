@@ -73,10 +73,17 @@ TypePtr Parser::parseType() {
             return std::make_shared<PointerType>(type);
         }
         case LEFT_BRACKET: {
+            size_t size = 0;
             advance();
             TypePtr type = parseType();
+            if (match(COMMA)) {
+                advance();
+                Token sizeToken = currentToken();
+                size = std::stoi(sizeToken.value);
+                advance();
+            }
             consume(RIGHT_BRACKET, "Expected ']'");
-            return std::make_shared<ArrayType>(type);
+            return std::make_shared<ArrayType>(type, size);
         }
         default: {
             if (!isTypeToken(currentToken())) {
@@ -242,6 +249,7 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
             return std::make_unique<MemberAccess>(std::move(left), token, std::move(right));
         }
         case LEFT_BRACKET: {
+            BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr index = parseExpression();
             consume(RIGHT_BRACKET, "Expected ']'");
             return std::make_unique<IndexExpression>(std::move(left), token, std::move(index));

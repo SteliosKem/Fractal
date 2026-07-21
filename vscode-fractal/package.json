@@ -1,0 +1,35 @@
+{
+  "name": "fractal-language",
+  "displayName": "Fractal Language",
+  "description": "Syntax highlighting for the Fractal programming language (.frc).",
+  "version": "0.1.0",
+  "publisher": "fractal",
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "fractal",
+        "aliases": [
+          "Fractal",
+          "fractal"
+        ],
+        "extensions": [
+          ".frc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "fractal",
+        "scopeName": "source.fractal",
+        "path": "./syntaxes/fractal.tmLanguage.json"
+      }
+    ]
+  }
+}

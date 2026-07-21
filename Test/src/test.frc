@@ -7,6 +7,17 @@ Program execution starts from the first statement outside of the definitions hea
 @external
 fn printf(fmt: str): i32;
 
+/*class MyClass {
+    public fn hello() {
+        let b: i32 = 2;
+        while b != 10 => {
+            b = b + 1;
+        }
+        return 4 + b;
+    }
+}*/
+
+@internal
 fn m(a: (str)): str {
     return @a;
 }

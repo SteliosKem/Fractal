@@ -125,14 +125,15 @@ namespace Fractal {
 
 	class ArrayType : public Type {
 	public:
-		ArrayType(TypePtr arrayType) : arrayType{ arrayType } {}
+		ArrayType(TypePtr arrayType, size_t size) : arrayType{ arrayType }, size{ size } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::Array; }
 		std::string typeName() const override {
-			return "[" + arrayType->typeName() + "]";
+			return "[" + arrayType->typeName() + ", " + std::to_string(size) + "]";
 		}
 	public:
 		TypePtr arrayType;
+		size_t size;
 	};
 
 	class EmptyType : public Type {
