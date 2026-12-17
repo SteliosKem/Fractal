@@ -136,3 +136,77 @@ natural next step for arrays.
 4. **Unsigned types** are treated as signed (`movsx`, `idiv`, signed `setcc`).
 5. **Not parsed yet:** `%`, bitwise `& | ^`, compound assignment, `true` / `false`.
 6. **Address-of** works only on named variables (`&x`), not on `&@p` or members.
+
+---
+
+# Changes: diagnostics and error handling
+
+Every message the compiler can produce was triggered with a small program
+(about 45 cases) and checked for where it points. A new test runs 30 of those
+programs and fails if any error is reported without a source location.
+
+**Tests: 86 → 98, all passing.**
+
+## 1. Missing or wrong locations
+
+| Message | Before | Now |
+|---|---|---|
+| "Expected expression" | Pointed at the token *after* the bad one (e.g. at `!` in `<!define>`). | Points at the bad token and names it: "Expected an expression, found ';'". |
+| Missing `}` before `<!define>` | "Expected expression" on the `<!define>` line. | "Expected '}' to close the block opened on line 2, found '<!define>'". |
+| Missing `;` | Pointed at the start of the next token, often on the next line. | Points just after the previous token (like clang). |
+| Errors at end of file | Printed an empty source line with `N:0:`. | Prints "(end of file)". |
+| `fn` / `class` outside `<define>` | "Expected expression", then follow-up errors from the body. | "'fn' definitions must be inside <define> ... <!define>"; the body is skipped. |
+| Wrong argument type | Pointed at the function name. | Points at the argument: "Argument 1 of 'f' must be 'i32', got 'str'". |
+| Wrong initializer type | "Initializer Expression does not match the variable's type" at the name. | "Cannot initialize 'x' of type 'i32' with a value of type 'str'" at the value. |
+| Wrong return type | Pointed at `return`. | Points at the returned value. |
+| Assigning to a non-variable | Pointed at `=`. | Points at the left side, with a message explaining what can be assigned. |
+| Non-constant global initializer | Pointed at the name. | Points at the initializer. |
+| Statements outside `<define>` (warning) | No location. | Points at the first such statement. |
+| Array literals in codegen ("not implemented") | No location. | Points at the `[` (new `ArrayList::position`). |
+| Missing source file | "No valid file specified." | "Source file '<path>' does not exist". |
+
+## 2. Underline ranges
+
+Token positions are now half-open ranges `[startIndex, endIndex)`
+everywhere, so the `^~~~` underline covers exactly the token:
+
+- Numbers and strings were underlined one character short (the closing
+  quote was never included).
+- Single-character tokens had an empty range.
+- Escape-sequence errors underline `\q`; an unterminated string underlines
+  the whole literal.
+- Expression statements and array elements end at their last token, not
+  the following `;` / `,`.
+
+## 3. Error handling
+
+| Change | Detail |
+|---|---|
+| The analyzer keeps going after an error. | Recovery happens per top-level definition: a file with three broken functions reports three errors instead of one. A global with a bad initializer is still declared (when its type is written), so functions using it do not produce follow-up "Undefined name" errors. |
+| The lexer keeps going after an error. | All unknown characters are reported in one run (the lexer now skips the bad character instead of stopping). |
+| The parser reports fewer follow-up errors. | An unknown decorator no longer cascades; the parser reports it and keeps parsing the definition it decorates. A decorator with no definition after it is an error instead of a null node. |
+| Output format | Locations are printed as `file:line:column` with a 1-based column, so terminals and editors can jump to them. |
+| Summary line | "2 errors and 1 warning generated." Warnings are now also shown when the build succeeds. |
+| stderr | Diagnostics go to stderr. ANSI colors are used only when stderr is a terminal. |
+| No crashes while printing | Highlight ranges are clamped to the source line (they could previously underflow and throw from `substr`). |
+| `build_config.json` | Malformed JSON or a missing key used to crash with an uncaught exception. It now prints the problem and the expected keys. |
+| Type names in messages | Use the source syntax: `str`, `char`, `null` (were `String`, `Char`, `Null`). |
+| Clearer wording | e.g. "'x' is not a function", "'f' expects 1 argument, but got 2", "Can only take the address of a variable", "Unknown decorator '@foo' (expected @external or @internal)", "Class members must start with 'public' or 'private'". Fixed the "Unkown" typo. |
+
+New API: `ErrorHandler::outputSummary()`, `errors()`, `clearErrors()` (was
+declared but never defined); `Parser::previous()`, `Parser::atDefineEnd()`.
+
+## 4. Files changed
+
+`Fractal/Error/Error.{h,cpp}`, `Fractal/Lexer/Lexer.cpp`,
+`Fractal/Parser/{Parser.h,Parser.cpp,Nodes.h}`,
+`Fractal/Analysis/SemanticAnalyzer.cpp`,
+`Fractal/CodeGeneration/CodeGenerator.cpp`, `Fractal/Sequence/Sequence.cpp`,
+`Fractal/Types/Type.h`, `Tests/test_{lexer,parser,analyzer}.cpp`.
+
+## 5. Still without a location (by design)
+
+- "Internal error: instruction legalization did not converge": a compiler
+  bug, not tied to user code.
+- Build-system errors (missing `build_config.json`, failed `nasm` / `gcc`
+  commands): not about a source position.

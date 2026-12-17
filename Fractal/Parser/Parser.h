@@ -28,6 +28,10 @@ namespace Fractal {
 		// Updates the index and current token
 		void advance();
 		const Token& peek(uint32_t depth = 1) const;
+		// The token before the current one (the last token consumed).
+		const Token& previous() const;
+		// True at a `<!define>` marker.
+		bool atDefineEnd() const;
 
 		// Return if current token is of the given type
 		bool match(TokenType type);
@@ -60,7 +64,7 @@ namespace Fractal {
 		ExpressionPtr expressionDereference(const Token& token);
 		ExpressionPtr expressionAddressOf(const Token& token);
 		bool parseInteger(const Token& token, int64_t& out);
-		ExpressionPtr expressionArray();
+		ExpressionPtr expressionArray(const Token& token);
 
 		// -- STATEMENTS --
 

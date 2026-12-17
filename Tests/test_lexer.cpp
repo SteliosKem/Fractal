@@ -213,3 +213,37 @@ TEST_CASE("lexer: typed keywords (i32, f64, bool) become KEY_* tokens") {
     CHECK_EQ((int)tokens[4].type, (int)Fractal::KEY_BOOL);
     CHECK_EQ((int)tokens[5].type, (int)Fractal::KEY_NULL);
 }
+
+// -- Token ranges and lexer error recovery ---------------------------------
+
+// Token positions are half-open ranges [startIndex, endIndex), so the
+// diagnostic underline covers exactly the token.
+TEST_CASE("lexer: token ranges cover the whole token") {
+    bool err;
+    auto tokens = lex("abc 42 \"hi\" ( ==", err, "ranges");
+    CHECK(!err);
+    REQUIRE(tokens.size() >= 5);
+    CHECK_EQ(tokens[0].position.endIndex - tokens[0].position.startIndex, uint32_t{3}); // abc
+    CHECK_EQ(tokens[1].position.endIndex - tokens[1].position.startIndex, uint32_t{2}); // 42
+    CHECK_EQ(tokens[2].position.endIndex - tokens[2].position.startIndex, uint32_t{4}); // "hi"
+    CHECK_EQ(tokens[3].position.endIndex - tokens[3].position.startIndex, uint32_t{1}); // (
+    CHECK_EQ(tokens[4].position.endIndex - tokens[4].position.startIndex, uint32_t{2}); // ==
+}
+
+TEST_CASE("lexer: every unknown character is reported, not just the first") {
+    Fractal::ErrorHandler eh;
+    Fractal::Lexer lexer(&eh);
+    auto path = writeSource("1 $ 2 # 3", "multi_unknown");
+    CHECK(!lexer.analyze(path));
+    CHECK_EQ(eh.errorCount(), size_t{2});
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("lexer: missing source file names the path") {
+    Fractal::ErrorHandler eh;
+    Fractal::Lexer lexer(&eh);
+    CHECK(!lexer.analyze("/definitely/not/here.frc"));
+    REQUIRE_EQ(eh.errorCount(), size_t{1});
+    CHECK(eh.errors()[0].message.find("/definitely/not/here.frc") != std::string::npos);
+}

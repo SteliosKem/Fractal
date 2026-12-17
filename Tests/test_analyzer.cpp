@@ -300,3 +300,84 @@ TEST_CASE("analyzer: statements outside <define> produce a warning") {
     CHECK(r->analyzeOk);
     CHECK(r->eh.warningCount() > 0);
 }
+
+// -- Diagnostics: locations and recovery -----------------------------------
+
+// Every diagnostic produced for a source file must point into that file.
+// Each program below triggers a different error message.
+TEST_CASE("analyzer: every error from a source file has a location") {
+    const char *programs[] = {
+        "fn main(): i32 { let a = [1, \"x\"]; return 0; }",
+        "fn main(): i32 { let s: str = \"a\"; return s * 2; }",
+        "fn main(): i32 { let s: str = \"a\"; let t: str = -s; return 0; }",
+        "fn main(): i32 { return missing + 1; }",
+        "fn main(): i32 { let x: i32 = 1; return x(); }",
+        "fn f(a: i32): i32 { return a; } fn main(): i32 { return f(1, 2); }",
+        "fn f(a: i32): i32 { return a; } fn main(): i32 { return f(\"s\"); }",
+        "fn main(): i32 { 1 = 2; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; x = \"s\"; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; x.y = 1; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; return @x; }",
+        "fn main(): i32 { let p: (i32) = &(1 + 2); return 0; }",
+        "fn main(): i32 { let x: i32 = 0; return x[0]; }",
+        "fn main(): i32 { break; return 0; }",
+        "fn main(): i32 { return \"s\"; }",
+        "fn f(a: i32, a: i32): i32 { return a; } fn main(): i32 { return 0; }",
+        "fn f(): i32 { return 1; } fn f(): i32 { return 2; } fn main(): i32 { return 0; }",
+        "fn main(): i32 { let x: i32 = \"s\"; return 0; }",
+        "fn main(): i32 { let x: i32 = 1; let x: i32 = 2; return 0; }",
+        "let g: i32 = 1; let g: i32 = 2; fn main(): i32 { return 0; }",
+        "fn main(): i32 { while \"s\" => { } return 0; }",
+        "fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; if p == 1 => return 1; return 0; }",
+        "fn main(): i32 { const x: i32 = 1; x = 2; return x; }",
+        "fn f(): i32 { } fn main(): i32 { return 0; }",
+        "fn main(): i32 { let x: Foo; return 0; }",
+        "fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q = p * 2; return 0; }",
+        "fn f(): i32 { return 1; } let g: i32 = f(); fn main(): i32 { return g; }",
+        "fn main(): i32 { let x; return 0; }",
+        "fn main(): i32 { if 1 return 1; return 0; }",
+        "fn main(): i32 { return 1.2.3; }",
+    };
+    int index = 0;
+    for (const char *program : programs) {
+        auto r = analyze(std::string("<define> ") + program + " <!define>",
+                         "located_" + std::to_string(index++));
+        CHECK(r->eh.hasErrors());
+        for (const auto &error : r->eh.errors()) {
+            if (error.position.sourceFilePath.empty())
+                std::cerr << "    no location: " << error.message << "\n";
+            CHECK(!error.position.sourceFilePath.empty());
+            CHECK(error.position.line > 0);
+        }
+    }
+}
+
+TEST_CASE("analyzer: keeps going after an error and reports each broken function") {
+    auto r = analyze(
+        "<define>\n"
+        "let g: i32 = \"bad\";\n"
+        "fn a(): i32 { return missing; }\n"
+        "fn b(): i32 { return g + \"s\"; }\n"
+        "fn main(): i32 { let x: i32 = 1; return x; }\n"
+        "<!define>",
+        "recover_multi");
+    CHECK(!r->analyzeOk);
+    // One error per broken definition; using the broken global `g` in b()
+    // must not add an "Undefined name 'g'" follow-up error.
+    CHECK_EQ(r->eh.errorCount(), size_t{3});
+}
+
+TEST_CASE("analyzer: argument type error points at the argument") {
+    std::string src = "<define> fn f(a: i32): i32 { return a; } "
+                      "fn main(): i32 { return f(\"s\"); } <!define>";
+    auto r = analyze(src, "arg_pos");
+    REQUIRE_EQ(r->eh.errorCount(), size_t{1});
+    CHECK_EQ(r->eh.errors()[0].position.startIndex, (uint32_t)src.find("\"s\""));
+}
+
+TEST_CASE("analyzer: type names in messages match the source syntax") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = \"s\"; return 0; } <!define>",
+                     "type_names");
+    REQUIRE_EQ(r->eh.errorCount(), size_t{1});
+    CHECK(r->eh.errors()[0].message.find("'str'") != std::string::npos);
+}

@@ -43,7 +43,7 @@ namespace Fractal {
 	inline std::string getBasicType(BasicType type) {
 		switch (type)
 		{
-		case BasicType::Null: return "Null";
+		case BasicType::Null: return "null";
 		case BasicType::I8: return "i8";
 		case BasicType::I16: return "i16";
 		case BasicType::I32: return "i32";
@@ -54,8 +54,8 @@ namespace Fractal {
 		case BasicType::U64: return "u64";
 		case BasicType::F32: return "f32";
 		case BasicType::F64: return "f64";
-		case BasicType::String: return "String";
-		case BasicType::Character: return "Char";
+		case BasicType::String: return "str";
+		case BasicType::Character: return "char";
 		default:
 			return "";
 		}

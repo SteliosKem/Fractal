@@ -118,7 +118,8 @@ namespace Fractal {
 
 	class ArrayList : public Expression {
 	public:
-		ArrayList(std::vector<ArrayElement> elements) : elements{ std::move(elements) } {}
+		ArrayList(std::vector<ArrayElement> elements, const Position& position = {})
+			: elements{ std::move(elements) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Array [";
@@ -131,6 +132,7 @@ namespace Fractal {
 	public:
 		std::vector<ArrayElement> elements;
 		TypePtr elementType{ nullptr };
+		Position position; // the opening '['
 	};
 
 	class UnaryOperation : public Expression {

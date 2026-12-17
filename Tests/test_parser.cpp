@@ -34,6 +34,7 @@ struct ParseResult {
     bool ok;
     Fractal::ProgramFile program;
     size_t errorCount;
+    std::vector<Fractal::Error> errors;
 };
 
 ParseResult parse(const std::string &source, const std::string &name = "anon") {
@@ -41,7 +42,7 @@ ParseResult parse(const std::string &source, const std::string &name = "anon") {
     auto tokens = lexSource(source, name, eh);
     Fractal::Parser parser(&eh);
     bool ok = parser.parse(tokens);
-    return ParseResult{ok, std::move(parser.program()), eh.errorCount()};
+    return ParseResult{ok, std::move(parser.program()), eh.errorCount(), eh.errors()};
 }
 
 // Test-only cast helper: with unique_ptr AST nodes we can no longer use
@@ -181,4 +182,41 @@ TEST_CASE("parser: array size must be an integer") {
     auto r = parse("<define> fn main(): i32 { let a: [i32, x]; return 0; } <!define>",
                    "array_size");
     CHECK(!r.ok);
+}
+
+// -- Diagnostics: messages and locations -----------------------------------
+
+TEST_CASE("parser: 'expected an expression' points at the offending token") {
+    std::string src = "<define> fn main(): i32 { return 1 + ; } <!define>";
+    auto r = parse(src, "expr_pos");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("found ';'") != std::string::npos);
+    CHECK_EQ(r.errors[0].position.startIndex, (uint32_t)src.find(';'));
+}
+
+TEST_CASE("parser: missing '}' is reported as such, once") {
+    auto r = parse("<define>\nfn main(): i32 {\n    return 0;\n<!define>", "missing_brace");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("to close the block opened on line 2") != std::string::npos);
+    CHECK(r.errors[0].message.find("'<!define>'") != std::string::npos);
+}
+
+TEST_CASE("parser: missing ';' points just after the previous token") {
+    std::string src = "<define>\nfn main(): i32 {\n    let x: i32 = 1\n    return x;\n}\n<!define>";
+    auto r = parse(src, "missing_semi_pos");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK_EQ(r.errors[0].position.line, uint32_t{3});
+    CHECK_EQ(r.errors[0].position.startIndex, (uint32_t)(src.find("= 1") + 3));
+}
+
+TEST_CASE("parser: a definition outside <define> gives one clear error") {
+    auto r = parse("fn main(): i32 { return 0; }", "fn_outside");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("must be inside <define>") != std::string::npos);
+}
+
+TEST_CASE("parser: unknown decorator does not cascade") {
+    auto r = parse("<define> @foo fn f(): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
+                   "bad_decorator");
+    CHECK_EQ(r.errors.size(), size_t{1});
 }

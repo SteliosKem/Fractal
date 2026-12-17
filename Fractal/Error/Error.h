@@ -44,9 +44,12 @@ namespace Fractal {
 		void reportWarning(const Error& error);
 		void outputErrors() const;
 		void outputWarnings() const;
+		// Prints "N errors and M warnings generated." (nothing if both are 0).
+		void outputSummary() const;
 		bool hasErrors() const;
 		size_t errorCount() const { return m_errorList.size(); }
 		size_t warningCount() const { return m_warningList.size(); }
+		const std::vector<Error>& errors() const { return m_errorList; }
 		void clearErrors();
 	private:
 		void print(const Error& error, ErrorType type) const;

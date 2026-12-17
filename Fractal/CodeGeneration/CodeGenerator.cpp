@@ -354,8 +354,7 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(ArrayList& node) {
-        (void)node;
-        notImplemented("ArrayList", {});
+        notImplemented("ArrayList", node.position);
     }
 
     OperandPtr CodeGenerator::lookupVariable(const std::string& name) {

@@ -43,6 +43,7 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<StringLiteral*>(e)) return n->position;
     if (auto* n = dynamic_cast<CharacterLiteral*>(e)) return n->position;
     if (auto* n = dynamic_cast<NullPointer*>(e)) return n->position;
+    if (auto* n = dynamic_cast<ArrayList*>(e)) return n->position;
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
@@ -98,6 +99,22 @@ static bool alwaysReturns(Statement* s) {
     // `loop` never falls through unless something breaks out of it.
     if (auto* l = dynamic_cast<LoopStatement*>(s)) return !containsBreak(l->loopBody.get());
     return false;
+}
+
+// Best-effort source position of a statement, for diagnostics.
+static Position statementPosition(Statement* s) {
+    if (auto* n = dynamic_cast<VariableDefinition*>(s)) return n->nameToken.position;
+    if (auto* n = dynamic_cast<FunctionDefinition*>(s)) return n->nameToken.position;
+    if (auto* n = dynamic_cast<ExpressionStatement*>(s)) return n->expressionPos;
+    if (auto* n = dynamic_cast<ReturnStatement*>(s)) return n->token.position;
+    if (auto* n = dynamic_cast<BreakStatement*>(s)) return n->token.position;
+    if (auto* n = dynamic_cast<ContinueStatement*>(s)) return n->token.position;
+    if (auto* n = dynamic_cast<IfStatement*>(s)) return exprPosition(n->condition.get());
+    if (auto* n = dynamic_cast<WhileStatement*>(s)) return exprPosition(n->condition.get());
+    if (auto* n = dynamic_cast<LoopStatement*>(s)) return statementPosition(n->loopBody.get());
+    if (auto* n = dynamic_cast<CompoundStatement*>(s))
+        return n->statements.empty() ? Position{} : statementPosition(n->statements.front().get());
+    return {};
 }
 
 // Size in bytes of the value a pointer of type `pointerType` points at.
@@ -209,30 +226,44 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
 
     // Pass 1: declare class names, then every function signature, so bodies
     // can refer to functions and types defined later in the file.
+    //
+    // Error recovery: m_ok short-circuits only the definition (or top-level
+    // statement) being analyzed. It is reset before the next one, so a single
+    // run reports one error per broken function instead of stopping at the
+    // first. `failed` remembers whether anything went wrong.
+    bool failed = false;
     for (auto& definition : m_program->definitions) declareTypes(definition.get());
     for (auto& definition : m_program->definitions) {
+        m_ok = true;
         declareFunctions(definition.get());
-        if (!m_ok) return false;
+        failed |= !m_ok;
     }
 
     // Pass 2: analyze bodies and globals in source order.
     for (auto& definition : m_program->definitions) {
+        m_ok = true;
+        m_localStack.clear();
+        m_loopStack.clear();
+        m_currentFunction = nullptr;
         analyzeDef(definition);
-        if (!m_ok) return false;
+        failed |= !m_ok;
     }
 
     if (!m_program->statements.empty())
         m_errorHandler->reportWarning(
             {"Statements outside <define> are checked but not compiled; "
-             "put executable code inside fn main()", {}});
+             "put executable code inside fn main()",
+             statementPosition(m_program->statements.front().get())});
 
     pushScope();
     for (auto& statement : m_program->statements) {
+        m_ok = true;
         analyze(statement);
-        if (!m_ok) return false;
+        failed |= !m_ok;
     }
     popScope();
 
+    m_ok = !failed;
     return m_ok;
 }
 
@@ -444,17 +475,21 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
     ArgumentList& argList = call.argumentList;
     if (paramList.size() != argList.size()) {
         m_errorHandler->reportError(
-            {"Expected " + std::to_string(paramList.size()) + " arguments in '"
-                 + call.funcToken.value + "' call, but got " + std::to_string(argList.size()),
+            {"'" + call.funcToken.value + "' expects " + std::to_string(paramList.size())
+                 + (paramList.size() == 1 ? " argument" : " arguments") + ", but got "
+                 + std::to_string(argList.size()),
              call.funcToken.position});
         return false;
     }
     for (size_t i = 0; i < paramList.size(); i++) {
+        // Report at the offending argument, before tryCast wraps it.
+        Position argPos = exprPosition(argList[i]->expression.get());
         if (!tryCast(&argList[i]->expression, paramList[i])) {
             m_errorHandler->reportError(
-                {"Expected argument type '" + paramList[i]->typeName() + "', got '"
+                {"Argument " + std::to_string(i + 1) + " of '" + call.funcToken.value
+                     + "' must be '" + paramList[i]->typeName() + "', got '"
                      + argList[i]->expression->expressionType->typeName() + "'",
-                 call.funcToken.position});
+                 argPos});
             return false;
         }
     }
@@ -469,7 +504,7 @@ void SemanticAnalyzer::visit(Call& node) {
         SymbolEntry& symbol = m_localStack[index][node.funcToken.value];
         if (symbol.type->typeInfo() != TypeInfo::Function) {
             m_errorHandler->reportError(
-                {"Cannot call non-function names", node.funcToken.position});
+                {"'" + node.funcToken.value + "' is not a function", node.funcToken.position});
             m_ok = false;
             return;
         }
@@ -485,7 +520,7 @@ void SemanticAnalyzer::visit(Call& node) {
         SymbolEntry& symbol = m_globalTable[node.funcToken.value];
         if (symbol.type->typeInfo() != TypeInfo::Function) {
             m_errorHandler->reportError(
-                {"Cannot call non-function names", node.funcToken.position});
+                {"'" + node.funcToken.value + "' is not a function", node.funcToken.position});
             m_ok = false;
             return;
         }
@@ -507,7 +542,9 @@ void SemanticAnalyzer::visit(Assignment& node) {
     // Only lvalues are assignable, and a call's result is a temporary.
     if (!isLvalue(node.left.get()) || dynamic_cast<Call*>(node.left.get())) {
         m_errorHandler->reportError(
-            {"Cannot assign to non-lvalues", node.operatorToken.position});
+            {"Cannot assign to this expression; only variables and dereferenced pointers "
+             "can be assigned",
+             exprPosition(node.left.get())});
         m_ok = false;
         return;
     }
@@ -593,7 +630,8 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
 
     node.expressionType = std::make_shared<PointerType>(node.expr->expressionType);
     if (!isAddressable(node.expr.get())) {
-        m_errorHandler->reportError({"Cannot get address of a non-lvalue", node.position});
+        m_errorHandler->reportError(
+            {"Can only take the address of a variable", exprPosition(node.expr.get())});
         m_ok = false;
     }
 }
@@ -688,12 +726,13 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
     analyze(node.expression);
     if (!m_ok) return;
 
+    Position valuePos = exprPosition(node.expression.get());
     if (!tryCast(&node.expression, m_currentFunction->returnType)) {
         m_errorHandler->reportError(
             {"Cannot return type '" + node.expression->expressionType->typeName()
                  + "' from a function which returns type '"
                  + m_currentFunction->returnType->typeName() + "'",
-             node.token.position});
+             valuePos.sourceFilePath.empty() ? node.token.position : valuePos});
         m_ok = false;
     }
 }
@@ -785,15 +824,33 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             && std::static_pointer_cast<const FundamentalType>(node.variableType)->type
                    == BasicType::None) {
             node.variableType = node.initializer->expressionType;
-        } else if (!tryCast(&node.initializer, node.variableType)) {
-            m_errorHandler->reportError(
-                {"Initializer Expression does not match the variable's type",
-                 node.nameToken.position});
-            m_ok = false;
+        } else {
+            Position initPos = exprPosition(node.initializer.get());
+            if (!tryCast(&node.initializer, node.variableType)) {
+                m_errorHandler->reportError(
+                    {"Cannot initialize '" + node.nameToken.value + "' of type '"
+                         + node.variableType->typeName() + "' with a value of type '"
+                         + node.initializer->expressionType->typeName() + "'",
+                     initPos.sourceFilePath.empty() ? node.nameToken.position : initPos});
+                m_ok = false;
+            }
         }
     }
 
-    if (!m_ok) return;
+    // A global whose initializer is wrong is still declared when its type is
+    // known, so functions using it do not report follow-up "Undefined name"
+    // errors (the analyzer keeps going after errors, see analyze()).
+    auto declareBrokenGlobal = [&]() {
+        if (node.isGlobal && !findNameGlobal(node.nameToken)
+            && !isFundamental(node.variableType, BasicType::None))
+            m_globalTable[node.nameToken.value] =
+                SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
+    };
+
+    if (!m_ok) {
+        declareBrokenGlobal();
+        return;
+    }
 
     if (node.isGlobal) {
         // Globals live in the data section, so their value must be known now.
@@ -801,8 +858,9 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_errorHandler->reportError(
                 {"Global variable '" + node.nameToken.value
                      + "' must be initialized with an integer constant",
-                 node.nameToken.position});
+                 exprPosition(node.initializer.get())});
             m_ok = false;
+            declareBrokenGlobal();
             return;
         }
         if (findNameGlobal(node.nameToken)) {

@@ -75,14 +75,40 @@ void Parser::synchronize() {
     m_panicMode = false;
 }
 
+// Describes a token for error messages: "'}'", "'x'" or "end of file".
+static std::string describe(const Token& token) {
+    if (token.type == SPECIAL_EOF) return "end of file";
+    return "'" + token.value + "'";
+}
+
 void Parser::consume(TokenType type, const std::string& errorMessage) {
-    if (currentToken().type == type)
+    // Name the define markers as a whole rather than as their first '<'.
+    auto found = [&]() {
+        if (atDefineEnd()) return std::string("'<!define>'");
+        return describe(currentToken());
+    };
+    if (currentToken().type == type) {
         advance();
-    else
-        reportError({ errorMessage, currentToken().position });
+    } else if (type == SEMICOLON && m_currentIndex > 0) {
+        // A missing ';' belongs right after the previous token, not at the
+        // start of whatever follows (often on the next line).
+        Position after = previous().position;
+        after.startIndex = after.endIndex;
+        reportError({ errorMessage + ", found " + found(), after });
+    } else {
+        reportError({ errorMessage + ", found " + found(), currentToken().position });
+    }
 }
 
 bool Parser::match(TokenType type) { return currentToken().type == type; }
+
+const Token& Parser::previous() const {
+    return m_tokenList[m_currentIndex > 0 ? m_currentIndex - 1 : 0];
+}
+
+bool Parser::atDefineEnd() const {
+    return currentToken().type == LESS && peek().type == BANG && peek(2).value == "define";
+}
 const Token& Parser::currentToken() const { return *m_currentToken; }
 
 const Token& Parser::peek(uint32_t depth) const {
@@ -161,13 +187,14 @@ ExpressionPtr Parser::nud(const Token& token) {
         case IDENTIFIER:
             return expressionIdentifier(token);
         case LEFT_BRACKET:
-            return expressionArray();
+            return expressionArray(token);
         case AT:
             return expressionDereference(token);
         case AMPERSAND:
             return expressionAddressOf(token);
         default:
-            reportError({ "Expected expression ", currentToken().position });
+            // `token` was already consumed: report at it, not at the next one.
+            reportError({ "Expected an expression, found " + describe(token), token.position });
             return nullptr;
     }
 }
@@ -233,7 +260,8 @@ ExpressionPtr Parser::expressionGroup(const Token& token) {
     (void)token;
     ExpressionPtr expression = parseExpression();
     if (currentToken().type != RIGHT_PARENTHESIS) {
-        reportError({ "Expected ')'", currentToken().position });
+        reportError({ "Expected ')' to close '(', found " + describe(currentToken()),
+                      currentToken().position });
         return nullptr;
     }
     // Skip ')'
@@ -263,20 +291,21 @@ ExpressionPtr Parser::expressionCall(const Token& token) {
     return std::make_unique<Call>(token, std::move(argList));
 }
 
-ExpressionPtr Parser::expressionArray() {
+ExpressionPtr Parser::expressionArray(const Token& token) {
     std::vector<ArrayElement> expressions;
     while (!match(RIGHT_BRACKET) && !match(SPECIAL_EOF)) {
         Position first = currentToken().position;
         ExpressionPtr expr = parseExpression();
+        // The element spans from its first token to the end of its last one.
         Position second = first;
-        second.endIndex = currentToken().position.endIndex;
+        second.endIndex = previous().position.endIndex;
         expressions.push_back(ArrayElement{ std::move(expr), second });
         if (match(COMMA)) advance();
         else if (!match(RIGHT_BRACKET)) break;
     }
 
-    consume(RIGHT_BRACKET, "Expected ']'");
-    return std::make_unique<ArrayList>(std::move(expressions));
+    consume(RIGHT_BRACKET, "Expected ']' to close the array");
+    return std::make_unique<ArrayList>(std::move(expressions), token.position);
 }
 
 ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
@@ -338,6 +367,16 @@ StatementPtr Parser::parseStatement() {
         case CONST:
             // Local variable definition
             return definitionVariable(false);
+        case FUNCTION:
+        case CLASS: {
+            Token token = currentToken();
+            reportError({ "'" + token.value + "' definitions must be inside <define> ... <!define>",
+                          token.position });
+            // Parse and drop the whole definition so its body does not
+            // produce follow-up errors.
+            parseDefinition();
+            return std::make_unique<NullStatement>();
+        }
         default: break;
     }
     return statementExpression();
@@ -359,23 +398,26 @@ StatementPtr Parser::statementReturn() {
 StatementPtr Parser::statementExpression() {
     Position pos = currentToken().position;
     ExpressionPtr expression = parseExpression();
-    pos.endIndex = currentToken().position.endIndex;
+    pos.endIndex = previous().position.endIndex;
     CONSUME_SEMICOLON();
     return std::make_unique<ExpressionStatement>(std::move(expression), pos);
 }
 
 StatementPtr Parser::statementCompound() {
     // Skip '{'
+    uint32_t openLine = currentToken().position.line;
     advance();
 
     StatementList statements;
 
-    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
+    // Stop at `<!define>` too: a missing '}' should be reported there, not
+    // as a confusing "expected an expression" on the define marker.
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atDefineEnd()) {
         statements.push_back(parseStatement());
         if (m_panicMode) synchronize();
     }
 
-    consume(RIGHT_BRACE, "Expected '}'");
+    consume(RIGHT_BRACE, "Expected '}' to close the block opened on line " + std::to_string(openLine));
     return std::make_unique<CompoundStatement>(std::move(statements));
 }
 
@@ -458,11 +500,20 @@ DefinitionPtr Parser::parseDecoratedDefinition() {
     if (currentToken().value == "internal") decorator = Decorator::Internal;
     else if (currentToken().value == "external") decorator = Decorator::External;
     else {
-        reportError({ "Unknown decorator", currentToken().position });
-        return nullptr;
+        // Report it, then keep parsing the definition it decorates.
+        reportError({ "Unknown decorator '@" + currentToken().value
+                          + "' (expected @external or @internal)",
+                      currentToken().position });
     }
     advance();
-    return std::make_unique<DecoratedDefinition>(decorator, parseDefinition());
+    Token defToken = currentToken();
+    DefinitionPtr definition = parseDefinition();
+    if (!definition) {
+        reportError({ "Expected a definition after the decorator, found " + describe(defToken),
+                      defToken.position });
+        return nullptr;
+    }
+    return std::make_unique<DecoratedDefinition>(decorator, std::move(definition));
 }
 
 DefinitionPtr Parser::definitionFunction() {
@@ -550,7 +601,9 @@ DefinitionPtr Parser::definitionClass() {
             if (def == nullptr) break;
             classMembers.push_back({ std::move(def), ClassDecoration::Private });
         } else {
-            reportError({ "Expected member definition", currentToken().position });
+            reportError({ "Class members must start with 'public' or 'private', found "
+                              + describe(currentToken()),
+                          currentToken().position });
             advance();
         }
     }

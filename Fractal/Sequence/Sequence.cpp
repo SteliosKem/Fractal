@@ -87,6 +87,15 @@ static bool parseArchitecture(const std::string &arch, Platform &platform) {
 // Runs the compiler pipeline on a single source file and writes <stem>.asm,
 // <stem>.o, and the final native executable into outDir. The stem is the
 // source file's name without extension.
+// Prints every warning and error collected so far, then a one-line summary.
+// Returns false so failure paths can `return reportDiagnostics(eh);`.
+static bool reportDiagnostics(const ErrorHandler &errorHandler) {
+    errorHandler.outputWarnings();
+    errorHandler.outputErrors();
+    errorHandler.outputSummary();
+    return !errorHandler.hasErrors();
+}
+
 static bool compilePipeline(const std::filesystem::path &sourceFile,
                             const std::filesystem::path &outDir,
                             Platform platform,
@@ -98,35 +107,27 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     CodeGenerator codeGenerator(&errorHandler);
     IntelCodeEmission emitter{};
 
-    if (!lexer.analyze(sourceFile)) {
-        errorHandler.outputErrors();
-        return false;
-    }
+    if (!lexer.analyze(sourceFile))
+        return reportDiagnostics(errorHandler);
     if (options.verbose) lexer.print();
 
-    if (!parser.parse(lexer.getTokenList())) {
-        errorHandler.outputErrors();
-        return false;
-    }
+    if (!parser.parse(lexer.getTokenList()))
+        return reportDiagnostics(errorHandler);
     if (options.verbose) {
         for (auto &definition : parser.definitions()) definition->print();
         for (auto &statement : parser.statements()) statement->print();
     }
 
-    if (!semanticAnalyzer.analyze(&parser.program())) {
-        errorHandler.outputWarnings();
-        errorHandler.outputErrors();
-        return false;
-    }
-    errorHandler.outputWarnings();
+    if (!semanticAnalyzer.analyze(&parser.program()))
+        return reportDiagnostics(errorHandler);
 
     const auto &instructions = codeGenerator.generate(parser.program(), platform);
     // Unsupported features report errors during codegen; never assemble the
     // incomplete output.
-    if (errorHandler.hasErrors()) {
-        errorHandler.outputErrors();
-        return false;
-    }
+    if (errorHandler.hasErrors())
+        return reportDiagnostics(errorHandler);
+    // Success: still show any warnings.
+    reportDiagnostics(errorHandler);
     if (options.verbose) {
         std::cout << "Analysis Completed\n";
         for (const auto& instruction : instructions) instruction->print();
@@ -171,8 +172,15 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
     }
 
     Project project{};
-    json doc = json::parse(readFile(projectDir / "build_config.json"));
-    doc.get_to(project);
+    try {
+        json doc = json::parse(readFile(projectDir / "build_config.json"));
+        doc.get_to(project);
+    } catch (const json::exception &e) {
+        // Malformed JSON or a missing key used to crash the compiler.
+        std::cerr << "Error: invalid build_config.json: " << e.what() << '\n'
+                  << "Expected keys: Name, SourcePath, BuildPath, Architecture.\n";
+        return false;
+    }
 
     Platform platform;
     if (!parseArchitecture(project.architecture, platform)) {
