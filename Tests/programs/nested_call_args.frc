@@ -1,0 +1,8 @@
+<define>
+
+// Each argument is itself a call; earlier argument registers must survive.
+fn id(x: i32): i32 { return x; }
+fn sub2(a: i32, b: i32): i32 { return a - b; }
+fn main(): i32 { return sub2(id(10), id(3)); }
+
+<!define>

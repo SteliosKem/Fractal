@@ -48,11 +48,38 @@ void Parser::pushDefinition(DefinitionPtr definition) {
     m_programFile.definitions.push_back(std::move(definition));
 }
 
+// Reports a parse error unless the parser is already recovering from one.
+// Suppressing errors until synchronize() runs avoids a cascade of follow-up
+// errors caused by the first one.
+void Parser::reportError(const Error& error) {
+    if (m_panicMode) return;
+    m_panicMode = true;
+    m_errorHandler->reportError(error);
+}
+
+// Panic-mode recovery: skip tokens until a likely statement or definition
+// boundary, then resume parsing so later, independent errors are reported too.
+void Parser::synchronize() {
+    while (!match(SPECIAL_EOF)) {
+        if (match(SEMICOLON)) { advance(); break; }
+        if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
+            || match(CLASS) || match(RETURN) || match(IF) || match(WHILE)
+            || match(LOOP) || match(AT))
+            break;
+        // `<define>` / `<!define>` delimit the definition block.
+        if (match(LESS) && (peek().value == "define"
+                            || (peek().type == BANG && peek(2).value == "define")))
+            break;
+        advance();
+    }
+    m_panicMode = false;
+}
+
 void Parser::consume(TokenType type, const std::string& errorMessage) {
     if (currentToken().type == type)
         advance();
     else
-        m_errorHandler->reportError({ errorMessage, currentToken().position });
+        reportError({ errorMessage, currentToken().position });
 }
 
 bool Parser::match(TokenType type) { return currentToken().type == type; }
@@ -78,8 +105,12 @@ TypePtr Parser::parseType() {
             TypePtr type = parseType();
             if (match(COMMA)) {
                 advance();
-                Token sizeToken = currentToken();
-                size = std::stoi(sizeToken.value);
+                const Token& sizeToken = currentToken();
+                int64_t value = 0;
+                if (sizeToken.type != TYPE_INTEGER || !parseInteger(sizeToken, value) || value <= 0)
+                    reportError({ "Expected a positive integer array size", sizeToken.position });
+                else
+                    size = (size_t)value;
                 advance();
             }
             consume(RIGHT_BRACKET, "Expected ']'");
@@ -93,7 +124,7 @@ TypePtr Parser::parseType() {
             }
             BasicType type = getBasicType(currentToken());
             advance();
-            return std::make_shared<FundamentalType>(type);
+            return fundamental(type);
         }
     }
 }
@@ -104,6 +135,7 @@ ExpressionPtr Parser::parseExpression(BindingPower bindingPower) {
     Token* token = m_currentToken;
     advance();
     ExpressionPtr left = nud(*token);
+    if (!left) return nullptr;
     while (tokenBindingPower(currentToken()) > bindingPower) {
         token = m_currentToken;
         advance();
@@ -131,21 +163,33 @@ ExpressionPtr Parser::nud(const Token& token) {
         case LEFT_BRACKET:
             return expressionArray();
         case AT:
-            return expressionDereference();
+            return expressionDereference(token);
         case AMPERSAND:
-            return expressionAddressOf();
+            return expressionAddressOf(token);
         default:
-            m_errorHandler->reportError({ "Expected expression ", currentToken().position });
+            reportError({ "Expected expression ", currentToken().position });
             return nullptr;
     }
 }
 
 ExpressionPtr Parser::expressionLiteral(const Token& token) {
     switch (token.type) {
-        case TYPE_INTEGER:
-            return std::make_unique<IntegerLiteral>(stoi(token.value), token.position);
-        case TYPE_FLOAT:
-            return std::make_unique<FloatLiteral>(stof(token.value), token.position);
+        case TYPE_INTEGER: {
+            int64_t value = 0;
+            if (!parseInteger(token, value)) {
+                reportError({ "Integer literal is out of range", token.position });
+                return nullptr;
+            }
+            return std::make_unique<IntegerLiteral>(value, token.position);
+        }
+        case TYPE_FLOAT: {
+            try {
+                return std::make_unique<FloatLiteral>(std::stod(token.value), token.position);
+            } catch (const std::exception&) {
+                reportError({ "Float literal is out of range", token.position });
+                return nullptr;
+            }
+        }
         case STRING_LITERAL:
             return std::make_unique<StringLiteral>(token.value, token.position);
         case CHARACTER_LITERAL:
@@ -154,14 +198,30 @@ ExpressionPtr Parser::expressionLiteral(const Token& token) {
     }
 }
 
-ExpressionPtr Parser::expressionDereference() {
-    ExpressionPtr expr = parseExpression(100);
-    return std::make_unique<DereferenceExpression>(std::move(expr));
+// Parses the digits of an integer token into `out`. Returns false if the value
+// does not fit in 64 bits, instead of letting std::stoi throw.
+bool Parser::parseInteger(const Token& token, int64_t& out) {
+    try {
+        out = std::stoll(token.value);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
-ExpressionPtr Parser::expressionAddressOf() {
+ExpressionPtr Parser::expressionDereference(const Token& token) {
     ExpressionPtr expr = parseExpression(100);
-    return std::make_unique<AddressOfExpression>(std::move(expr));
+    return std::make_unique<DereferenceExpression>(std::move(expr), token.position);
+}
+
+ExpressionPtr Parser::expressionAddressOf(const Token& token) {
+    if(currentToken().type == KEY_NULL) {
+        auto to_ret = std::make_unique<NullPointer>(currentToken().position);
+        advance();
+        return to_ret;
+    }
+    ExpressionPtr expr = parseExpression(100);
+    return std::make_unique<AddressOfExpression>(std::move(expr), token.position);
 }
 
 ExpressionPtr Parser::expressionUnary(const Token& token) {
@@ -173,7 +233,7 @@ ExpressionPtr Parser::expressionGroup(const Token& token) {
     (void)token;
     ExpressionPtr expression = parseExpression();
     if (currentToken().type != RIGHT_PARENTHESIS) {
-        m_errorHandler->reportError({ "Expected ')'", currentToken().position });
+        reportError({ "Expected ')'", currentToken().position });
         return nullptr;
     }
     // Skip ')'
@@ -250,7 +310,7 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
         }
         case LEFT_BRACKET: {
             BindingPower bindingPower = tokenBindingPower(token);
-            ExpressionPtr index = parseExpression();
+            ExpressionPtr index = parseExpression(bindingPower);
             consume(RIGHT_BRACKET, "Expected ']'");
             return std::make_unique<IndexExpression>(std::move(left), token, std::move(index));
         }
@@ -310,8 +370,10 @@ StatementPtr Parser::statementCompound() {
 
     StatementList statements;
 
-    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF))
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
         statements.push_back(parseStatement());
+        if (m_panicMode) synchronize();
+    }
 
     consume(RIGHT_BRACE, "Expected '}'");
     return std::make_unique<CompoundStatement>(std::move(statements));
@@ -365,12 +427,14 @@ void Parser::handleDefinitions() {
     advance(); advance(); advance();
 
     DefinitionPtr ptr;
-    while ((ptr = parseDefinition()) != nullptr)
+    while ((ptr = parseDefinition()) != nullptr) {
         pushDefinition(std::move(ptr));
+        if (m_panicMode) synchronize();
+    }
 
     if (!(currentToken().type == LESS && peek().type == BANG
           && peek(2).value == "define" && peek(3).type == GREATER)) {
-        m_errorHandler->reportError(
+        reportError(
             { "Expected end of definition set '<!define>'", currentToken().position });
     } else {
         advance(); advance(); advance(); advance();
@@ -394,7 +458,7 @@ DefinitionPtr Parser::parseDecoratedDefinition() {
     if (currentToken().value == "internal") decorator = Decorator::Internal;
     else if (currentToken().value == "external") decorator = Decorator::External;
     else {
-        m_errorHandler->reportError({ "Unknown decorator", currentToken().position });
+        reportError({ "Unknown decorator", currentToken().position });
         return nullptr;
     }
     advance();
@@ -456,7 +520,7 @@ DefinitionPtr Parser::definitionVariable(bool isGlobal) {
         advance();
         initializer = parseExpression();
     } else if (!specifiedType) {
-        m_errorHandler->reportError(
+        reportError(
             { "A type must be specified if no initializer is given", currentToken().position });
     }
 
@@ -486,7 +550,7 @@ DefinitionPtr Parser::definitionClass() {
             if (def == nullptr) break;
             classMembers.push_back({ std::move(def), ClassDecoration::Private });
         } else {
-            m_errorHandler->reportError({ "Expected member definition", currentToken().position });
+            reportError({ "Expected member definition", currentToken().position });
             advance();
         }
     }
@@ -501,13 +565,16 @@ bool Parser::parse(const TokenList& tokens) {
     m_currentIndex = -1;
     m_tokenList = tokens;
     m_programFile = ProgramFile{};
+    m_panicMode = false;
     advance();
-    while (currentToken().type != SPECIAL_EOF && !m_errorHandler->hasErrors()) {
+    while (currentToken().type != SPECIAL_EOF) {
         if (currentToken().type == LESS && peek().value == "define" && peek(2).type == GREATER) {
             handleDefinitions();
+            if (m_panicMode) synchronize();
             continue;
         }
         pushStatement(parseStatement());
+        if (m_panicMode) synchronize();
     }
     return !m_errorHandler->hasErrors();
 }

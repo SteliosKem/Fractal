@@ -165,3 +165,138 @@ TEST_CASE("analyzer: assignment to same-typed variable analyzes cleanly") {
     CHECK(r->analyzeOk);
     CHECK(!r->eh.hasErrors());
 }
+
+// -- Regression tests for the semantic rules added with the bug-fix pass ----
+
+TEST_CASE("analyzer: const variable cannot be assigned") {
+    auto r = analyze("<define> fn main(): i32 { const x: i32 = 1; x = 2; return x; } <!define>", "rule_0");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: const variable must be initialized") {
+    auto r = analyze("<define> fn main(): i32 { const x: i32; return 0; } <!define>", "rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: assigning to a call result is an error") {
+    auto r = analyze("<define> fn f(): i32 { return 1; } fn main(): i32 { f() = 3; return 0; } <!define>", "rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: missing return on some path is an error") {
+    auto r = analyze("<define> fn f(x: i32): i32 { if x > 0 => return 1; } fn main(): i32 { return f(1); } <!define>", "rule_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: if/else returning on both paths is OK") {
+    auto r = analyze("<define> fn f(x: i32): i32 { if x > 0 => return 1; else return 2; } fn main(): i32 { return f(1); } <!define>", "rule_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: loop without break counts as returning") {
+    auto r = analyze("<define> fn main(): i32 { let i: i32 = 0; loop { i = i + 1; if i == 5 => return i; } } <!define>", "rule_5");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: loop with break does not count as returning") {
+    auto r = analyze("<define> fn main(): i32 { loop { break; } } <!define>", "rule_6");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: function may be called before its definition") {
+    auto r = analyze("<define> fn main(): i32 { return later(); } fn later(): i32 { return 5; } <!define>", "rule_7");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: unknown type name is an error") {
+    auto r = analyze("<define> fn main(): i32 { let x: Foo; return 0; } <!define>", "rule_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: class name is a known type") {
+    auto r = analyze("<define> class Foo { } fn main(): i32 { let p: (Foo) = &null; return 0; } <!define>", "rule_9");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer + integer is allowed") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q: (i32) = p + 1; return 0; } <!define>", "rule_10");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer + pointer is an error") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q: (i32) = p + p; return 0; } <!define>", "rule_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer - pointer gives i64") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let d: i64 = p - p; return 0; } <!define>", "rule_12");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointers of different types cannot be compared") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let b: i64 = 2; let p: (i32) = &a; let q: (i64) = &b; if p == q => return 1; return 0; } <!define>", "rule_13");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: null pointer converts to any pointer") {
+    auto r = analyze("<define> fn main(): i32 { let p: (i64) = &null; if p == &null => return 1; return 0; } <!define>", "rule_14");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: string arithmetic is an error") {
+    auto r = analyze("<define> fn main(): i32 { let s: str = \"a\" + \"b\"; return 0; } <!define>", "rule_15");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: string condition is an error") {
+    auto r = analyze("<define> fn main(): i32 { if \"s\" => return 1; return 0; } <!define>", "rule_16");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: unary minus on a string is an error") {
+    auto r = analyze("<define> fn main(): i32 { let s: str = \"x\"; let t: str = -s; return 0; } <!define>", "rule_17");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: global initializer must be constant") {
+    auto r = analyze("<define> fn f(): i32 { return 1; } let g: i32 = f(); fn main(): i32 { return g; } <!define>", "rule_18");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: global with constant initializer is OK") {
+    auto r = analyze("<define> let g: i32 = -3; fn main(): i32 { return g; } <!define>", "rule_19");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: external variable cannot have an initializer") {
+    auto r = analyze("<define> @external let errno: i32 = 1; fn main(): i32 { return 0; } <!define>", "rule_20");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: statements outside <define> produce a warning") {
+    auto r = analyze("let x: i32 = 1;", "toplevel_warn");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+    CHECK(r->eh.warningCount() > 0);
+}

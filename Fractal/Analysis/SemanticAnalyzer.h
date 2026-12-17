@@ -19,6 +19,7 @@ namespace Fractal {
     struct SymbolEntry {
         std::string name;
         TypePtr type;
+        bool isConst{ false };
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;
@@ -34,6 +35,7 @@ namespace Fractal {
         void visit(FloatLiteral& node) override;
         void visit(StringLiteral& node) override;
         void visit(CharacterLiteral& node) override;
+        void visit(NullPointer& node) override;
         void visit(ArrayList& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
@@ -69,6 +71,20 @@ namespace Fractal {
         void analyze(ExpressionPtr& e);
         void analyze(StatementPtr& s);
         void analyzeDef(DefinitionPtr& d);
+
+        // Pass 1: register every class name and function signature before
+        // any body is analyzed, so definitions may be used before they appear.
+        void declareTypes(Definition* d);
+        void declareFunctions(Definition* d);
+
+        // Reports an error if `type` names a user type that was never defined.
+        bool validateType(const TypePtr& type, const Position& pos);
+
+        // Innermost symbol named `name` (locals, then globals), or nullptr.
+        const SymbolEntry* lookup(const std::string& name);
+
+        // Type-checks `node` when either operand is a pointer.
+        void analyzePointerOperation(BinaryOperation& node);
 
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);

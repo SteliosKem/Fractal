@@ -5,6 +5,10 @@
 #pragma once
 #include <variant>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include "Common.h"
 
 namespace Fractal {
 	enum class BasicType {
@@ -34,7 +38,7 @@ namespace Fractal {
 		Empty,
 	};
 
-	struct FunctionType;
+	class FunctionType;
 
 	inline std::string getBasicType(BasicType type) {
 		switch (type)
@@ -82,9 +86,32 @@ namespace Fractal {
 		BasicType type;
 	};
 
+	// Fundamental types are immutable, so one shared instance per BasicType is
+	// enough. Use this instead of std::make_shared<FundamentalType>(...).
+	inline TypePtr fundamental(BasicType type) {
+		static const std::shared_ptr<const FundamentalType> cache[] = {
+			std::make_shared<FundamentalType>(BasicType::None),
+			std::make_shared<FundamentalType>(BasicType::Null),
+			std::make_shared<FundamentalType>(BasicType::I8),
+			std::make_shared<FundamentalType>(BasicType::I16),
+			std::make_shared<FundamentalType>(BasicType::I32),
+			std::make_shared<FundamentalType>(BasicType::I64),
+			std::make_shared<FundamentalType>(BasicType::U8),
+			std::make_shared<FundamentalType>(BasicType::U16),
+			std::make_shared<FundamentalType>(BasicType::U32),
+			std::make_shared<FundamentalType>(BasicType::U64),
+			std::make_shared<FundamentalType>(BasicType::F32),
+			std::make_shared<FundamentalType>(BasicType::F64),
+			std::make_shared<FundamentalType>(BasicType::User),
+			std::make_shared<FundamentalType>(BasicType::String),
+			std::make_shared<FundamentalType>(BasicType::Character),
+		};
+		return cache[(size_t)type];
+	}
+
 	class UserDefinedType : public Type {
 	public:
-		UserDefinedType(std::string name) : name{ name } {}
+		UserDefinedType(const std::string& name) : name{ name } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::UserDefined; }
 		std::string typeName() const override {
@@ -96,7 +123,8 @@ namespace Fractal {
 
 	class FunctionType : public Type {
 	public:
-		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) : returnType{ returnType }, parameterTypes{ parameterTypes } {}
+		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) 
+			: returnType{ returnType }, parameterTypes{ parameterTypes } {}
 
 		TypeInfo typeInfo() const override { return TypeInfo::Function; }
 		std::string typeName() const override {
@@ -166,7 +194,7 @@ namespace Fractal {
 	}
 
 	inline Size isNumType(TypePtr type) {
-		if(type->typeInfo() != TypeInfo::Fundamental) return Size::None;
+		if(!type || type->typeInfo() != TypeInfo::Fundamental) return Size::None;
 		std::shared_ptr<const FundamentalType> funType = static_pointer_cast<const FundamentalType>(type);
 		switch (funType->type)
 		{
@@ -180,5 +208,57 @@ namespace Fractal {
 			return Size::None;
 			break;
 		}
+	}
+
+	inline bool isPointerType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Pointer;
+	}
+
+	inline bool isFundamental(TypePtr type, BasicType basic) {
+		return type && type->typeInfo() == TypeInfo::Fundamental
+			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
+	}
+
+	// A value usable as a condition: any integer or any pointer.
+	inline bool isScalarType(TypePtr type) {
+		return type && ((bool)isNumType(type) || isPointerType(type));
+	}
+
+	// Storage size of a value of `type`, shared by the analyzer (pointer
+	// arithmetic scaling) and the code generator (stack slots, registers).
+	inline Size typeSize(TypePtr type) {
+		if (!type) return Size::DWord;
+		switch (type->typeInfo()) {
+		case TypeInfo::Fundamental:
+			switch (static_pointer_cast<const FundamentalType>(type)->type) {
+			case BasicType::I64:
+			case BasicType::U64:
+			case BasicType::F64:
+			case BasicType::String: // a pointer into .rodata
+				return Size::QWord;
+			default:
+				return Size::DWord;
+			}
+		case TypeInfo::Pointer:
+		case TypeInfo::Array:
+		case TypeInfo::Function:
+			return Size::QWord;
+		default:
+			return Size::DWord;
+		}
+	}
+
+	inline std::optional<TypePtr> getCommonPointerType(TypePtr a, TypePtr b) {
+		TypePtr aIn = static_pointer_cast<const PointerType>(a)->pointingType;
+		TypePtr bIn = static_pointer_cast<const PointerType>(b)->pointingType;
+		if(sameType(aIn, bIn))
+			return a;
+		bool isNullA = aIn->typeInfo() == TypeInfo::Fundamental
+				&& static_pointer_cast<const FundamentalType>(aIn)->type == BasicType::Null;
+		if(isNullA) return b;
+		bool isNullB = bIn->typeInfo() == TypeInfo::Fundamental
+				&& static_pointer_cast<const FundamentalType>(bIn)->type == BasicType::Null;
+		if(isNullB) return a;
+		return std::nullopt;
 	}
 }

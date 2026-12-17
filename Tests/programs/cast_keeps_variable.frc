@@ -1,0 +1,11 @@
+<define>
+
+// Widening `a` to i64 must not resize the variable itself.
+fn main(): i32 {
+    let a: i32 = -1;
+    let b: i64 = a;
+    let c: i32 = a;
+    return c + 2;
+}
+
+<!define>

@@ -55,8 +55,7 @@ bool createProject(const std::filesystem::path &projectDir, const Project &proje
     writeFile(json(project).dump(), projectDir / "build_config.json");
 
     std::string sampleCode = R"(/* Sample Fractal main file.
-This file, which has the same name as the project, acts as the main function of the program.
-Program execution starts from the first statement outside of the definitions header. */
+This file has the same name as the project. Program execution starts at fn main(). */
 
 <define>
 
@@ -122,6 +121,12 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     errorHandler.outputWarnings();
 
     const auto &instructions = codeGenerator.generate(parser.program(), platform);
+    // Unsupported features report errors during codegen; never assemble the
+    // incomplete output.
+    if (errorHandler.hasErrors()) {
+        errorHandler.outputErrors();
+        return false;
+    }
     if (options.verbose) {
         std::cout << "Analysis Completed\n";
         for (const auto& instruction : instructions) instruction->print();

@@ -45,6 +45,8 @@ namespace Fractal {
 		void outputErrors() const;
 		void outputWarnings() const;
 		bool hasErrors() const;
+		size_t errorCount() const { return m_errorList.size(); }
+		size_t warningCount() const { return m_warningList.size(); }
 		void clearErrors();
 	private:
 		void print(const Error& error, ErrorType type) const;

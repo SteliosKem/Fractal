@@ -25,7 +25,7 @@ namespace Fractal {
 		int currentLine = -1;
 		for (auto& token : tokens) {
 			// Output 'Repeating' Symbol '|' if the line did not change since the previous token
-			if (token.position.line != currentLine) {
+			if ((int)token.position.line != currentLine) {
 				currentLine = token.position.line;
 				std::cout << std::to_string(currentLine);
 			}
@@ -40,7 +40,7 @@ namespace Fractal {
 		// to the one of the source string at the new index, else set it to a null character, indicating End of File
 		for (uint32_t i = 0; i < times; i++) {
 			m_currentSourceIndex++;
-			if (m_currentSourceIndex < m_sourceCode.size())
+			if ((size_t)m_currentSourceIndex < m_sourceCode.size())
 				m_currentCharacter = m_sourceCode[m_currentSourceIndex];
 			else
 				m_currentCharacter = '\0';

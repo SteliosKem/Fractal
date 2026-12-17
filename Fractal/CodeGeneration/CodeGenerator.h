@@ -22,9 +22,17 @@ enum class Platform {
     Mac
 };
 
+// A global variable to be emitted into the data section.
+struct GlobalVariable {
+    std::string name;
+    Size size;
+    int64_t value;
+};
+
 struct CodeGenObjects {
     const std::vector<std::string>* externals{};
     const std::unordered_map<std::string, std::string>* strings{};
+    const std::vector<GlobalVariable>* globals{};
 };
 
 class CodeGenerator : public ExpressionVisitor, public StatementVisitor {
@@ -33,13 +41,14 @@ public:
 
     const InstructionList& generate(const ProgramFile& program, Platform platform);
     const InstructionList& instructions() const { return m_instructions; }
-    const CodeGenObjects genObjects() const { return CodeGenObjects(&m_externals, &m_strings); }
+    const CodeGenObjects genObjects() const { return CodeGenObjects{&m_externals, &m_strings, &m_globals}; }
 
     // ExpressionVisitor
     void visit(IntegerLiteral& node) override;
     void visit(FloatLiteral& node) override;
     void visit(StringLiteral& node) override;
     void visit(CharacterLiteral& node) override;
+    void visit(NullPointer& node) override;
     void visit(ArrayList& node) override;
     void visit(BinaryOperation& node) override;
     void visit(UnaryOperation& node) override;
@@ -92,6 +101,13 @@ private:
 
     std::string internString(const std::string& str);
 
+    // Copies a register result (AX after a call or division) into a fresh
+    // stack slot, so evaluating another expression cannot overwrite it.
+    OperandPtr spill(OperandPtr operand);
+
+    // Storage of a local or global variable, or nullptr if unknown.
+    OperandPtr lookupVariable(const std::string& name);
+
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
     InstructionPtr lea(OperandPtr source, OperandPtr destination);
@@ -123,6 +139,7 @@ private:
     void validateDiv(InstructionList* instructions, size_t i);
     void validateCmp(InstructionList* instructions, size_t i);
     void validatePush(InstructionList* instructions, size_t i);
+    OperandPtr validateImmediate(InstructionList* instructions, size_t i, OperandPtr operand);
     void validateMoveOperands(InstructionList* instructions, size_t i,
                               OperandPtr source, OperandPtr* destination);
     void validateBinOperands(InstructionList* instructions, size_t i,
@@ -150,6 +167,8 @@ private:
     Platform m_platform{};
     std::vector<std::string> m_externals{};
     std::unordered_map<std::string, std::string> m_strings{};
+    std::vector<GlobalVariable> m_globals{};
+    std::unordered_map<std::string, OperandPtr> m_globalVarMap{};
 
     // Visitor scratch state. m_currentList is the InstructionList that
     // emit() pushes into; m_result is set by Expression visit() methods.

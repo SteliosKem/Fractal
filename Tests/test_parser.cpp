@@ -33,6 +33,7 @@ Fractal::TokenList lexSource(const std::string &source, const std::string &name,
 struct ParseResult {
     bool ok;
     Fractal::ProgramFile program;
+    size_t errorCount;
 };
 
 ParseResult parse(const std::string &source, const std::string &name = "anon") {
@@ -40,7 +41,7 @@ ParseResult parse(const std::string &source, const std::string &name = "anon") {
     auto tokens = lexSource(source, name, eh);
     Fractal::Parser parser(&eh);
     bool ok = parser.parse(tokens);
-    return ParseResult{ok, std::move(parser.program())};
+    return ParseResult{ok, std::move(parser.program()), eh.errorCount()};
 }
 
 // Test-only cast helper: with unique_ptr AST nodes we can no longer use
@@ -154,4 +155,30 @@ TEST_CASE("parser: <define> block accepts multiple definitions") {
     auto r = parse(src, "multi_def");
     CHECK(r.ok);
     CHECK_EQ(r.program.definitions.size(), size_t{2});
+}
+
+// Panic-mode recovery: after an error the parser skips to the next statement
+// and keeps going, so independent errors in one file are all reported.
+TEST_CASE("parser: recovers after an error and reports later errors too") {
+    auto r = parse(
+        "<define>\n"
+        "fn a(): i32 { let x: i32 = ; return 1; }\n"
+        "fn b(): i32 { return 2 }\n"
+        "fn main(): i32 { return 0; }\n"
+        "<!define>",
+        "recover");
+    CHECK(!r.ok);
+    CHECK_EQ(r.errorCount, size_t{2});
+}
+
+TEST_CASE("parser: integer literal too large for 64 bits is an error, not a crash") {
+    auto r = parse("<define> fn main(): i32 { return 99999999999999999999; } <!define>",
+                   "huge_literal");
+    CHECK(!r.ok);
+}
+
+TEST_CASE("parser: array size must be an integer") {
+    auto r = parse("<define> fn main(): i32 { let a: [i32, x]; return 0; } <!define>",
+                   "array_size");
+    CHECK(!r.ok);
 }

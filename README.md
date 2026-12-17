@@ -16,7 +16,7 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-mac` — macOS x86_64
 
 Several language features are parsed but not yet fully lowered (classes,
-floating-point arithmetic, strings, arrays). See [Language Reference](#language-reference)
+floating-point arithmetic, arrays). See [Language Reference](#language-reference)
 for the current support matrix.
 
 ---
@@ -131,31 +131,35 @@ The file `src/<project>.frc` is the **main file** — statements outside the
 ### Sample
 
 ```frc
-/* Statements above <define> are not allowed.
-   Definitions go inside <define>...<!define>.
-   Statements below <!define> form the program's main body. */
+/* Definitions go inside <define>...<!define>.
+   Program execution starts at fn main(). */
 
 <define>
+
+@external
+fn printf(fmt: str, value: i32): i32;
+
+let counter: i32 = 10;      // global; initializer must be an integer constant
+
+fn main(): i32 {
+    let result: i32 = add(2, 3);   // functions may be used before their definition
+
+    let p: (i32) = &result;     // (T) is a pointer to T
+    let v:  i32  = @p;          // @ dereferences a pointer
+
+    if v == 5 => {
+        printf("v = %d\n", v);
+    } else {
+        printf("unexpected %d\n", v);
+    }
+    return 0;
+}
 
 fn add(a: i32, b: i32): i32 {
     return a + b;
 }
 
-@external
-fn printf(fmt: i32): i32;
-
 <!define>
-
-let result: i32 = add(2, 3);
-
-let p: (i32) = &result;     // (T) is a pointer to T
-let v:  i32  = @p;           // @ dereferences a pointer
-
-if v == 5 => {
-    printf(v);
-} else {
-    printf(0);
-}
 ```
 
 ### Source files
@@ -173,10 +177,11 @@ Each source file has two sections:
 <define>
     // definitions: fn, let, const, class, decorated definitions
 <!define>
-    // statements: executed top-to-bottom when the file is "called"
 ```
 
-For the project's main file, the statements section acts as `main()`.
+Execution starts at `fn main(): i32`. Statements written outside
+`<define>...<!define>` are parsed and type-checked, but not compiled; the
+compiler warns when it finds any.
 
 ### Types
 
@@ -185,13 +190,14 @@ For the project's main file, the statements section acts as `main()`.
 | `i8` / `i16`  | 8/16-bit signed integers         | parsed; widened to i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | parsed         |
+| `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
 | `f32` / `f64` | floating-point                   | parsed         |
 | `bool`        | boolean                          | parsed (treated as i32) |
-| `null`        | unit type                        | parsed         |
-| `(T)`         | pointer to `T`                   | full           |
-| `[T]`         | array of `T`                     | parsed         |
-| user-defined  | classes                          | parsed         |
+| `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
+| `null`        | no value (function without a return type) | full  |
+| `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
+| `[T, N]`      | array of `N` elements of `T`     | parsed         |
+| user-defined  | classes                          | parsed; the name must be a defined class |
 
 ### Definitions
 
@@ -214,7 +220,7 @@ class Point {
 
 // Decorators
 @external                   // links against a symbol provided elsewhere (libc, etc.)
-fn printf(fmt: i32): i32;
+fn printf(fmt: str, value: i32): i32;
 
 @internal                   // marks a definition as module-private
 fn helper(): i32 { return 0; }
@@ -240,19 +246,41 @@ expr;
 
 ### Expressions
 
-| Category       | Operators                                                  |
-| -------------- | ---------------------------------------------------------- |
-| Arithmetic     | `+`  `-`  `*`  `/`  `%`                                    |
-| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`                           |
-| Logical        | `and`  `or`  `!`                                           |
-| Bitwise        | `&`  `\|`  `^`  `~`                                        |
-| Assignment     | `=`  `+=`  `-=`  `*=`  `/=`                                |
-| Member access  | `.` (value)  `->` (through pointer)                        |
-| Address / Deref | `&expr` (address-of)  `@expr` (dereference)               |
-| Grouping       | `(expr)`                                                   |
-| Calls          | `name(arg, arg, ...)`                                      |
-| Literals       | `42`  `3.14`  `"string"`  `'c'`  `true`  `false`  `null`   |
-| Arrays         | `[1, 2, 3]`                                                |
+| Category       | Operators                                   | Status |
+| -------------- | ------------------------------------------- | ------ |
+| Arithmetic     | `+`  `-`  `*`  `/`                          | full (integers) |
+| Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
+| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `i32` 0/1 |
+| Logical        | `and`  `or`  `!`                            | full; any non-zero value is true |
+| Unary          | `-x`  `~x`                                  | full (integers) |
+| Assignment     | `=`                                         | full |
+| Member access  | `.` (value)  `->` (through pointer)         | parsed |
+| Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
+| Null pointer   | `&null`                                     | full; converts to any pointer type |
+| Indexing       | `a[i]`                                      | parsed |
+| Grouping       | `(expr)`                                    | full |
+| Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
+| Literals       | `42`  `"string"`                            | full; integers beyond 32 bits are `i64` |
+| Literals       | `3.14`  `'c'`                               | parsed |
+| Arrays         | `[1, 2, 3]`                                 | parsed |
+
+Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
+`true` / `false`.
+
+### Semantic rules
+
+- Functions and classes may be used before they are defined.
+- Variables (local and global) must be defined before use.
+- `const` variables must be initialized and cannot be assigned to.
+- A function with a return type must `return` on every path; falling off the
+  end is an error. (`loop` without a `break` counts as never ending.)
+- Global variables are initialized with an integer constant (or `&null`).
+- `if` / `while` conditions, `and`, `or` and `!` take numbers or pointers.
+- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
+  Pointers allow only the pointer arithmetic listed above.
+- A function call is not assignable (`f() = 1` is an error).
+- After a syntax error the parser skips to the next statement and continues,
+  so one compile reports several independent errors.
 
 Operator precedence (highest first): member access → unary → `* /` → `+ -` →
 relational → equality → `and` → `or` → assignment.

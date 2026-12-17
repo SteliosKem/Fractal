@@ -35,6 +35,10 @@ namespace Fractal {
 		// If current token matches the given type, advance, else throw error
 		void consume(TokenType type, const std::string& errorMessage);
 
+		// -- Error recovery --
+		void reportError(const Error& error);
+		void synchronize();
+
 		// Is able to return basic types, pointers, arrays etc
 		TypePtr parseType();
 
@@ -53,8 +57,9 @@ namespace Fractal {
 		ExpressionPtr expressionGroup(const Token& token);
 		ExpressionPtr expressionIdentifier(const Token& token);
 		ExpressionPtr expressionCall(const Token& token);
-		ExpressionPtr expressionDereference();
-		ExpressionPtr expressionAddressOf();
+		ExpressionPtr expressionDereference(const Token& token);
+		ExpressionPtr expressionAddressOf(const Token& token);
+		bool parseInteger(const Token& token, int64_t& out);
 		ExpressionPtr expressionArray();
 
 		// -- STATEMENTS --
@@ -84,6 +89,9 @@ namespace Fractal {
 		TokenList m_tokenList{};
 
 		ProgramFile m_programFile{};
+
+		// True between a reported error and the next synchronize().
+		bool m_panicMode{ false };
 
 		ErrorHandler* m_errorHandler{ nullptr };
 	};

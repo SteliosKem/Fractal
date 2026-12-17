@@ -79,6 +79,9 @@ namespace Fractal {
 
 		std::cout << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
 
+		// Messages that are not tied to a source location have nothing to underline.
+		if (error.position.sourceFilePath.empty()) return;
+
 		// Starting and ending indices of the error in the 'line' string
 		uint32_t startIndex = error.position.startIndex - error.position.lineIndexOffset;
 		uint32_t endIndex = error.position.endIndex - error.position.lineIndexOffset;

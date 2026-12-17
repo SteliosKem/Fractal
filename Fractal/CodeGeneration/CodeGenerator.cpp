@@ -9,32 +9,9 @@ namespace Fractal {
 
     // -- Type sizing ------------------------------------------------------------
 
-    static Size getTypeSize(TypePtr type) {
-        switch (type->typeInfo()) {
-        case TypeInfo::Fundamental: {
-            auto fundamentalType = std::static_pointer_cast<const FundamentalType>(type);
-            switch (fundamentalType->type) {
-            case BasicType::I32:
-            case BasicType::U32:
-            case BasicType::F32:
-                return Size::DWord;
-            case BasicType::I64:
-            case BasicType::U64:
-            case BasicType::F64:
-            case BasicType::String:    // a pointer into .rodata — 8 bytes
-                return Size::QWord;
-            default:
-                return Size::DWord;
-            }
-        }
-        case TypeInfo::Pointer:
-        case TypeInfo::Array:
-        case TypeInfo::Function:
-            return Size::QWord;
-        default:
-            return Size::DWord;
-        }
-    }
+    // Sizes come from the shared Types/Type.h helper so the analyzer (pointer
+    // arithmetic) and the code generator always agree.
+    static Size getTypeSize(TypePtr type) { return typeSize(type); }
 
     // Returns the byte-size of an expression's value as the SemanticAnalyzer
     // determined it. Falls back to DWord if the expression has no resolved
@@ -70,6 +47,10 @@ namespace Fractal {
         // owned by the caller via unique_ptr, so we keep a non-owning pointer.
         m_program = const_cast<ProgramFile*>(&program);
         m_instructions.clear();
+        m_externals.clear();
+        m_strings.clear();
+        m_globals.clear();
+        m_globalVarMap.clear();
         m_platform = platform;
         m_currentList = &m_instructions;
 
@@ -77,14 +58,27 @@ namespace Fractal {
             definition->accept(*this);
         }
 
-        // Two-pass legalization: validateMove may insert `movsx` shimmed by an
-        // extra `mov` that itself violates size-match rules. The second pass
-        // resolves the inserted instructions. This is fragile (a future shim
-        // requiring three passes would silently break) and the right fix is
-        // to make the move factory emit legal instructions directly, or to
-        // run a proper fixed-point legalization. Tracked as a TODO.
-        validateInstructions(&m_instructions);
-        validateInstructions(&m_instructions);
+        // Legalization runs to a fixed point: a pass may insert helper
+        // instructions that themselves need legalizing, so repeat until a
+        // pass inserts nothing. Every validator is idempotent, so this
+        // terminates; the iteration cap only guards against a future bug.
+        auto countInstructions = [](const InstructionList& list) {
+            size_t count = 0;
+            for (const auto& instr : list) {
+                count++;
+                if (instr->getType() == InstructionType::FunctionDefinition)
+                    count += static_cast<FunctionDefInstruction*>(instr.get())->instructions.size();
+            }
+            return count;
+        };
+        size_t before = 0;
+        int passes = 0;
+        do {
+            before = countInstructions(m_instructions);
+            validateInstructions(&m_instructions);
+        } while (countInstructions(m_instructions) != before && ++passes < 16);
+        if (passes >= 16 && m_errorHandler)
+            m_errorHandler->reportError({"Internal error: instruction legalization did not converge", {}});
 
         return m_instructions;
     }
@@ -164,18 +158,23 @@ namespace Fractal {
         }
 
         if (addToStack) {
+            // Stack arguments start above the saved rbp and return address
+            // ([rbp + 16]); on Windows, above the 32-byte shadow space too.
+            int64_t firstArg = 16 + (m_platform == Platform::Win ? 32 : 0);
             for (int64_t i = (int64_t)node.parameterList.size() - 1;
                  i >= (int64_t)argumentRegisters.size(); i--) {
+                int64_t offset = firstArg + (i - (int64_t)argumentRegisters.size()) * 8;
                 m_localVarMap[node.parameterList[i]->nameToken.value] =
-                    std::make_shared<TempOperand>(-(i - (int64_t)argumentRegisters.size() + 2) * 8,
-                                                  getTypeSize(node.parameterList[i]->type));
+                    std::make_shared<TempOperand>(-offset, getTypeSize(node.parameterList[i]->type));
             }
         }
 
         if (node.functionBody)
             node.functionBody->accept(*this);
 
-        funcInstr->stackAlloc = m_currentStackIndex;
+        // Keep rsp 16-byte aligned after the prologue, as both the System V
+        // and Windows x64 ABIs require at every call.
+        funcInstr->stackAlloc = (m_currentStackIndex + 15) & ~int64_t(15);
 
         // Implicit `return 0` if control flow falls off the end.
         emit(move(intConst(0), reg(Register::AX, Size::DWord)));
@@ -191,6 +190,15 @@ namespace Fractal {
 
     void CodeGenerator::visit(VariableDefinition& node) {
         Size varSize = getTypeSize(node.variableType);
+
+        // Globals go to the data section with their analyzer-folded value.
+        if (node.isGlobal) {
+            m_globals.push_back({node.nameToken.value, varSize, node.constantValue});
+            m_globalVarMap[node.nameToken.value] =
+                std::make_shared<GlobalOperand>(node.nameToken.value, varSize);
+            return;
+        }
+
         OperandPtr varPtr = std::make_shared<TempOperand>(allocateStack(varSize), varSize);
         m_localVarMap[node.nameToken.value] = varPtr;
 
@@ -206,9 +214,17 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(DecoratedDefinition& node) {
+        if (!node.definition) return;
         if (node.decorator == Decorator::External) {
             m_externals.push_back(node.definition->getName());
+            // External variables are accessed like globals defined elsewhere.
+            if (auto* var = dynamic_cast<VariableDefinition*>(node.definition.get()))
+                m_globalVarMap[var->nameToken.value] = std::make_shared<GlobalOperand>(
+                    var->nameToken.value, getTypeSize(var->variableType));
+            return;
         }
+        // @internal definitions are generated like undecorated ones.
+        node.definition->accept(*this);
     }
 
     // -- Statements -------------------------------------------------------------
@@ -332,18 +348,55 @@ namespace Fractal {
         notImplemented("CharacterLiteral", node.position);
     }
 
+    void CodeGenerator::visit(NullPointer& node) {
+        (void)node;
+        m_result = intConst(0);
+    }
+
     void CodeGenerator::visit(ArrayList& node) {
         (void)node;
         notImplemented("ArrayList", {});
     }
 
+    OperandPtr CodeGenerator::lookupVariable(const std::string& name) {
+        auto local = m_localVarMap.find(name);
+        if (local != m_localVarMap.end()) return local->second;
+        auto global = m_globalVarMap.find(name);
+        if (global != m_globalVarMap.end()) return global->second;
+        return nullptr;
+    }
+
     void CodeGenerator::visit(Identifier& node) {
-        m_result = m_localVarMap[node.idToken.value];
+        m_result = lookupVariable(node.idToken.value);
+        if (!m_result && m_errorHandler)
+            m_errorHandler->reportError(
+                {"Internal error: no storage for variable '" + node.idToken.value + "'",
+                 node.idToken.position});
+    }
+
+    OperandPtr CodeGenerator::spill(OperandPtr operand) {
+        if (!operand || operand->getType() != OperandType::Register) return operand;
+        Size sz = operand->getSize();
+        auto slot = std::make_shared<TempOperand>(allocateStack(sz), sz);
+        emit(move(operand, slot));
+        return slot;
     }
 
     // -- Expressions: composites ------------------------------------------------
 
     void CodeGenerator::visit(UnaryOperation& node) {
+        // `!x` is 1 if x == 0, else 0.
+        if (node.operatorToken.type == BANG) {
+            OperandPtr inner = generate(node.expression.get());
+            auto destination = std::make_shared<TempOperand>(allocateStack(Size::DWord), Size::DWord);
+            emit(move(intConst(0), destination));
+            emit(cmp(inner, intConst(0)));
+            emit(set(std::make_shared<TempOperand>(destination->stackOffset, Size::Byte),
+                     ComparisonType::Equal));
+            m_result = destination;
+            return;
+        }
+
         Size sz = resultSize(node);
         auto destination = std::make_shared<TempOperand>(allocateStack(sz), sz);
         OperandPtr inner = generate(node.expression.get());
@@ -395,35 +448,63 @@ namespace Fractal {
     }
 
     OperandPtr CodeGenerator::arithmetic(BinaryOperation& node) {
-        Size sz = resultSize(node);
+        // Pointer differences are computed at pointer width, then scaled.
+        Size sz = node.resultDivisor > 1 ? Size::QWord : resultSize(node);
         auto destination = std::make_shared<TempOperand>(allocateStack(sz), sz);
         OperandPtr leftOp = generate(node.left.get());
         if (leftOp)
             emit(move(leftOp, destination));
+        // `n + p`: scale the integer by the pointee size.
+        if (node.leftScale > 1)
+            emit(mul(destination, intConst(node.leftScale)));
+
+        OperandPtr rightOp = spill(generate(node.right.get()));
+        // `p + n` / `p - n`: scale n by the pointee size in its own slot.
+        if (node.rightScale > 1 && rightOp) {
+            auto scaled = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            emit(move(rightOp, scaled));
+            emit(mul(scaled, intConst(node.rightScale)));
+            rightOp = scaled;
+        }
 
         switch (node.operatorToken.type) {
         case PLUS:
-            emit(add(destination, generate(node.right.get())));
+            emit(add(destination, rightOp));
             break;
         case MINUS:
-            emit(sub(destination, generate(node.right.get())));
+            emit(sub(destination, rightOp));
             break;
         case STAR:
-            emit(mul(destination, generate(node.right.get())));
+            emit(mul(destination, rightOp));
             break;
         default:
             break;
+        }
+
+        // `p - q`: convert the byte distance into an element count.
+        if (node.resultDivisor > 1) {
+            auto divisor = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            emit(move(intConst(node.resultDivisor), divisor));
+            emit(move(destination, reg(Register::AX, Size::QWord)));
+            emit(std::make_unique<CdqInstruction>(Size::QWord));
+            emit(std::make_unique<DivInstruction>(divisor));
+            emit(move(reg(Register::AX, Size::QWord), destination));
         }
         return destination;
     }
 
     OperandPtr CodeGenerator::relational(BinaryOperation& node) {
-        auto destination = std::make_shared<TempOperand>(allocateStack(Size::DWord), Size::Byte);
+        // The result is a full DWord 0/1: zero the slot, then `setcc` its
+        // low byte.
+        auto destination = std::make_shared<TempOperand>(allocateStack(Size::DWord), Size::DWord);
         ComparisonType type = getComparisonType(node.operatorToken.type);
-        OperandPtr leftOp = generate(node.left.get());
-        OperandPtr rightOp = generate(node.right.get());
+        // Spill the left result so evaluating the right one (e.g. another
+        // call) cannot overwrite it in AX.
+        OperandPtr leftOp = spill(generate(node.left.get()));
+        OperandPtr rightOp = spill(generate(node.right.get()));
+        emit(move(intConst(0), destination));
         emit(cmp(leftOp, rightOp));
-        emit(set(destination, type));
+        emit(set(std::make_shared<TempOperand>(destination->stackOffset, Size::Byte), type));
         return destination;
     }
 
@@ -448,12 +529,13 @@ namespace Fractal {
             emit(label(falseLabel));
             emit(move(intConst(0), destination));
         } else {
+            // Any non-zero value is true, not just 1.
             OperandPtr a = generate(node.left.get());
-            emit(cmp(a, intConst(1)));
-            emit(jmp(trueLabel, ComparisonType::Equal));
+            emit(cmp(a, intConst(0)));
+            emit(jmp(trueLabel, ComparisonType::NotEqual));
             OperandPtr b = generate(node.right.get());
-            emit(cmp(b, intConst(1)));
-            emit(jmp(trueLabel, ComparisonType::Equal));
+            emit(cmp(b, intConst(0)));
+            emit(jmp(trueLabel, ComparisonType::NotEqual));
 
             emit(move(intConst(0), destination));
             emit(jmp(endLabel, ComparisonType::None));
@@ -474,9 +556,10 @@ namespace Fractal {
         OperandPtr leftOp = generate(node.left.get());
         if (leftOp)
             emit(move(leftOp, reg(Register::AX, sz)));
-        emit(std::make_unique<CdqInstruction>());
+        // cdq for 32-bit, cqo for 64-bit dividends.
+        emit(std::make_unique<CdqInstruction>(sz));
         emit(std::make_unique<DivInstruction>(temp));
-        return reg(Register::AX, sz);
+        return spill(reg(Register::AX, sz));
     }
 
     std::string CodeGenerator::internString(const std::string& str) {
@@ -525,7 +608,7 @@ namespace Fractal {
             return;
         }
 
-        // Default lvalue path (Identifier / Call / MemberAccess).
+        // Default lvalue path (Identifier / MemberAccess).
         OperandPtr temp = generate(node.right.get());
         OperandPtr var = generate(node.left.get());
         if (temp && var)
@@ -534,49 +617,58 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(Call& node) {
-        int stackPadding = (m_platform == Platform::Win ? 32 : 0);
-        if (node.argumentList.size() % 2 == 0)
-            stackPadding += 8;
-
         std::vector<Register> argumentRegisters =
             (m_platform == Platform::Win)
                 ? std::vector<Register>{Register::CX, Register::DX, Register::R8, Register::R9}
                 : std::vector<Register>{Register::DI, Register::SI, Register::DX,
                                         Register::CX, Register::R8, Register::R9};
 
-        emit(sub(reg(Register::SP, Size::QWord), intConst(stackPadding)));
-
-        bool addToStack = node.argumentList.size() > argumentRegisters.size();
-        size_t inRegs = addToStack ? argumentRegisters.size() : node.argumentList.size();
-
-        for (size_t i = 0; i < inRegs; i++) {
-            OperandPtr argOp = generate(node.argumentList[i]->expression.get());
-            if (!argOp) continue;
-            // Size the destination register to the argument's value, not a
-            // hardcoded DWord — otherwise i64 / pointer / string arguments
-            // get truncated to 32 bits and the callee receives garbage.
-            Size argSz = argOp->getSize();
-            emit(move(argOp, reg(argumentRegisters[i], argSz)));
+        // 1. Evaluate every argument into stable storage first. Loading
+        //    argument registers as we go would let a later argument (e.g. a
+        //    nested call, or a division using DX) overwrite an earlier one.
+        std::vector<OperandPtr> args;
+        args.reserve(node.argumentList.size());
+        for (auto& arg : node.argumentList) {
+            OperandPtr argOp = spill(generate(arg->expression.get()));
+            if (!argOp) return;
+            args.push_back(argOp);
         }
 
-        uint32_t stackArgs = 0;
-        if (addToStack) {
-            for (int64_t i = (int64_t)node.argumentList.size() - 1;
-                 i >= (int64_t)argumentRegisters.size(); i--) {
-                OperandPtr argOp = generate(node.argumentList[i]->expression.get());
-                if (argOp)
-                    emit(push(argOp));
-                stackArgs++;
-            }
-        }
+        size_t inRegs = std::min(args.size(), argumentRegisters.size());
+        size_t stackArgs = args.size() - inRegs;
+
+        // 2. rsp is 16-byte aligned here (the prologue rounds the frame).
+        //    Keep it aligned at the `call` after pushing the stack arguments.
+        int64_t alignPadding = (stackArgs % 2) ? 8 : 0;
+        int64_t shadowSpace = (m_platform == Platform::Win) ? 32 : 0;
+        if (alignPadding)
+            emit(sub(reg(Register::SP, Size::QWord), intConst(alignPadding)));
+
+        // 3. Stack arguments, right to left.
+        for (size_t i = args.size(); i > inRegs; i--)
+            emit(push(args[i - 1]));
+
+        // 4. Register arguments, sized to each argument's value.
+        for (size_t i = 0; i < inRegs; i++)
+            emit(move(args[i], reg(argumentRegisters[i], args[i]->getSize())));
+
+        // Windows: 32 bytes of shadow space directly above the return address.
+        if (shadowSpace)
+            emit(sub(reg(Register::SP, Size::QWord), intConst(shadowSpace)));
+        // System V variadic calls (printf, ...) read the number of vector
+        // registers used from al; we never pass floats in registers.
+        if (m_platform == Platform::Mac)
+            emit(move(intConst(0), reg(Register::AX, Size::DWord)));
 
         emit(call(node.funcToken.value));
-        emit(add(reg(Register::SP, Size::QWord), intConst(8 * stackArgs + stackPadding)));
 
-        // Size the return-value register to the call's result type. Hardcoding
-        // DWord truncates 64-bit returns (pointers, i64, str) because the
-        // surrounding move legalization then sign-extends eax into rax.
-        m_result = reg(Register::AX, resultSize(node));
+        int64_t cleanup = alignPadding + 8 * (int64_t)stackArgs + shadowSpace;
+        if (cleanup)
+            emit(add(reg(Register::SP, Size::QWord), intConst(cleanup)));
+
+        // Copy the return value out of AX right away so later code cannot
+        // overwrite it. Size it to the call's result type (64-bit returns).
+        m_result = spill(reg(Register::AX, resultSize(node)));
     }
 
     void CodeGenerator::visit(MemberAccess& node) {
@@ -586,11 +678,12 @@ namespace Fractal {
     void CodeGenerator::visit(CastExpression& node) {
         Size typeSize = getTypeSize(node.target);
         OperandPtr temp = std::make_shared<TempOperand>(allocateStack(typeSize), typeSize);
+        // Moving between different sizes is handled by legalization
+        // (sign-extension when widening, low bits when narrowing). The inner
+        // operand must not be resized in place: it may be a variable's slot.
         OperandPtr inner = generate(node.expr.get());
-        if (inner) {
-            inner->setSize(typeSize);
+        if (inner)
             emit(move(inner, temp));
-        }
         m_result = temp;
     }
 
@@ -605,13 +698,12 @@ namespace Fractal {
         if (!id) {
             // SemanticAnalyzer also accepts MemberAccess as addressable, but
             // until MemberAccess codegen lands there's nothing to lower.
-            notImplemented("AddressOf of a non-identifier target",
-                           node.expr ? Position{} : Position{});
+            notImplemented("AddressOf of a non-identifier target", node.position);
             return;
         }
 
-        auto it = m_localVarMap.find(id->idToken.value);
-        if (it == m_localVarMap.end()) {
+        OperandPtr storage = lookupVariable(id->idToken.value);
+        if (!storage) {
             notImplemented("AddressOf of unknown identifier '" + id->idToken.value + "'",
                            id->idToken.position);
             return;
@@ -620,7 +712,7 @@ namespace Fractal {
         OperandPtr resultSlot =
             std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
         OperandPtr scratch = reg(Register::R10, Size::QWord);
-        emit(lea(it->second, scratch));   // lea r10, [rbp - X]
+        emit(lea(storage, scratch));      // lea r10, [rbp - X] / [rel global]
         emit(move(scratch, resultSlot));  // mov [rbp - Y], r10
         m_result = resultSlot;
     }
@@ -649,8 +741,7 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(IndexExpression& node) {
-        (void)node;
-        notImplemented("IndexExpression", {});
+        notImplemented("IndexExpression", node.bracketToken.position);
     }
 
     // -- Instruction factories --------------------------------------------------
@@ -779,14 +870,32 @@ namespace Fractal {
         validateInstructions(&func->instructions);
     }
 
-    static bool isTemp(OperandPtr operand) {
-        return operand && operand->getType() == OperandType::Temp;
+    // Memory operands: x86 allows at most one per instruction.
+    static bool isMemory(OperandPtr operand) {
+        return operand && (operand->getType() == OperandType::Temp
+                           || operand->getType() == OperandType::Global);
+    }
+
+    static bool isLargeImmediate(OperandPtr operand) {
+        return operand && operand->getType() == OperandType::IntegerConstant
+            && !static_cast<const IntegerConstant*>(operand.get())->fitsImm32();
+    }
+
+    // An immediate that does not fit in 32 bits can only be used by
+    // `mov reg, imm64`: load it into R10 first and use R10 instead.
+    OperandPtr CodeGenerator::validateImmediate(InstructionList* instructions, size_t i,
+                                                OperandPtr operand) {
+        if (!isLargeImmediate(operand)) return operand;
+        OperandPtr scratchReg = reg(Register::R10, Size::QWord);
+        instructions->emplace(instructions->begin() + i, move(operand, scratchReg));
+        return scratchReg;
     }
 
     void CodeGenerator::validateMoveOperands(InstructionList* instructions, size_t i,
                                              OperandPtr source, OperandPtr* destination) {
-        if (isTemp(source) && isTemp(*destination)) {
-            OperandPtr scratchReg = reg(Register::R10, source->getSize());
+        if (isMemory(source) && isMemory(*destination)) {
+            auto* moveInstruction = static_cast<MoveInstruction*>((*instructions)[i].get());
+            OperandPtr scratchReg = reg(Register::R10, moveInstruction->destSize);
             OperandPtr oldDestination = *destination;
             *destination = scratchReg;
             instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDestination));
@@ -795,8 +904,8 @@ namespace Fractal {
 
     void CodeGenerator::validateBinOperands(InstructionList* instructions, size_t i,
                                             OperandPtr source, OperandPtr* other) {
-        if (isTemp(source) && isTemp(*other)) {
-            OperandPtr scratchReg = reg(Register::R10);
+        if (isMemory(source) && isMemory(*other)) {
+            OperandPtr scratchReg = reg(Register::R10, (*other)->getSize());
             OperandPtr oldOther = *other;
             *other = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldOther, scratchReg));
@@ -808,17 +917,29 @@ namespace Fractal {
         if (!moveInstruction->source || !moveInstruction->destination)
             return;
 
+        // `mov mem, imm64` does not exist; go through R10.
+        if (isLargeImmediate(moveInstruction->source) && isMemory(moveInstruction->destination)) {
+            OperandPtr scratch = validateImmediate(instructions, i, moveInstruction->source);
+            moveInstruction = static_cast<MoveInstruction*>((*instructions)[i + 1].get());
+            moveInstruction->source = scratch;
+            moveInstruction->srcSize = Size::QWord;
+            return; // the moved instruction is revisited at index i + 1
+        }
+
         if (moveInstruction->destSize < moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
             moveInstruction->srcSize = moveInstruction->destSize;
         }
         if (moveInstruction->destSize > moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
-            OperandPtr scratchReg = reg(Register::AX, moveInstruction->destination->getSize());
-            OperandPtr oldDest = moveInstruction->destination;
-            moveInstruction->destination = scratchReg;
             moveInstruction->signExtend = true;
-            instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDest));
+            // movsx needs a register destination; widen into AX, then store.
+            if (moveInstruction->destination->getType() != OperandType::Register) {
+                OperandPtr scratchReg = reg(Register::AX, moveInstruction->destSize);
+                OperandPtr oldDest = moveInstruction->destination;
+                moveInstruction->destination = scratchReg;
+                instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDest));
+            }
         } else {
             validateMoveOperands(instructions, i, moveInstruction->source,
                                  &moveInstruction->destination);
@@ -827,18 +948,31 @@ namespace Fractal {
 
     void CodeGenerator::validateAdd(InstructionList* instructions, size_t i) {
         auto* addInstruction = static_cast<AddInstruction*>((*instructions)[i].get());
+        OperandPtr other = validateImmediate(instructions, i, addInstruction->other);
+        addInstruction = static_cast<AddInstruction*>((*instructions)[other == addInstruction->other ? i : i + 1].get());
+        addInstruction->other = other;
         validateBinOperands(instructions, i, addInstruction->destination, &addInstruction->other);
     }
 
     void CodeGenerator::validateSub(InstructionList* instructions, size_t i) {
         auto* subInstruction = static_cast<SubtractInstruction*>((*instructions)[i].get());
+        OperandPtr other = validateImmediate(instructions, i, subInstruction->other);
+        subInstruction = static_cast<SubtractInstruction*>((*instructions)[other == subInstruction->other ? i : i + 1].get());
+        subInstruction->other = other;
         validateBinOperands(instructions, i, subInstruction->destination, &subInstruction->other);
     }
 
     void CodeGenerator::validateMul(InstructionList* instructions, size_t i) {
         auto* mulInstruction = static_cast<MultiplyInstruction*>((*instructions)[i].get());
-        if (isTemp(mulInstruction->destination)) {
-            OperandPtr scratchReg = reg(Register::R11);
+        OperandPtr other = validateImmediate(instructions, i, mulInstruction->other);
+        if (other != mulInstruction->other) {
+            mulInstruction = static_cast<MultiplyInstruction*>((*instructions)[i + 1].get());
+            mulInstruction->other = other;
+            return; // revisited at index i + 1
+        }
+        // imul needs a register destination.
+        if (isMemory(mulInstruction->destination)) {
+            OperandPtr scratchReg = reg(Register::R11, mulInstruction->destination->getSize());
             OperandPtr oldDestination = mulInstruction->destination;
             mulInstruction->destination = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldDestination, scratchReg));
@@ -853,9 +987,25 @@ namespace Fractal {
 
     void CodeGenerator::validateCmp(InstructionList* instructions, size_t i) {
         auto* cmpInstruction = static_cast<CompareInstruction*>((*instructions)[i].get());
+        if (!cmpInstruction->left || !cmpInstruction->right)
+            return;
+        OperandPtr right = validateImmediate(instructions, i, cmpInstruction->right);
+        if (right != cmpInstruction->right) {
+            cmpInstruction = static_cast<CompareInstruction*>((*instructions)[i + 1].get());
+            cmpInstruction->right = right;
+            return; // revisited at index i + 1
+        }
+        // The left operand must be a register (when it is a constant) or the
+        // only memory operand. Size the scratch register to the comparison:
+        // the left value's size, or the right's when the left is a constant.
         if (cmpInstruction->left->getType() == OperandType::IntegerConstant ||
-            isTemp(cmpInstruction->left)) {
-            OperandPtr scratchReg = reg(Register::AX);
+            (isMemory(cmpInstruction->left) && isMemory(cmpInstruction->right))) {
+            Size sz = cmpInstruction->left->getType() == OperandType::IntegerConstant
+                          ? (cmpInstruction->right->getType() == OperandType::IntegerConstant
+                                 ? Size::DWord
+                                 : cmpInstruction->right->getSize())
+                          : cmpInstruction->left->getSize();
+            OperandPtr scratchReg = reg(Register::AX, sz);
             OperandPtr oldLeft = cmpInstruction->left;
             cmpInstruction->left = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldLeft, scratchReg));
@@ -864,11 +1014,16 @@ namespace Fractal {
 
     void CodeGenerator::validatePush(InstructionList* instructions, size_t i) {
         auto* pushInstruction = static_cast<PushInstruction*>((*instructions)[i].get());
-        if (pushInstruction->src->getType() != OperandType::IntegerConstant &&
-            pushInstruction->src->getSize() != Size::QWord) {
+        if (!pushInstruction->src)
+            return;
+        // push takes a 64-bit operand or a 32-bit immediate.
+        if (isLargeImmediate(pushInstruction->src) ||
+            (pushInstruction->src->getType() != OperandType::IntegerConstant &&
+             pushInstruction->src->getSize() != Size::QWord)) {
             OperandPtr scratchReg = reg(Register::AX, Size::QWord);
             instructions->emplace(instructions->begin() + i,
                                   move(pushInstruction->src, scratchReg));
+            pushInstruction = static_cast<PushInstruction*>((*instructions)[i + 1].get());
             pushInstruction->src = scratchReg;
         }
     }

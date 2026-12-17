@@ -146,3 +146,70 @@ TEST_CASE("e2e: nested deref-assign @@pp = 99 mutates the leaf") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("assign_through_nested_pointer"), 99);
 }
+
+// -- Regression tests for the bug-fix pass (one program per fixed bug) ----
+
+TEST_CASE("e2e: nested call arguments keep earlier arguments") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("nested_call_args"), 7);
+}
+
+TEST_CASE("e2e: comparing two call results") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("compare_calls"), 1);
+}
+
+TEST_CASE("e2e: cast does not resize the source variable") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("cast_keeps_variable"), 1);
+}
+
+TEST_CASE("e2e: or treats any non-zero value as true") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("logical_or_nonzero"), 1);
+}
+
+TEST_CASE("e2e: logical not") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("logical_not"), 1);
+}
+
+TEST_CASE("e2e: 64-bit division") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("div_i64"), 6);
+}
+
+TEST_CASE("e2e: 64-bit multiply with a large literal") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("mul_i64_large_literal"), 10);
+}
+
+TEST_CASE("e2e: global variables") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("globals"), 12);
+}
+
+TEST_CASE("e2e: forward and recursive calls") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("forward_call"), 55);
+}
+
+TEST_CASE("e2e: pointer arithmetic") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("pointer_arithmetic"), 8);
+}
+
+TEST_CASE("e2e: null pointer") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("null_pointer"), 9);
+}
+
+TEST_CASE("e2e: arguments passed on the stack") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("stack_arguments"), 91);
+}
+
+TEST_CASE("e2e: printf with an aligned stack") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("printf_aligned"), 2);
+}

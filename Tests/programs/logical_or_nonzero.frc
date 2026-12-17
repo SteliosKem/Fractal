@@ -1,0 +1,11 @@
+<define>
+
+// Any non-zero value is true, not only 1.
+fn main(): i32 {
+    let a: i32 = 2;
+    let b: i32 = 0;
+    if a or b => return 1;
+    return 0;
+}
+
+<!define>

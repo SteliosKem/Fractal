@@ -39,7 +39,8 @@ namespace Fractal {
 		IntegerConstant,
 		Register,
 		Temp,
-		Indirect   // `[reg]` — memory through a pointer held in a register
+		Indirect,  // `[reg]` — memory through a pointer held in a register
+		Global     // `[rel symbol]` — a global variable in the data section
 	};
 
 	enum class Register : uint8_t {
@@ -74,19 +75,24 @@ namespace Fractal {
 		virtual ~Operand() = default;
 		virtual OperandType getType() const { return OperandType::Operand; }
 		virtual Size getSize() const { return Size::DWord; }
-		virtual void setSize(Size size) {}
 		virtual void print() const {}
 	};
 
-	using OperandPtr = std::shared_ptr<Operand>;
+	// Operands are immutable values shared between instructions. To change an
+	// operand's size, build a new operand; never mutate a shared one (doing so
+	// used to resize a variable's stack slot everywhere it was used).
+	using OperandPtr = std::shared_ptr<const Operand>;
 
 	class IntegerConstant : public Operand {
 	public:
 		IntegerConstant(int64_t integer) : integer{ integer } {}
 		virtual OperandType getType() const override { return OperandType::IntegerConstant; }
 		void print() const override { std::cout << integer; }
+		// x86 instructions only take sign-extended 32-bit immediates, except
+		// `mov reg, imm64`.
+		bool fitsImm32() const { return integer >= INT32_MIN && integer <= INT32_MAX; }
 	public:
-		int64_t integer;
+		const int64_t integer;
 	};
 
 	class RegisterOperand : public Operand {
@@ -95,22 +101,20 @@ namespace Fractal {
 		virtual OperandType getType() const override { return OperandType::Register; }
 		void print() const override { std::cout << '%' << (int)reg; }
 		virtual Size getSize() const override { return size; }
-		virtual void setSize(Size _size) override { size = _size; }
 	public:
-		Register reg;
-		Size size;
+		const Register reg;
+		const Size size;
 	};
 
 	class TempOperand : public Operand {
 	public:
-		TempOperand(int64_t stackOffest, Size size) : stackOffest{ stackOffest }, size{ size } {}
+		TempOperand(int64_t stackOffset, Size size) : stackOffset{ stackOffset }, size{ size } {}
 		virtual OperandType getType() const override { return OperandType::Temp; }
-		void print() const override { std::cout << "Stack access " << stackOffest; }
+		void print() const override { std::cout << "Stack access " << stackOffset; }
 		virtual Size getSize() const override { return size; }
-		virtual void setSize(Size _size) override { size = _size; }
 	public:
-		int64_t stackOffest;
-		Size size;
+		const int64_t stackOffset;
+		const Size size;
 	};
 
 	// Memory through a register: `SIZE [reg]`. Used to lower Dereference. The
@@ -122,10 +126,22 @@ namespace Fractal {
 		virtual OperandType getType() const override { return OperandType::Indirect; }
 		void print() const override { std::cout << "[" << (int)baseReg << "]"; }
 		virtual Size getSize() const override { return size; }
-		virtual void setSize(Size _size) override { size = _size; }
 	public:
-		Register baseReg;
-		Size size;
+		const Register baseReg;
+		const Size size;
+	};
+
+	// A global variable, addressed RIP-relative: `SIZE [rel symbol]`. The
+	// symbol is mangled for the platform at emission time.
+	class GlobalOperand : public Operand {
+	public:
+		GlobalOperand(std::string symbol, Size size) : symbol{ std::move(symbol) }, size{ size } {}
+		virtual OperandType getType() const override { return OperandType::Global; }
+		void print() const override { std::cout << "Global " << symbol; }
+		virtual Size getSize() const override { return size; }
+	public:
+		const std::string symbol;
+		const Size size;
 	};
 
 	class Instruction {
@@ -379,12 +395,16 @@ namespace Fractal {
 		}
 	};
 
+	// Sign-extends the dividend before idiv: `cdq` (eax -> edx:eax) for 32-bit
+	// division, `cqo` (rax -> rdx:rax) for 64-bit division.
 	class CdqInstruction : public Instruction {
 	public:
-		CdqInstruction() = default;
+		CdqInstruction(Size size = Size::DWord) : size{ size } {}
 		INSTR_TYPE(Cdq)
 		virtual void print() const override {
-			std::cout << "cdq\n";
+			std::cout << (size == Size::QWord ? "cqo\n" : "cdq\n");
 		}
+	public:
+		Size size;
 	};
 }

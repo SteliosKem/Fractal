@@ -1,0 +1,14 @@
+<define>
+
+// p + n advances by n elements; q - p counts elements.
+fn main(): i32 {
+    let a: i64 = 5;
+    let p: (i64) = &a;
+    let q: (i64) = p + 3;
+    let d: i64 = q - p;
+    let r: i32 = d + @(q - 3);
+    if q > p => return r;
+    return 0;
+}
+
+<!define>

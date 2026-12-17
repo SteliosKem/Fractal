@@ -1,0 +1,12 @@
+<define>
+
+// 64-bit division needs cqo, not cdq.
+fn main(): i32 {
+    let a: i64 = -8;
+    let b: i64 = 2;
+    let c: i64 = a / b;
+    let r: i32 = c + 10;
+    return r;
+}
+
+<!define>

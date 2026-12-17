@@ -1,0 +1,13 @@
+<define>
+
+// Globals live in the data section and can be read and written.
+let big: i64 = 5000000000;
+let g: i32 = -3;
+fn main(): i32 {
+    g = g + 10;
+    let x: i64 = big / 1000000000;
+    let r: i32 = x;
+    return r + g;
+}
+
+<!define>

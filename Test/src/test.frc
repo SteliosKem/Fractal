@@ -1,11 +1,10 @@
-/* Sample Fractal main file. 
-This file, which has the same name as the project, acts as the main function of the program.
-Program execution starts from the first statement outside of the definitions header. */
+/* Sample Fractal main file.
+This file has the same name as the project. Program execution starts at fn main(). */
 
 <define>
 
 @external
-fn printf(fmt: str): i32;
+fn printf(fmt: str, value: i32): i32;
 
 /*class MyClass {
     public fn hello() {
@@ -17,14 +16,12 @@ fn printf(fmt: str): i32;
     }
 }*/
 
-@internal
-fn m(a: (str)): str {
-    return @a;
-}
-
 fn main(): i32 {
-    let arr: [i32] = [1, 2, 3, 4, 5];
-    return arr[2];
+    let a: i32 = 10;
+    let b: (i32) = &a;
+    @b = @b - 1;
+    printf("a = %d\n", a);
+    return a;
 }
 
 <!define>

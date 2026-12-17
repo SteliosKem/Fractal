@@ -34,8 +34,143 @@ static bool isSideEffecting(Expression* e) {
         || dynamic_cast<Assignment*>(e);
 }
 
+// Best-effort source position of an expression, for error messages.
+static Position exprPosition(Expression* e) {
+    if (!e) return {};
+    if (auto* n = dynamic_cast<Identifier*>(e)) return n->idToken.position;
+    if (auto* n = dynamic_cast<IntegerLiteral*>(e)) return n->position;
+    if (auto* n = dynamic_cast<FloatLiteral*>(e)) return n->position;
+    if (auto* n = dynamic_cast<StringLiteral*>(e)) return n->position;
+    if (auto* n = dynamic_cast<CharacterLiteral*>(e)) return n->position;
+    if (auto* n = dynamic_cast<NullPointer*>(e)) return n->position;
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
+    if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
+    if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
+    if (auto* n = dynamic_cast<Assignment*>(e)) return n->operatorToken.position;
+    if (auto* n = dynamic_cast<MemberAccess*>(e)) return n->operatorToken.position;
+    if (auto* n = dynamic_cast<IndexExpression*>(e)) return n->bracketToken.position;
+    if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return n->position;
+    if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return n->position;
+    if (auto* n = dynamic_cast<CastExpression*>(e)) return exprPosition(n->expr.get());
+    return {};
+}
+
+// Folds the constant expressions allowed as global initializers: integer
+// literals, `&null`, unary minus / bitwise not, and analyzer-inserted casts.
+static bool evalConstant(Expression* e, int64_t& out) {
+    if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
+    if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
+    if (auto* n = dynamic_cast<CastExpression*>(e)) return evalConstant(n->expr.get(), out);
+    if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
+        if (!evalConstant(n->expression.get(), out)) return false;
+        if (n->operatorToken.type == MINUS) { out = -out; return true; }
+        if (n->operatorToken.type == TILDE) { out = ~out; return true; }
+    }
+    return false;
+}
+
+// True if `s` contains a `break` that exits the enclosing loop (breaks in
+// nested loops belong to those loops and are ignored).
+static bool containsBreak(Statement* s) {
+    if (!s) return false;
+    if (dynamic_cast<BreakStatement*>(s)) return true;
+    if (auto* c = dynamic_cast<CompoundStatement*>(s)) {
+        for (auto& st : c->statements)
+            if (containsBreak(st.get())) return true;
+        return false;
+    }
+    if (auto* i = dynamic_cast<IfStatement*>(s))
+        return containsBreak(i->ifBody.get()) || containsBreak(i->elseBody.get());
+    return false;
+}
+
+// True if every control-flow path through `s` ends in a `return`.
+static bool alwaysReturns(Statement* s) {
+    if (!s) return false;
+    if (dynamic_cast<ReturnStatement*>(s)) return true;
+    if (auto* c = dynamic_cast<CompoundStatement*>(s)) {
+        for (auto& st : c->statements)
+            if (alwaysReturns(st.get())) return true;
+        return false;
+    }
+    if (auto* i = dynamic_cast<IfStatement*>(s))
+        return i->elseBody && alwaysReturns(i->ifBody.get()) && alwaysReturns(i->elseBody.get());
+    // `loop` never falls through unless something breaks out of it.
+    if (auto* l = dynamic_cast<LoopStatement*>(s)) return !containsBreak(l->loopBody.get());
+    return false;
+}
+
+// Size in bytes of the value a pointer of type `pointerType` points at.
+static int64_t pointeeSize(const TypePtr& pointerType) {
+    return (int64_t)typeSize(std::static_pointer_cast<const PointerType>(pointerType)->pointingType);
+}
+
 
 // -- Symbol lookup -----------------------------------------------------------
+
+const SymbolEntry* SemanticAnalyzer::lookup(const std::string& name) {
+    for (int32_t i = (int32_t)m_localStack.size() - 1; i >= 0; i--) {
+        auto it = m_localStack[i].find(name);
+        if (it != m_localStack[i].end()) return &it->second;
+    }
+    auto it = m_globalTable.find(name);
+    return it != m_globalTable.end() ? &it->second : nullptr;
+}
+
+bool SemanticAnalyzer::validateType(const TypePtr& type, const Position& pos) {
+    if (!type) return true;
+    switch (type->typeInfo()) {
+    case TypeInfo::UserDefined: {
+        const std::string& name = std::static_pointer_cast<const UserDefinedType>(type)->name;
+        if (std::find(m_userDefinedTypes.begin(), m_userDefinedTypes.end(), name)
+            == m_userDefinedTypes.end()) {
+            m_errorHandler->reportError({"Unknown type '" + name + "'", pos});
+            return false;
+        }
+        return true;
+    }
+    case TypeInfo::Pointer:
+        return validateType(std::static_pointer_cast<const PointerType>(type)->pointingType, pos);
+    case TypeInfo::Array:
+        return validateType(std::static_pointer_cast<const ArrayType>(type)->arrayType, pos);
+    default:
+        return true;
+    }
+}
+
+void SemanticAnalyzer::declareTypes(Definition* d) {
+    if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
+        m_userDefinedTypes.push_back(c->className);
+    } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
+        declareTypes(dec->definition.get());
+    }
+}
+
+void SemanticAnalyzer::declareFunctions(Definition* d) {
+    if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
+        declareFunctions(dec->definition.get());
+        return;
+    }
+    auto* f = dynamic_cast<FunctionDefinition*>(d);
+    if (!f) return;
+
+    if (findNameGlobal(f->nameToken)) {
+        m_errorHandler->reportError(
+            {"Function '" + f->nameToken.value + "' is already defined", f->nameToken.position});
+        m_ok = false;
+        return;
+    }
+
+    if (!validateType(f->returnType, f->nameToken.position)) { m_ok = false; return; }
+    std::vector<TypePtr> parameterTypes;
+    parameterTypes.reserve(f->parameterList.size());
+    for (auto& param : f->parameterList) {
+        if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        parameterTypes.push_back(param->type);
+    }
+    m_globalTable[f->nameToken.value] = SymbolEntry{
+        f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes)};
+}
 
 bool SemanticAnalyzer::findNameGlobal(const Token& nameToken) {
     return m_globalTable.find(nameToken.value) != m_globalTable.end();
@@ -62,6 +197,8 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_program = program;
 
     // Reset per-run state so the analyzer is safe to reuse across files.
+    m_globalTable.clear();
+    m_userDefinedTypes.clear();
     m_localStack.clear();
     m_loopStack.clear();
     m_currentFunction = nullptr;
@@ -70,10 +207,24 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_ok = true;
     m_saveMode = false;
 
+    // Pass 1: declare class names, then every function signature, so bodies
+    // can refer to functions and types defined later in the file.
+    for (auto& definition : m_program->definitions) declareTypes(definition.get());
+    for (auto& definition : m_program->definitions) {
+        declareFunctions(definition.get());
+        if (!m_ok) return false;
+    }
+
+    // Pass 2: analyze bodies and globals in source order.
     for (auto& definition : m_program->definitions) {
         analyzeDef(definition);
         if (!m_ok) return false;
     }
+
+    if (!m_program->statements.empty())
+        m_errorHandler->reportWarning(
+            {"Statements outside <define> are checked but not compiled; "
+             "put executable code inside fn main()", {}});
 
     pushScope();
     for (auto& statement : m_program->statements) {
@@ -108,19 +259,26 @@ void SemanticAnalyzer::analyzeDef(DefinitionPtr& d) {
 // -- Expressions: leaves -----------------------------------------------------
 
 void SemanticAnalyzer::visit(IntegerLiteral& node) {
-    node.expressionType = std::make_shared<FundamentalType>(BasicType::I32);
+    // Literals that do not fit in 32 bits are typed i64.
+    bool fits32 = node.value >= INT32_MIN && node.value <= INT32_MAX;
+    node.expressionType = fundamental(fits32 ? BasicType::I32 : BasicType::I64);
 }
 
 void SemanticAnalyzer::visit(FloatLiteral& node) {
-    node.expressionType = std::make_shared<FundamentalType>(BasicType::F32);
+    node.expressionType = fundamental(BasicType::F32);
 }
 
 void SemanticAnalyzer::visit(StringLiteral& node) {
-    node.expressionType = std::make_shared<FundamentalType>(BasicType::String);
+    node.expressionType = fundamental(BasicType::String);
 }
 
 void SemanticAnalyzer::visit(CharacterLiteral& node) {
-    node.expressionType = std::make_shared<FundamentalType>(BasicType::Character);
+    node.expressionType = fundamental(BasicType::Character);
+}
+
+void SemanticAnalyzer::visit(NullPointer& node) {
+    static const TypePtr nullPointer = std::make_shared<PointerType>(fundamental(BasicType::Null));
+    node.expressionType = nullPointer;
 }
 
 // -- Expressions: composites -------------------------------------------------
@@ -152,27 +310,116 @@ void SemanticAnalyzer::visit(ArrayList& node) {
     node.elementType = firstType;
 }
 
+static bool isComparison(TokenType t) {
+    return t == LESS || t == LESS_EQUAL || t == GREATER || t == GREATER_EQUAL
+        || t == EQUAL_EQUAL || t == BANG_EQUAL;
+}
+
 void SemanticAnalyzer::visit(BinaryOperation& node) {
     analyze(node.left);
     analyze(node.right);
     if (!m_ok) return;
 
-    if (!handleTypeConversion(&node.left, &node.right)) {
+    const TokenType op = node.operatorToken.type;
+    const TypePtr& l = node.left->expressionType;
+    const TypePtr& r = node.right->expressionType;
+
+    auto fail = [&]() {
         m_errorHandler->reportError(
-            {"Cannot operate between '" + node.right->expressionType->typeName()
-                 + "' and '" + node.left->expressionType->typeName() + "' types",
+            {"Cannot use '" + node.operatorToken.value + "' between '" + l->typeName()
+                 + "' and '" + r->typeName() + "'",
              node.operatorToken.position});
         m_ok = false;
+    };
+
+    // `and` / `or` test each side for truthiness independently.
+    if (op == AND || op == OR) {
+        if (!isScalarType(l) || !isScalarType(r)) return fail();
+        node.expressionType = fundamental(BasicType::I32);
         return;
     }
 
-    node.expressionType = node.left->expressionType;
+    if (isPointerType(l) || isPointerType(r)) {
+        analyzePointerOperation(node);
+        return;
+    }
+
+    // Everything else operates on numbers only.
+    if (!(bool)isNumType(l) || !(bool)isNumType(r) || !handleTypeConversion(&node.left, &node.right))
+        return fail();
+
+    node.expressionType = isComparison(op) ? fundamental(BasicType::I32)
+                                           : node.left->expressionType;
+}
+
+void SemanticAnalyzer::analyzePointerOperation(BinaryOperation& node) {
+    const TokenType op = node.operatorToken.type;
+    const TypePtr l = node.left->expressionType;
+    const TypePtr r = node.right->expressionType;
+    const bool lp = isPointerType(l), rp = isPointerType(r);
+
+    auto fail = [&](const std::string& message) {
+        m_errorHandler->reportError({message, node.operatorToken.position});
+        m_ok = false;
+    };
+    auto isNullPointer = [](const TypePtr& t) {
+        return isFundamental(std::static_pointer_cast<const PointerType>(t)->pointingType,
+                             BasicType::Null);
+    };
+
+    // Pointer comparisons: both sides must be compatible pointers.
+    if (isComparison(op)) {
+        if (!lp || !rp || !getCommonPointerType(l, r))
+            return fail("Cannot compare '" + l->typeName() + "' with '" + r->typeName() + "'");
+        node.expressionType = fundamental(BasicType::I32);
+        return;
+    }
+
+    // `p + n`, `p - n`: offset by n elements.
+    if (lp && !rp && (op == PLUS || op == MINUS) && (bool)isNumType(r) && !isNullPointer(l)) {
+        cast(&node.right, fundamental(BasicType::I64));
+        node.rightScale = pointeeSize(l);
+        node.expressionType = l;
+        return;
+    }
+    // `n + p`
+    if (!lp && rp && op == PLUS && (bool)isNumType(l) && !isNullPointer(r)) {
+        cast(&node.left, fundamental(BasicType::I64));
+        node.leftScale = pointeeSize(r);
+        node.expressionType = r;
+        return;
+    }
+    // `p - q`: distance in elements between two pointers of the same type.
+    if (lp && rp && op == MINUS && sameType(l, r) && !isNullPointer(l)) {
+        node.resultDivisor = pointeeSize(l);
+        node.expressionType = fundamental(BasicType::I64);
+        return;
+    }
+
+    fail("Invalid pointer arithmetic: '" + l->typeName() + "' " + node.operatorToken.value
+         + " '" + r->typeName() + "'");
 }
 
 void SemanticAnalyzer::visit(UnaryOperation& node) {
     analyze(node.expression);
     if (!m_ok) return;
-    node.expressionType = node.expression->expressionType;
+
+    const TypePtr& t = node.expression->expressionType;
+    if (node.operatorToken.type == BANG) {
+        // Logical not: any number or pointer, result is 0 or 1.
+        if (isScalarType(t)) {
+            node.expressionType = fundamental(BasicType::I32);
+            return;
+        }
+    } else if ((bool)isNumType(t)) {
+        // `-x` and `~x` keep the operand's type.
+        node.expressionType = t;
+        return;
+    }
+    m_errorHandler->reportError({"Cannot apply '" + node.operatorToken.value + "' to type '"
+                                     + t->typeName() + "'",
+                                 node.operatorToken.position});
+    m_ok = false;
 }
 
 void SemanticAnalyzer::visit(Identifier& node) {
@@ -257,12 +504,22 @@ void SemanticAnalyzer::visit(Call& node) {
 }
 
 void SemanticAnalyzer::visit(Assignment& node) {
-    // Only lvalues are assignable.
-    if (!isLvalue(node.left.get())) {
+    // Only lvalues are assignable, and a call's result is a temporary.
+    if (!isLvalue(node.left.get()) || dynamic_cast<Call*>(node.left.get())) {
         m_errorHandler->reportError(
             {"Cannot assign to non-lvalues", node.operatorToken.position});
         m_ok = false;
         return;
+    }
+
+    if (auto* id = dynamic_cast<Identifier*>(node.left.get())) {
+        const SymbolEntry* symbol = lookup(id->idToken.value);
+        if (symbol && symbol->isConst) {
+            m_errorHandler->reportError(
+                {"Cannot assign to constant '" + id->idToken.value + "'", id->idToken.position});
+            m_ok = false;
+            return;
+        }
     }
 
     analyze(node.left);
@@ -322,7 +579,7 @@ void SemanticAnalyzer::visit(DereferenceExpression& node) {
         m_errorHandler->reportError(
             {"Expected pointer type for dereferencing, got '"
                  + node.expr->expressionType->typeName() + "'",
-             {}});
+             node.position});
         m_ok = false;
         return;
     }
@@ -336,14 +593,13 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
 
     node.expressionType = std::make_shared<PointerType>(node.expr->expressionType);
     if (!isAddressable(node.expr.get())) {
-        m_errorHandler->reportError({"Cannot get address of a non-lvalue", {}});
+        m_errorHandler->reportError({"Cannot get address of a non-lvalue", node.position});
         m_ok = false;
     }
 }
 
 void SemanticAnalyzer::visit(IndexExpression& node) {
-    (void)node;
-    m_errorHandler->reportError({"Index expression is not yet supported in semantic analysis (array layouts are not implemented)", {}});
+    m_errorHandler->reportError({"Index expression is not yet supported in semantic analysis (array layouts are not implemented)", node.bracketToken.position});
     m_ok = false;
 }
 
@@ -363,8 +619,19 @@ void SemanticAnalyzer::visit(CompoundStatement& node) {
     popScope();
 }
 
+// Conditions must be numbers or pointers; codegen compares them against 0.
+static bool checkCondition(Expression* condition, ErrorHandler* errorHandler) {
+    if (isScalarType(condition->expressionType)) return true;
+    errorHandler->reportError({"Condition must be a number or a pointer, got '"
+                                   + condition->expressionType->typeName() + "'",
+                               exprPosition(condition)});
+    return false;
+}
+
 void SemanticAnalyzer::visit(IfStatement& node) {
     analyze(node.condition);
+    if (!m_ok) return;
+    if (!checkCondition(node.condition.get(), m_errorHandler)) { m_ok = false; return; }
     analyze(node.ifBody);
     if (node.elseBody) analyze(node.elseBody);
 }
@@ -378,6 +645,7 @@ void SemanticAnalyzer::visit(LoopStatement& node) {
 void SemanticAnalyzer::visit(WhileStatement& node) {
     m_loopStack.push_back(m_loopIndex++);
     analyze(node.condition);
+    if (m_ok && !checkCondition(node.condition.get(), m_errorHandler)) m_ok = false;
     analyze(node.loopBody);
     m_loopStack.pop_back();
 }
@@ -454,16 +722,13 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
 }
 
 void SemanticAnalyzer::visit(FunctionDefinition& node) {
-    pushScope();
-
-    if (findNameGlobal(node.nameToken)) {
-        m_errorHandler->reportError(
-            {"Function '" + node.nameToken.value + "' is already defined",
-             node.nameToken.position});
-        m_ok = false;
-        popScope();
-        return;
+    // The signature was registered by declareFunctions() in pass 1.
+    if (!findNameGlobal(node.nameToken)) {
+        declareFunctions(&node);
+        if (!m_ok) return;
     }
+
+    pushScope();
 
     if (!analyzeParameters(node.parameterList)) {
         m_ok = false;
@@ -471,25 +736,47 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
         return;
     }
 
-    std::vector<TypePtr> parameterTypes;
-    parameterTypes.reserve(node.parameterList.size());
-    for (auto& param : node.parameterList) parameterTypes.push_back(param->type);
-
-    m_currentFunction = std::make_shared<FunctionType>(node.returnType, parameterTypes);
-    m_globalTable[node.nameToken.value] =
-        SymbolEntry{node.nameToken.value, m_currentFunction};
-
+    // External functions have no body to check.
     if (m_saveMode) {
         popScope();
         return;
     }
 
+    m_currentFunction =
+        std::static_pointer_cast<const FunctionType>(m_globalTable[node.nameToken.value].type);
     analyze(node.functionBody);
+
+    // A function with a return type must not fall off its end.
+    if (m_ok && !isFundamental(node.returnType, BasicType::Null)
+        && !alwaysReturns(node.functionBody.get())) {
+        m_errorHandler->reportError(
+            {"Function '" + node.nameToken.value + "' does not return a value on every path",
+             node.nameToken.position});
+        m_ok = false;
+    }
+
     m_currentFunction = nullptr;
     popScope();
 }
 
 void SemanticAnalyzer::visit(VariableDefinition& node) {
+    if (!validateType(node.variableType, node.nameToken.position)) { m_ok = false; return; }
+
+    if (node.isConst && !node.initializer) {
+        m_errorHandler->reportError(
+            {"Constant '" + node.nameToken.value + "' must be initialized",
+             node.nameToken.position});
+        m_ok = false;
+        return;
+    }
+    if (m_saveMode && node.initializer) {
+        m_errorHandler->reportError(
+            {"External variable '" + node.nameToken.value + "' cannot have an initializer",
+             node.nameToken.position});
+        m_ok = false;
+        return;
+    }
+
     if (node.initializer) {
         analyze(node.initializer);
         if (!m_ok) return;
@@ -506,7 +793,18 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         }
     }
 
+    if (!m_ok) return;
+
     if (node.isGlobal) {
+        // Globals live in the data section, so their value must be known now.
+        if (node.initializer && !evalConstant(node.initializer.get(), node.constantValue)) {
+            m_errorHandler->reportError(
+                {"Global variable '" + node.nameToken.value
+                     + "' must be initialized with an integer constant",
+                 node.nameToken.position});
+            m_ok = false;
+            return;
+        }
         if (findNameGlobal(node.nameToken)) {
             m_errorHandler->reportError(
                 {"Variable '" + node.nameToken.value + "' is already defined globally",
@@ -515,7 +813,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             return;
         }
         m_globalTable[node.nameToken.value] =
-            SymbolEntry{node.nameToken.value, node.variableType};
+            SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
     } else {
         if (findNameLocal(node.nameToken) > -1) {
             m_errorHandler->reportError(
@@ -525,18 +823,23 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             return;
         }
         topScope()[node.nameToken.value] =
-            SymbolEntry{node.nameToken.value, node.variableType};
+            SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
     }
 }
 
 void SemanticAnalyzer::visit(ClassDefinition& node) {
-    m_userDefinedTypes.push_back(node.className);
+    // The class name was registered by declareTypes() in pass 1; class
+    // bodies are not analyzed yet.
+    (void)node;
 }
 
 void SemanticAnalyzer::visit(DecoratedDefinition& node) {
-    if (node.decorator == Decorator::External) {
-        analyzeDef(node.definition);
-    }
+    // @external definitions are declarations only (no body / initializer);
+    // @internal definitions are analyzed like undecorated ones.
+    bool saved = m_saveMode;
+    m_saveMode = node.decorator == Decorator::External;
+    analyzeDef(node.definition);
+    m_saveMode = saved;
 }
 
 // -- Type conversion helpers (unchanged) ------------------------------------
@@ -556,10 +859,22 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
     Size x = isNumType((*original)->expressionType);
-    Size y = isNumType(target);
-    if ((bool)x && (bool)y) {
-        cast(original, target);
-        return true;
+    if((bool)x) {
+        Size y = isNumType(target);
+        if((bool)y) {
+            cast(original, target);
+            return true;
+        }
+        return false;
+    }
+    // Pointers convert only to the same pointer type, or from `&null` to any
+    // pointer type.
+    if (isPointerType((*original)->expressionType) && isPointerType(target)) {
+        auto common = getCommonPointerType((*original)->expressionType, target);
+        if (common && sameType(*common, target)) {
+            cast(original, target);
+            return true;
+        }
     }
     return false;
 }

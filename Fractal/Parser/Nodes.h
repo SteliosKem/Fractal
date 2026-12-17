@@ -71,6 +71,15 @@ namespace Fractal {
 		Position position;
 	};
 
+	class NullPointer : public Expression {
+	public:
+		NullPointer(const Position& position) : position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override { std::cout << "Null Pointer"; }
+	public:
+		Position position;
+	};
+
 	class FloatLiteral : public Expression {
 	public:
 		FloatLiteral(double value, const Position& position) : value{ value }, position{ position } {}
@@ -159,6 +168,13 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+
+		// Pointer arithmetic, filled in by the SemanticAnalyzer. `p + n`
+		// multiplies n by the pointee size (rightScale); `n + p` sets
+		// leftScale; `p - q` divides the byte difference by resultDivisor.
+		int64_t leftScale{ 1 };
+		int64_t rightScale{ 1 };
+		int64_t resultDivisor{ 1 };
 	};
 
 	class Identifier : public Expression {
@@ -248,7 +264,8 @@ namespace Fractal {
 
 	class DereferenceExpression : public Expression {
 	public:
-		DereferenceExpression(ExpressionPtr expression) : expr{ std::move(expression) } {}
+		DereferenceExpression(ExpressionPtr expression, const Position& position = {})
+			: expr{ std::move(expression) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Dereference ";
@@ -256,11 +273,13 @@ namespace Fractal {
 		}
 	public:
 		ExpressionPtr expr;
+		Position position;
 	};
 
 	class AddressOfExpression : public Expression {
 	public:
-		AddressOfExpression(ExpressionPtr expression) : expr{ std::move(expression) } {}
+		AddressOfExpression(ExpressionPtr expression, const Position& position = {})
+			: expr{ std::move(expression) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Address of ";
@@ -268,6 +287,7 @@ namespace Fractal {
 		}
 	public:
 		ExpressionPtr expr;
+		Position position;
 	};
 
 	// MISC
@@ -512,6 +532,9 @@ namespace Fractal {
 		ExpressionPtr initializer;
 		bool isConst;
 		bool isGlobal;
+		// Value a global is initialized with in the data section. Computed by
+		// the SemanticAnalyzer, which only accepts constant initializers.
+		int64_t constantValue{ 0 };
 	};
 
 	enum class ClassDecoration {

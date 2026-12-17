@@ -28,6 +28,7 @@ class IntegerLiteral;
 class FloatLiteral;
 class StringLiteral;
 class CharacterLiteral;
+class NullPointer;
 class ArrayList;
 class BinaryOperation;
 class UnaryOperation;
@@ -65,6 +66,7 @@ public:
     virtual void visit(FloatLiteral &) = 0;
     virtual void visit(StringLiteral &) = 0;
     virtual void visit(CharacterLiteral &) = 0;
+    virtual void visit(NullPointer &) = 0;
     virtual void visit(ArrayList &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
