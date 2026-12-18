@@ -418,6 +418,10 @@ namespace Fractal {
             return "l";
         case ComparisonType::LessEqual:
             return "le";
+        case ComparisonType::Below:
+            return "b";
+        case ComparisonType::AboveEqual:
+            return "ae";
         case ComparisonType::None:
             return "mp";
         }

@@ -78,6 +78,11 @@ Fractal create <project_name>      Create a new Fractal project in the cwd
 Fractal build                      Build the project in the cwd
 Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
+
+Options:
+  -v, --verbose          Print tokens, AST, IR, register assignment and asm
+  --no-regalloc          Keep every value in memory (debugging)
+  --no-bounds-checks     Don't check array indexes at runtime
 ```
 
 ### Quick start — your first project
@@ -295,8 +300,11 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
   `(i32)` is expected. Arrays cannot be return values, copied (`let b = a;`)
   or assigned as a whole (`a = b;`).
 - `a[i]` is `@(a + i)`: `i` is any integer, counted in elements. A constant
-  index outside a sized array is a compile-time error; there are no runtime
-  bounds checks.
+  index outside a sized array is a compile-time error. Every other array
+  index is checked at runtime: an index outside the array prints
+  `file.frc:line:col: index 5 is out of bounds for an array of 3 elements` to
+  stderr and exits with code 101. Pointer indexing (`p[i]`) is not checked;
+  `--no-bounds-checks` turns the checks off.
 - After a syntax error the parser skips to the next statement and continues,
   so one compile reports several independent errors.
 

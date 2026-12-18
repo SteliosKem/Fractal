@@ -24,6 +24,7 @@ namespace Fractal {
         bool verbose{ false };   // dump tokens, AST, IR, and asm to stdout
         bool keepAsm{ true };    // keep <name>.asm in intermediate/
         bool registerAllocation{ true }; // false: every temp in a stack slot
+        bool boundsChecks{ true };       // check array indexes at runtime
     };
 
     // Returns a default architecture string for the host machine.

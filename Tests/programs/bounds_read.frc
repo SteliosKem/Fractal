@@ -1,0 +1,10 @@
+<define>
+
+// Reading past the end stops the program with exit code 101.
+fn main(): i32 {
+    let a: [i32, 3] = [1, 2, 3];
+    let i: i32 = 3;
+    return a[i];
+}
+
+<!define>

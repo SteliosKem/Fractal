@@ -607,3 +607,92 @@ array parameters and `.size`, and its sorting example uses `fn sort(a: [i32])`
 1. Runtime bounds checks for indexing (optional, e.g. a `--bounds-checks`
    flag), now that every array knows its size.
 2. Array slices (`a[1..3]` as a `[T]` view).
+
+---
+
+# Runtime bounds checks
+
+Every array index is now checked at runtime, using the size every array
+carries (from its type, or passed with a `[T]` parameter).
+
+**Tests: 169 → 177, all passing.**
+
+## Behaviour
+
+```
+$ ./read_oob
+read_oob.frc:5:13: index 3 is out of bounds for an array of 3 elements
+$ echo $?
+101
+```
+
+- **Checked:** `a[i]` on local and global arrays, `[T, N]` and `[T]`
+  parameters, reads, writes and `&a[i]`. A negative index fails the same
+  check.
+- **Not checked:** constant indexes into sized arrays (the analyzer already
+  rejects bad ones at compile time) and pointer indexing `p[i]` (a pointer has
+  no size).
+- **On by default.** `Fractal --no-bounds-checks` removes them. Exit code 101
+  (as Rust panics use) distinguishes a failed check from normal exit codes.
+
+## Implementation
+
+- **Check:** the IR builder emits `t = index <u size; if t != 0 goto ok`
+  before computing an element's address. A new unsigned IR condition
+  (`Cond::Below`, x86 `jb` / `jae`) makes one comparison cover negative
+  indexes too, and the existing compare-and-branch fusion turns it into
+  `cmp index, size; jb .InBoundsN`.
+- **Failure path:** passes the index, the size, the file name (a string
+  literal) and the line and column of the `[` to a generated function,
+  `__fractal_bounds_error`, which calls `dprintf(2, …)` (stderr) and
+  `exit(101)`; on Windows, `printf` instead of `dprintf`. The function is
+  built in IR (`IRBuilder::addBoundsErrorHandler`) only if a program has a
+  check, so the normal calling convention handles it on both platforms.
+  `dprintf` / `exit` are added to the externs once.
+- **No register cost:** calls now have a `noReturn` flag. Liveness treats a
+  `noReturn` call like a return (nothing is live after it), so the failure
+  call does not force the values it skips over into callee-saved registers.
+  It may clobber caller-saved registers freely, since it never returns.
+- **Options:** `IRBuilderOptions` (`boundsChecks`, `reportWithDprintf`),
+  `CodeGenerator::setBoundsChecks`, `BuildOptions::boundsChecks`, CLI
+  `--no-bounds-checks`.
+
+## Cost
+
+The hot loop from the register-allocation benchmark (100 million array reads
+and nothing else) goes from 0.08 s to 0.11 s with checks, the worst case for
+this feature. Each access adds one `cmp` and one predictable `jb`. Removing
+checks the loop condition already proves (`while i < a.size` with `i` never
+negative) would recover most of this; see next steps.
+
+## Smaller code improvements
+
+- Parameters the function never reads are no longer copied to the stack on
+  entry (`fn count(a: [i32]): i64 { return a.size; }` is now just
+  `mov rax, rsi`).
+- A truncating move within one register (`mov ecx, ecx` after narrowing
+  `rcx`) is no longer emitted.
+
+## Tests
+
+- End-to-end: out-of-bounds read, negative-index write and `[T]` parameter
+  overrun all exit with 101 (the last also without register allocation).
+- IR: a variable index emits one unsigned compare and a `noReturn` call; no
+  check for constant indexes into sized arrays or for pointers; constant
+  indexes into `[T]` parameters are checked; checks can be turned off; the
+  handler is generated only when used.
+- Register allocation: liveness after a `noReturn` call is empty, and a value
+  live across it still gets a caller-saved register.
+
+## Also updated
+
+README (array rules, command-line options) and the Fractal skill
+(`~/.claude/skills/fractal`: SKILL.md, reference.md) now describe the checks,
+the exit code and `--no-bounds-checks`.
+
+## Next steps
+
+1. **Bounds-check elimination:** skip the check when a dominating loop
+   condition proves `index < size` and the index cannot be negative (e.g. it
+   starts at 0 and only grows).
+2. Slices (`a[1..3]` as a `[T]`).

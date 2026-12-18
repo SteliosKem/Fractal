@@ -102,7 +102,9 @@ enum class Op {
     Store,         // *a = b
 };
 
-enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual };
+// Signed comparisons, plus the unsigned Below (used by bounds checks: one
+// `index <u size` test also rejects negative indexes).
+enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Below };
 
 struct Instruction {
     Op op;
@@ -112,6 +114,7 @@ struct Instruction {
     Cond cond{ Cond::Equal };
     std::string label;        // Jump*, Label, Call (function), StringAddress
     std::vector<Value> args;  // Call
+    bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
 };
 
 struct TempInfo {

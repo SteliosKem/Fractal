@@ -1,0 +1,12 @@
+<define>
+
+// [T] parameters are checked against the size passed with them.
+fn last(a: [i32]): i32 {
+    return a[a.size];
+}
+fn main(): i32 {
+    let a: [i32, 4] = [1, 2, 3, 4];
+    return last(a);
+}
+
+<!define>

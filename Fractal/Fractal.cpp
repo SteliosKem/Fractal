@@ -49,6 +49,7 @@ void printUsage() {
         << "  -h, --help                        Show this help\n"
         << "  -v, --verbose                     Dump tokens, AST, IR, and asm\n"
         << "  --no-regalloc                     Keep every value in memory (debugging)\n"
+        << "  --no-bounds-checks                Don't check array indexes at runtime\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
         << "  -f <file>                         Compile a single .frc file\n"
@@ -73,6 +74,7 @@ int main(int argc, char **argv) {
     Fractal::BuildOptions options;
     options.verbose = input.cmdOptionExists("-v") || input.cmdOptionExists("--verbose");
     options.registerAllocation = !input.cmdOptionExists("--no-regalloc");
+    options.boundsChecks = !input.cmdOptionExists("--no-bounds-checks");
 
     const std::string projectName = input.getCmdOption("create");
     if (!projectName.empty()) {

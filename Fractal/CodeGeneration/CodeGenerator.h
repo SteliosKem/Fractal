@@ -47,6 +47,8 @@ public:
     // Turn register allocation off to keep every temp in a stack slot
     // (`Fractal --no-regalloc`); useful for debugging and comparison.
     void setRegisterAllocation(bool enabled) { m_registerAllocation = enabled; }
+    // Runtime array bounds checks (`Fractal --no-bounds-checks` turns off).
+    void setBoundsChecks(bool enabled) { m_boundsChecks = enabled; }
     // Which temp went to which register, per function (`Fractal -v`).
     const std::string& allocationSummary() const { return m_allocationSummary; }
     const CodeGenObjects genObjects() const {
@@ -136,6 +138,7 @@ private:
     Platform m_platform{};
 
     bool m_registerAllocation{ true };
+    bool m_boundsChecks{ true };
     std::string m_allocationSummary{};
 
     // Per-function lowering state.

@@ -22,7 +22,8 @@ using Fractal::IR::ValueKind;
 
 // Builds the IR for `<define> source <!define>`. Returns an empty program if
 // any stage reports an error.
-Fractal::IR::Program buildIR(const std::string &source, const std::string &name) {
+Fractal::IR::Program buildIR(const std::string &source, const std::string &name,
+                             Fractal::IRBuilderOptions options = {}) {
     auto path = std::filesystem::temp_directory_path() / ("fractal_irtest_" + name + ".frc");
     Fractal::writeFile("<define> " + source + " <!define>", path);
 
@@ -33,7 +34,7 @@ Fractal::IR::Program buildIR(const std::string &source, const std::string &name)
     Fractal::IR::Program program;
     if (lexer.analyze(path) && parser.parse(lexer.getTokenList())
         && analyzer.analyze(&parser.program())) {
-        Fractal::IRBuilder builder(&eh);
+        Fractal::IRBuilder builder(&eh, options);
         program = builder.build(parser.program());
     }
     std::error_code ec;
@@ -193,4 +194,53 @@ TEST_CASE("ir: passing a sized array to [T] passes its address and a constant si
     REQUIRE_EQ(call->args.size(), size_t{2});
     CHECK(call->args[1].isConstant());
     CHECK_EQ(call->args[1].constant, int64_t{4});
+}
+
+// -- Bounds checks -----------------------------------------------------------
+
+namespace {
+size_t boundsChecks(const Fractal::IR::Function &f) {
+    return (size_t)std::count_if(f.body.begin(), f.body.end(), [](const auto &in) {
+        return in.op == Op::Call && in.label == Fractal::IRBuilder::BoundsErrorHandler;
+    });
+}
+} // namespace
+
+TEST_CASE("ir: a variable array index is checked with one unsigned compare") {
+    auto p = buildIR("fn f(i: i32): i32 { let a: [i32, 3] = [1, 2, 3]; return a[i]; }", "bc_var");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+    bool below = false, noReturn = false;
+    for (const auto &in : f->body) {
+        if (in.op == Op::Compare && in.cond == Fractal::IR::Cond::Below) below = true;
+        if (in.op == Op::Call && in.noReturn) noReturn = true;
+    }
+    CHECK(below);
+    CHECK(noReturn);
+    // The handler is generated once.
+    CHECK(findFunction(p, Fractal::IRBuilder::BoundsErrorHandler) != nullptr);
+}
+
+TEST_CASE("ir: no runtime check where it cannot fail or cannot be done") {
+    // Constant index into a sized array: checked by the analyzer.
+    auto p1 = buildIR("fn f(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[2]; }", "bc_const");
+    CHECK_EQ(boundsChecks(*findFunction(p1, "f")), size_t{0});
+    CHECK(findFunction(p1, Fractal::IRBuilder::BoundsErrorHandler) == nullptr);
+    // Pointers carry no size.
+    auto p2 = buildIR("fn f(p: (i32), i: i32): i32 { return p[i]; }", "bc_ptr");
+    CHECK_EQ(boundsChecks(*findFunction(p2, "f")), size_t{0});
+}
+
+TEST_CASE("ir: a constant index into a [T] parameter is checked at runtime") {
+    auto p = buildIR("fn f(a: [i32]): i32 { return a[0]; }", "bc_param_const");
+    CHECK_EQ(boundsChecks(*findFunction(p, "f")), size_t{1});
+}
+
+TEST_CASE("ir: bounds checks can be turned off") {
+    Fractal::IRBuilderOptions options;
+    options.boundsChecks = false;
+    auto p = buildIR("fn f(a: [i32], i: i32): i32 { return a[i]; }", "bc_off", options);
+    CHECK_EQ(boundsChecks(*findFunction(p, "f")), size_t{0});
+    CHECK(findFunction(p, Fractal::IRBuilder::BoundsErrorHandler) == nullptr);
 }

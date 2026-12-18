@@ -70,6 +70,8 @@ namespace Fractal {
 		GreaterEqual,
 		Less,
 		LessEqual,
+		Below,         // unsigned <
+		AboveEqual,    // unsigned >=
 		None
 	};
 

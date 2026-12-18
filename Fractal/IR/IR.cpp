@@ -44,6 +44,7 @@ static const char* condName(Cond cond) {
     case Cond::LessEqual:    return "<=";
     case Cond::Greater:      return ">";
     case Cond::GreaterEqual: return ">=";
+    case Cond::Below:        return "<u";
     }
     return "?";
 }
@@ -70,7 +71,7 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::Call: {
         std::string s = (in.dst ? dst() : std::string()) + "call " + in.label + "(";
         for (size_t i = 0; i < in.args.size(); i++) s += (i ? ", " : "") + v(in.args[i]);
-        return s + ")";
+        return s + ")" + (in.noReturn ? " noreturn" : "");
     }
     case Op::Return:        return in.a ? "return " + v(in.a) : "return";
     case Op::AddressOf:     return dst() + "&" + v(in.a);

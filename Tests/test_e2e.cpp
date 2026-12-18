@@ -297,3 +297,21 @@ TEST_CASE("e2e: arrays passed as (pointer, size) parameters") {
     CHECK_EQ(compileAndRun("array_parameters"), 135);
     CHECK_EQ(compileAndRun("array_parameters", false), 135);
 }
+
+// -- Runtime bounds checks (exit code 101 on an out-of-bounds index) ------
+
+TEST_CASE("e2e: out-of-bounds read stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_read"), 101);
+}
+
+TEST_CASE("e2e: negative index write stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_negative_write"), 101);
+}
+
+TEST_CASE("e2e: [T] parameter index is checked against its size") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_parameter"), 101);
+    CHECK_EQ(compileAndRun("bounds_parameter", false), 101);
+}

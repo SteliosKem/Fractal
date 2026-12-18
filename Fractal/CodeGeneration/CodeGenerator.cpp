@@ -15,6 +15,7 @@ namespace Fractal {
         case IR::Cond::LessEqual:    return ComparisonType::LessEqual;
         case IR::Cond::Greater:      return ComparisonType::Greater;
         case IR::Cond::GreaterEqual: return ComparisonType::GreaterEqual;
+        case IR::Cond::Below:        return ComparisonType::Below;
         }
         return ComparisonType::None;
     }
@@ -62,7 +63,10 @@ namespace Fractal {
         m_platform = platform;
 
         // AST -> IR.
-        IRBuilder builder(m_errorHandler);
+        IRBuilder::Options options;
+        options.boundsChecks = m_boundsChecks;
+        options.reportWithDprintf = platform != Platform::Win;
+        IRBuilder builder(m_errorHandler, options);
         m_ir = builder.build(program);
 
         // IR -> x86, one function at a time.
@@ -128,14 +132,16 @@ namespace Fractal {
     }
 
     void CodeGenerator::emit(InstructionPtr instr) {
-        // `mov r, r` (same register, same size) does nothing; temps that the
-        // allocator put in one register produce these.
+        // `mov r, r` within one register does nothing useful: temps that the
+        // allocator put in one register produce these. That includes
+        // truncation (`mov ecx, rcx`): the low bits are already in place and
+        // narrower temps never read the upper ones.
         if (instr->getType() == InstructionType::Move) {
             auto* m = static_cast<MoveInstruction*>(instr.get());
             if (m->source && m->destination
                 && m->source->getType() == OperandType::Register
                 && m->destination->getType() == OperandType::Register
-                && m->srcSize == m->destSize
+                && (int)m->destSize <= (int)m->srcSize
                 && static_cast<const RegisterOperand*>(m->source.get())->reg
                        == static_cast<const RegisterOperand*>(m->destination.get())->reg)
                 return;
@@ -249,9 +255,19 @@ namespace Fractal {
         // may be allocated to another parameter's argument register).
         std::vector<Register> registers = argumentRegisters(m_platform);
         int64_t firstStackArg = 16 + (m_platform == Platform::Win ? 32 : 0);
+        // Parameters the body never reads need no copy at all.
+        std::vector<bool> used(function.temps.size(), false);
+        for (const auto& in : function.body) {
+            for (const IR::Value* v : {&in.a, &in.b})
+                if (v->isTemp()) used[v->id] = true;
+            for (const auto& arg : in.args)
+                if (arg.isTemp()) used[arg.id] = true;
+        }
+
         std::vector<RegisterMove> toRegisters;
         for (size_t i = 0; i < function.params.size(); i++) {
             const IR::Value& param = function.params[i];
+            if (!used[param.id]) continue;
             OperandPtr incoming;
             if (i < registers.size()) {
                 incoming = reg(registers[i], param.size);
@@ -292,6 +308,8 @@ namespace Fractal {
         case ComparisonType::GreaterEqual: return ComparisonType::Less;
         case ComparisonType::Greater:      return ComparisonType::LessEqual;
         case ComparisonType::LessEqual:    return ComparisonType::Greater;
+        case ComparisonType::Below:        return ComparisonType::AboveEqual;
+        case ComparisonType::AboveEqual:   return ComparisonType::Below;
         default:                           return type;
         }
     }

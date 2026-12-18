@@ -106,6 +106,7 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation);
+    codeGenerator.setBoundsChecks(options.boundsChecks);
     IntelCodeEmission emitter{};
 
     if (!lexer.analyze(sourceFile))

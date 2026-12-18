@@ -4,6 +4,8 @@
 
 #include "IRBuilder.h"
 
+#include <algorithm>
+
 namespace Fractal {
 
 using IR::Cond;
@@ -130,8 +132,10 @@ IR::Program IRBuilder::build(const ProgramFile& program) {
     m_program = IR::Program{};
     m_globals.clear();
     m_labelIndex = 0;
+    m_usesBoundsCheck = false;
     for (auto& definition : program.definitions)
         definition->accept(*this);
+    if (m_usesBoundsCheck) addBoundsErrorHandler();
     return std::move(m_program);
 }
 
@@ -519,6 +523,86 @@ void IRBuilder::visit(MemberAccess& node) {
     notImplemented("MemberAccess", node.operatorToken.position);
 }
 
+void IRBuilder::addExternal(const std::string& name) {
+    auto& externals = m_program.externals;
+    if (std::find(externals.begin(), externals.end(), name) == externals.end())
+        externals.push_back(name);
+}
+
+void IRBuilder::emitBoundsCheck(const Value& index, const Value& size, const Position& pos) {
+    m_usesBoundsCheck = true;
+    std::string ok = newLabel("InBounds");
+
+    // One unsigned comparison also rejects negative indexes. The compare and
+    // the jump fuse into `cmp index, size; jb ok` in the CodeGenerator.
+    Instruction test = make(Op::Compare, newTemp(Size::DWord), index, size);
+    test.cond = Cond::Below;
+    emit(test);
+    emit(jump(Op::JumpIfNotZero, ok, test.dst));
+
+    // Failure path: report where it happened. Only runs when out of bounds.
+    Instruction file = make(Op::StringAddress, newTemp(Size::QWord));
+    file.label = internString(pos.sourceFilePath.filename().string());
+    emit(file);
+
+    uint32_t column = pos.startIndex >= pos.lineIndexOffset ? pos.startIndex - pos.lineIndexOffset : 0;
+    Instruction call = make(Op::Call);
+    call.label = BoundsErrorHandler;
+    call.args = {index, size, file.dst,
+                 Value::makeConstant(pos.line, Size::QWord),
+                 Value::makeConstant(column + 1, Size::QWord)};
+    // Never returns, so values live at `ok` are not considered live across
+    // this call (they keep their caller-saved registers).
+    call.noReturn = true;
+    emit(std::move(call));
+    emit(jump(Op::Label, ok));
+}
+
+// fn __fractal_bounds_error(index, size, file, line, column) {
+//     dprintf(2, "<file>:<line>:<column>: index <i> is out of bounds for an
+//                 array of <n> elements\n", ...);   // printf on Windows
+//     exit(101);
+// }
+void IRBuilder::addBoundsErrorHandler() {
+    m_program.functions.push_back({});
+    m_function = &m_program.functions.back();
+    m_function->name = BoundsErrorHandler;
+    m_locals.clear();
+    m_arrayParameters.clear();
+
+    Value index = newTemp(Size::QWord, "index");
+    Value size = newTemp(Size::QWord, "size");
+    Value file = newTemp(Size::QWord, "file");
+    Value line = newTemp(Size::QWord, "line");
+    Value column = newTemp(Size::QWord, "column");
+    m_function->params = {index, size, file, line, column};
+
+    Instruction format = make(Op::StringAddress, newTemp(Size::QWord));
+    format.label = internString(
+        "%s:%lld:%lld: index %lld is out of bounds for an array of %lld elements\n");
+    emit(format);
+
+    Instruction report = make(Op::Call);
+    if (m_options.reportWithDprintf) {
+        report.label = "dprintf";   // dprintf(2, format, ...) writes to stderr
+        report.args = {Value::makeConstant(2, Size::DWord), format.dst, file, line, column, index, size};
+    } else {
+        report.label = "printf";
+        report.args = {format.dst, file, line, column, index, size};
+    }
+    addExternal(report.label);
+    emit(std::move(report));
+
+    Instruction stop = make(Op::Call);
+    stop.label = "exit";
+    stop.args = {Value::makeConstant(BoundsErrorExitCode, Size::DWord)};
+    stop.noReturn = true;
+    addExternal("exit");
+    emit(std::move(stop));
+    emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
+    m_function = nullptr;
+}
+
 Value IRBuilder::arraySize(Expression* array) {
     auto type = std::static_pointer_cast<const ArrayType>(array->expressionType);
     if (type->size > 0) return Value::makeConstant((int64_t)type->size, Size::QWord);
@@ -590,6 +674,15 @@ Value IRBuilder::address(Expression* lvalue) {
         if (!base) return {};
         Value offset = generate(index->index.get()); // i64 (analyzer cast)
         if (!offset) return {};
+
+        // Runtime bounds check for arrays (pointers carry no size). A
+        // constant index into a sized array was already checked statically.
+        if (m_options.boundsChecks && isArrayType(index->expr->expressionType)) {
+            Value size = arraySize(index->expr.get());
+            if (!size) return {};
+            if (!(offset.isConstant() && size.isConstant()))
+                emitBoundsCheck(offset, size, index->bracketToken.position);
+        }
 
         int64_t elementBytes = typeByteSize(index->expressionType);
         if (offset.isConstant()) {

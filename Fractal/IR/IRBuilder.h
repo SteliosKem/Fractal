@@ -20,9 +20,26 @@
 
 namespace Fractal {
 
+struct IRBuilderOptions {
+    // Check every array index at runtime (not pointer indexing, and not
+    // constant indexes into sized arrays, which the analyzer checks).
+    bool boundsChecks{ true };
+    // How the bounds-check handler reports: dprintf to stderr (POSIX) or
+    // printf (Windows, which has no dprintf).
+    bool reportWithDprintf{ true };
+};
+
 class IRBuilder : public ExpressionVisitor, public StatementVisitor {
 public:
-    explicit IRBuilder(ErrorHandler* errorHandler) : m_errorHandler{ errorHandler } {}
+    using Options = IRBuilderOptions;
+
+    // Name of the generated function called when an index is out of bounds.
+    static constexpr const char* BoundsErrorHandler = "__fractal_bounds_error";
+    // Exit code of a program stopped by a failed bounds check.
+    static constexpr int BoundsErrorExitCode = 101;
+
+    explicit IRBuilder(ErrorHandler* errorHandler, Options options = {})
+        : m_errorHandler{ errorHandler }, m_options{ options } {}
 
     IR::Program build(const ProgramFile& program);
 
@@ -75,6 +92,12 @@ private:
     // arrays, the size temp for a [T] parameter.
     IR::Value arraySize(Expression* array);
 
+    // `if index <u size goto ok; call handler(...) noreturn; ok:`
+    void emitBoundsCheck(const IR::Value& index, const IR::Value& size, const Position& pos);
+    // Adds the handler function (once, if any check was emitted).
+    void addBoundsErrorHandler();
+    void addExternal(const std::string& name);
+
     // If `e` is a local array element at a constant index (`a[2]`,
     // `m[1][0]`), the element as a direct stack-object operand; else None.
     // Saves computing an address and loading through it.
@@ -114,6 +137,8 @@ private:
 
     IR::Value m_result;  // set by expression visit() methods
     ErrorHandler* m_errorHandler{ nullptr };
+    Options m_options;
+    bool m_usesBoundsCheck{ false };
 };
 
 } // namespace Fractal

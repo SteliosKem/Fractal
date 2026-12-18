@@ -233,3 +233,19 @@ TEST_CASE("regalloc: parameters stay in their incoming registers when hinted") {
     CHECK(a.registers.at(f.params[0].id) == Register::DI);
     CHECK(a.registers.at(f.params[1].id) == Register::SI);
 }
+
+TEST_CASE("regalloc: a call that never returns does not force callee-saved registers") {
+    // `k` is live across the bounds-check failure call, which never returns,
+    // so it may still use a caller-saved register.
+    auto p = buildSource("fn f(a: [i32], i: i64): i32 { let k: i32 = 7; return a[i] + k; }",
+                         "noreturn");
+    const Fractal::IR::Function *f = nullptr;
+    for (const auto &fn : p.functions)
+        if (fn.name == "f") f = &fn;
+    REQUIRE(f != nullptr);
+    auto live = Fractal::computeLiveness(*f);
+    for (size_t i = 0; i < f->body.size(); i++)
+        if (f->body[i].op == Op::Call && f->body[i].noReturn) CHECK(live[i].empty());
+    auto a = Fractal::allocateRegisters(*f, fullPool, callerSavedPool);
+    CHECK(a.usedRegisters.empty());
+}

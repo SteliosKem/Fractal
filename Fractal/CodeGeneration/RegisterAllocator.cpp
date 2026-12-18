@@ -79,7 +79,11 @@ std::vector<std::vector<size_t>> successors(const IR::Function& f) {
     std::vector<std::vector<size_t>> succ(f.body.size());
     for (size_t i = 0; i < f.body.size(); i++) {
         const auto& in = f.body[i];
-        bool next = in.op != Op::Jump && in.op != Op::Return;
+        // A call that never returns ends the path like a return: nothing is
+        // live after it, so it does not force values into callee-saved
+        // registers.
+        bool next = in.op != Op::Jump && in.op != Op::Return
+                 && !(in.op == Op::Call && in.noReturn);
         if (next && i + 1 < f.body.size()) succ[i].push_back(i + 1);
         if (in.op == Op::Jump || in.op == Op::JumpIfZero || in.op == Op::JumpIfNotZero) {
             auto it = labels.find(in.label);
