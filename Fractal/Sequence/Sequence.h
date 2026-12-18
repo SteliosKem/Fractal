@@ -23,6 +23,7 @@ namespace Fractal {
     struct BuildOptions {
         bool verbose{ false };   // dump tokens, AST, IR, and asm to stdout
         bool keepAsm{ true };    // keep <name>.asm in intermediate/
+        bool registerAllocation{ true }; // false: every temp in a stack slot
     };
 
     // Returns a default architecture string for the host machine.

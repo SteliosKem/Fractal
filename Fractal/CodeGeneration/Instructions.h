@@ -56,6 +56,11 @@ namespace Fractal {
 		R9 = 9,
 		R10 = 10,
 		R11 = 11,
+		// Callee-saved; used by the register allocator for temps.
+		R12 = 12,
+		R13 = 13,
+		R14 = 14,
+		R15 = 15,
 	};
 
 	enum class ComparisonType {

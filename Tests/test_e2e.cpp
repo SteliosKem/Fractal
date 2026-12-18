@@ -58,7 +58,7 @@ int extractExitCode(int rawStatus) {
 
 // Compiles `progName.frc` from the programs directory and runs the resulting
 // binary. Returns the exit code, or -2 if compilation itself failed.
-int compileAndRun(const std::string &progName) {
+int compileAndRun(const std::string &progName, bool registerAllocation = true) {
     auto programDir = std::filesystem::path(FRACTAL_TEST_PROGRAMS_DIR);
     auto sourceFile = programDir / (progName + ".frc");
 
@@ -69,6 +69,7 @@ int compileAndRun(const std::string &progName) {
     Fractal::BuildOptions opts;
     opts.verbose = false;
     opts.keepAsm = false;
+    opts.registerAllocation = registerAllocation;
 
     if (!Fractal::buildSingleFile(sourceFile, outDir, opts)) {
         return -2;
@@ -259,4 +260,24 @@ TEST_CASE("e2e: array of pointers and widened i64 array") {
 TEST_CASE("e2e: array literals never truncate wide values") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("array_wide_literal"), 2);
+}
+
+// -- Register allocation ----------------------------------------------------
+
+TEST_CASE("e2e: register pressure (spills) and callee-saved registers across calls") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("register_pressure"), 88);
+}
+
+// The stack-only path (`--no-regalloc`) must keep producing the same results.
+TEST_CASE("e2e: programs give the same results without register allocation") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("nested_call_args", false), 7);
+    CHECK_EQ(compileAndRun("forward_call", false), 55);
+    CHECK_EQ(compileAndRun("pointer_arithmetic", false), 8);
+    CHECK_EQ(compileAndRun("stack_arguments", false), 91);
+    CHECK_EQ(compileAndRun("array_to_pointer", false), 110);
+    CHECK_EQ(compileAndRun("array_2d", false), 64);
+    CHECK_EQ(compileAndRun("globals", false), 12);
+    CHECK_EQ(compileAndRun("register_pressure", false), 88);
 }

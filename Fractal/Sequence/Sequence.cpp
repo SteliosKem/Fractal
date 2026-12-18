@@ -105,6 +105,7 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     Parser parser(&errorHandler);
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
+    codeGenerator.setRegisterAllocation(options.registerAllocation);
     IntelCodeEmission emitter{};
 
     if (!lexer.analyze(sourceFile))
@@ -129,7 +130,8 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     // Success: still show any warnings.
     reportDiagnostics(errorHandler);
     if (options.verbose) {
-        std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir());
+        std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir())
+                  << "-- Registers --\n" << codeGenerator.allocationSummary() << '\n';
         for (const auto& instruction : instructions) instruction->print();
         std::cout << '\n';
     }

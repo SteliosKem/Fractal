@@ -18,6 +18,7 @@
 #include "IR/IR.h"
 #include "Instructions.h"
 #include "Parser/Nodes.h"
+#include "RegisterAllocator.h"
 
 namespace Fractal {
 
@@ -42,6 +43,12 @@ public:
 
     const InstructionList& instructions() const { return m_instructions; }
     const IR::Program& ir() const { return m_ir; }
+
+    // Turn register allocation off to keep every temp in a stack slot
+    // (`Fractal --no-regalloc`); useful for debugging and comparison.
+    void setRegisterAllocation(bool enabled) { m_registerAllocation = enabled; }
+    // Which temp went to which register, per function (`Fractal -v`).
+    const std::string& allocationSummary() const { return m_allocationSummary; }
     const CodeGenObjects genObjects() const {
         return CodeGenObjects{&m_ir.externals, &m_ir.strings, &m_ir.globals};
     }
@@ -52,14 +59,26 @@ private:
     void lowerInstruction(const IR::Instruction& in);
     void lowerCall(const IR::Instruction& in);
 
-    // The x86 operand for an IR value: a stack slot for temps and stack
-    // objects, [rel symbol] for globals, an immediate for constants.
+    // Restores the callee-saved registers the function used (before `ret`).
+    void restoreCalleeSaved();
+
+    // The x86 operand for an IR value: the allocated register or a stack
+    // slot for temps, a stack slot for stack objects, [rel symbol] for
+    // globals, an immediate for constants.
     OperandPtr operand(const IR::Value& value);
     // The low byte of a temp's stack slot (for setcc).
     OperandPtr lowByte(const IR::Value& temp);
 
-    // Emit a single instruction into the current function.
-    void emit(InstructionPtr instr) { m_currentList->push_back(std::move(instr)); }
+    // Emit a single instruction into the current function. Moves from a
+    // register to itself are dropped.
+    void emit(InstructionPtr instr);
+
+    // Lowers body[i] (and body[i + 1] when the two fuse); returns how many
+    // IR instructions were consumed.
+    size_t lowerAt(size_t i);
+    // The register holding an address operand: its own register if the
+    // value is already in one, else r10 after loading it there.
+    Register addressRegister(const IR::Value& address);
 
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
@@ -105,8 +124,15 @@ private:
     InstructionList m_instructions{};
     Platform m_platform{};
 
+    bool m_registerAllocation{ true };
+    std::string m_allocationSummary{};
+
     // Per-function lowering state.
     const IR::Function* m_function{ nullptr };
+    RegisterAllocation m_allocation{};
+    std::vector<std::vector<uint32_t>> m_liveOut{}; // per IR instruction
+    // Callee-saved registers this function uses, with their save slots.
+    std::vector<std::pair<Register, OperandPtr>> m_savedRegisters{};
     int64_t m_currentStackIndex{};
     std::unordered_map<uint32_t, OperandPtr> m_tempSlots{};    // temp id -> slot
     std::unordered_map<uint32_t, int64_t> m_objectOffsets{};   // stack object id -> offset

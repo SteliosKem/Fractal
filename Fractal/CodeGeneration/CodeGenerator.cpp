@@ -19,6 +19,25 @@ namespace Fractal {
         return ComparisonType::None;
     }
 
+    // Registers handed to the allocator, in preference order. All are
+    // callee-saved, so values survive calls. rsi / rdi are callee-saved only
+    // on Windows (on System V they pass arguments).
+    static std::vector<Register> allocatableRegisters(Platform platform) {
+        std::vector<Register> pool{Register::BX, Register::R12, Register::R13,
+                                   Register::R14, Register::R15};
+        if (platform == Platform::Win) {
+            pool.push_back(Register::SI);
+            pool.push_back(Register::DI);
+        }
+        return pool;
+    }
+
+    static const char* registerName(Register r) {
+        static const char* names[] = {"rbx?", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp",
+                                      "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        return r == Register::AX ? "rax" : names[(int)r];
+    }
+
     static std::vector<Register> argumentRegisters(Platform platform) {
         return platform == Platform::Win
             ? std::vector<Register>{Register::CX, Register::DX, Register::R8, Register::R9}
@@ -30,6 +49,7 @@ namespace Fractal {
 
     const InstructionList& CodeGenerator::generate(const ProgramFile& program, Platform platform) {
         m_instructions.clear();
+        m_allocationSummary.clear();
         m_platform = platform;
 
         // AST -> IR.
@@ -72,11 +92,13 @@ namespace Fractal {
         case IR::ValueKind::Constant:
             return intConst(value.constant);
         case IR::ValueKind::Temp: {
-            // Pseudo-register replacement: each temp owns one stack slot,
-            // allocated on first use.
+            Size size = m_function->temps[value.id].size;
+            auto allocated = m_allocation.registers.find(value.id);
+            if (allocated != m_allocation.registers.end())
+                return reg(allocated->second, size);
+            // Not allocated: the temp owns one stack slot, created on first use.
             auto it = m_tempSlots.find(value.id);
             if (it != m_tempSlots.end()) return it->second;
-            Size size = m_function->temps[value.id].size;
             OperandPtr slot = std::make_shared<TempOperand>(allocateStack(size), size);
             m_tempSlots[value.id] = slot;
             return slot;
@@ -96,9 +118,41 @@ namespace Fractal {
         }
     }
 
+    void CodeGenerator::emit(InstructionPtr instr) {
+        // `mov r, r` (same register, same size) does nothing; temps that the
+        // allocator put in one register produce these.
+        if (instr->getType() == InstructionType::Move) {
+            auto* m = static_cast<MoveInstruction*>(instr.get());
+            if (m->source && m->destination
+                && m->source->getType() == OperandType::Register
+                && m->destination->getType() == OperandType::Register
+                && m->srcSize == m->destSize
+                && static_cast<const RegisterOperand*>(m->source.get())->reg
+                       == static_cast<const RegisterOperand*>(m->destination.get())->reg)
+                return;
+        }
+        m_currentList->push_back(std::move(instr));
+    }
+
+    Register CodeGenerator::addressRegister(const IR::Value& address) {
+        OperandPtr op = operand(address);
+        if (op->getType() == OperandType::Register)
+            return std::static_pointer_cast<const RegisterOperand>(op)->reg;
+        emit(move(op, reg(Register::R10, Size::QWord)));
+        return Register::R10;
+    }
+
     OperandPtr CodeGenerator::lowByte(const IR::Value& temp) {
-        auto slot = std::static_pointer_cast<const TempOperand>(operand(temp));
+        OperandPtr full = operand(temp);
+        if (full->getType() == OperandType::Register)
+            return reg(std::static_pointer_cast<const RegisterOperand>(full)->reg, Size::Byte);
+        auto slot = std::static_pointer_cast<const TempOperand>(full);
         return std::make_shared<TempOperand>(slot->stackOffset, Size::Byte);
+    }
+
+    void CodeGenerator::restoreCalleeSaved() {
+        for (const auto& [r, slot] : m_savedRegisters)
+            emit(move(slot, reg(r, Size::QWord)));
     }
 
     // -- Functions --------------------------------------------------------------
@@ -108,9 +162,31 @@ namespace Fractal {
         m_currentStackIndex = 0;
         m_tempSlots.clear();
         m_objectOffsets.clear();
+        m_savedRegisters.clear();
+        m_allocation = m_registerAllocation
+            ? allocateRegisters(function, allocatableRegisters(m_platform))
+            : RegisterAllocation{};
 
         auto funcInstr = std::make_unique<FunctionDefInstruction>(function.name, InstructionList{});
         m_currentList = &funcInstr->instructions;
+
+        // Save the callee-saved registers this function will overwrite.
+        for (Register r : m_allocation.usedRegisters) {
+            OperandPtr slot = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            m_savedRegisters.push_back({r, slot});
+            emit(move(reg(r, Size::QWord), slot));
+        }
+
+        // For `-v`: which temp lives in which register.
+        m_allocationSummary += "fn " + function.name + ":";
+        for (uint32_t t = 0; t < function.temps.size(); t++) {
+            auto it = m_allocation.registers.find(t);
+            if (it == m_allocation.registers.end()) continue;
+            m_allocationSummary += " t" + std::to_string(t)
+                + (function.temps[t].name.empty() ? "" : "." + function.temps[t].name)
+                + "=" + registerName(it->second);
+        }
+        m_allocationSummary += "\n";
 
         // Parameters: the first N arrive in registers and are copied to their
         // slots; the rest already sit on the caller's stack above the return
@@ -121,14 +197,19 @@ namespace Fractal {
             const IR::Value& param = function.params[i];
             if (i < registers.size()) {
                 emit(move(reg(registers[i], param.size), operand(param)));
-            } else {
-                int64_t offset = firstStackArg + (int64_t)(i - registers.size()) * 8;
-                m_tempSlots[param.id] = std::make_shared<TempOperand>(-offset, param.size);
+                continue;
             }
+            int64_t offset = firstStackArg + (int64_t)(i - registers.size()) * 8;
+            OperandPtr incoming = std::make_shared<TempOperand>(-offset, param.size);
+            if (m_allocation.registers.count(param.id))
+                emit(move(incoming, operand(param)));   // load into its register
+            else
+                m_tempSlots[param.id] = incoming;       // use the caller's slot directly
         }
 
-        for (const auto& in : function.body)
-            lowerInstruction(in);
+        m_liveOut = computeLiveness(function);
+        for (size_t i = 0; i < function.body.size();)
+            i += lowerAt(i);
 
         // Keep rsp 16-byte aligned after the prologue, as both the System V
         // and Windows x64 ABIs require at every call.
@@ -141,15 +222,59 @@ namespace Fractal {
 
     // -- Instructions -----------------------------------------------------------
 
+    static ComparisonType inverse(ComparisonType type) {
+        switch (type) {
+        case ComparisonType::Equal:        return ComparisonType::NotEqual;
+        case ComparisonType::NotEqual:     return ComparisonType::Equal;
+        case ComparisonType::Less:         return ComparisonType::GreaterEqual;
+        case ComparisonType::GreaterEqual: return ComparisonType::Less;
+        case ComparisonType::Greater:      return ComparisonType::LessEqual;
+        case ComparisonType::LessEqual:    return ComparisonType::Greater;
+        default:                           return type;
+        }
+    }
+
+    size_t CodeGenerator::lowerAt(size_t i) {
+        const auto& body = m_function->body;
+        const IR::Instruction& in = body[i];
+
+        // Compare-and-branch: `t = a < b; if t == 0 goto L` where t is not
+        // used afterwards becomes `cmp a, b; jge L` (no 0/1 value at all).
+        if (in.op == IR::Op::Compare && i + 1 < body.size()) {
+            const IR::Instruction& next = body[i + 1];
+            bool branchOnResult = (next.op == IR::Op::JumpIfZero || next.op == IR::Op::JumpIfNotZero)
+                                  && next.a == in.dst;
+            const auto& live = m_liveOut[i + 1];
+            bool resultDead = std::find(live.begin(), live.end(), in.dst.id) == live.end();
+            if (branchOnResult && resultDead) {
+                ComparisonType type = comparisonType(in.cond);
+                emit(cmp(operand(in.a), operand(in.b)));
+                emit(jmp(next.label, next.op == IR::Op::JumpIfZero ? inverse(type) : type));
+                return 2;
+            }
+        }
+
+        lowerInstruction(in);
+        return 1;
+    }
+
     void CodeGenerator::lowerInstruction(const IR::Instruction& in) {
         using IR::Op;
         switch (in.op) {
         case Op::Copy:
         case Op::SignExtend:
-        case Op::Truncate:
+        case Op::Truncate: {
             // Legalization turns size changes into movsx / low-bit moves.
-            emit(move(operand(in.a), operand(in.dst)));
+            OperandPtr src = operand(in.a), dst = operand(in.dst);
+            // A copy between temps that share a register is free.
+            bool sameRegister = in.op == Op::Copy
+                && src->getType() == OperandType::Register
+                && dst->getType() == OperandType::Register
+                && std::static_pointer_cast<const RegisterOperand>(src)->reg
+                       == std::static_pointer_cast<const RegisterOperand>(dst)->reg;
+            if (!sameRegister) emit(move(src, dst));
             return;
+        }
 
         case Op::Negate:
             emit(move(operand(in.a), operand(in.dst)));
@@ -160,9 +285,10 @@ namespace Fractal {
             emit(bitwiseNot(operand(in.dst)));
             return;
         case Op::LogicalNot:
-            // dst = 0; cmp a, 0; sete low byte of dst
-            emit(move(intConst(0), operand(in.dst)));
+            // cmp a, 0; dst = 0; sete low byte of dst. Zeroing dst after the
+            // cmp (mov keeps the flags) is safe even if dst shares a's register.
             emit(cmp(operand(in.a), intConst(0)));
+            emit(move(intConst(0), operand(in.dst)));
             emit(set(lowByte(in.dst), ComparisonType::Equal));
             return;
 
@@ -191,9 +317,9 @@ namespace Fractal {
             return;
         }
         case Op::Compare:
-            // dst = 0; cmp a, b; setcc low byte of dst
-            emit(move(intConst(0), operand(in.dst)));
+            // cmp a, b; dst = 0; setcc low byte of dst (see LogicalNot).
             emit(cmp(operand(in.a), operand(in.b)));
+            emit(move(intConst(0), operand(in.dst)));
             emit(set(lowByte(in.dst), comparisonType(in.cond)));
             return;
 
@@ -216,6 +342,7 @@ namespace Fractal {
         case Op::Return:
             if (in.a)
                 emit(move(operand(in.a), reg(Register::AX, in.a.size)));
+            restoreCalleeSaved();
             emit(std::make_unique<ReturnInstruction>());
             return;
 
@@ -228,19 +355,32 @@ namespace Fractal {
             emit(move(reg(Register::R10, Size::QWord), operand(in.dst)));
             return;
         case Op::Load: {
-            // r10 = address; r11 = [r10]; dst = r11
+            // dst = [address]; through r11 unless dst is a register.
             Size size = in.dst.size;
-            emit(move(operand(in.a), reg(Register::R10, Size::QWord)));
-            emit(move(indirect(Register::R10, size), reg(Register::R11, size)));
-            emit(move(reg(Register::R11, size), operand(in.dst)));
+            Register base = addressRegister(in.a);
+            OperandPtr dst = operand(in.dst);
+            if (dst->getType() == OperandType::Register) {
+                emit(move(indirect(base, size), dst));
+            } else {
+                emit(move(indirect(base, size), reg(Register::R11, size)));
+                emit(move(reg(Register::R11, size), dst));
+            }
             return;
         }
         case Op::Store: {
-            // r10 = address; r11 = value; [r10] = r11
+            // [address] = value; through r11 unless the value is a register
+            // or a 32-bit immediate.
             Size size = in.b.size;
-            emit(move(operand(in.a), reg(Register::R10, Size::QWord)));
-            emit(move(operand(in.b), reg(Register::R11, size)));
-            emit(move(reg(Register::R11, size), indirect(Register::R10, size)));
+            Register base = addressRegister(in.a);
+            OperandPtr value = operand(in.b);
+            bool direct = value->getType() == OperandType::Register
+                || (value->getType() == OperandType::IntegerConstant
+                    && static_cast<const IntegerConstant*>(value.get())->fitsImm32());
+            if (!direct) {
+                emit(move(value, reg(Register::R11, size)));
+                value = reg(Register::R11, size);
+            }
+            emit(move(value, indirect(base, size)));
             return;
         }
         }

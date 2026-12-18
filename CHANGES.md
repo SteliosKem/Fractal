@@ -361,3 +361,82 @@ The generated programs behave the same. Along the way:
    Only `CodeGenerator::operand()` and the prologue / epilogue need to change.
 2. **IR optimizations** that are now easy: constant folding and propagation,
    copy propagation, dead-code elimination.
+
+---
+
+# Register allocation
+
+Temps are now kept in machine registers instead of one stack slot each.
+On a hot loop (100 million array reads) the generated program runs about
+**8.7x faster** (0.70 s -> 0.08 s; measured under Rosetta on Apple silicon,
+so relative numbers only). The loop in `Tests/programs/array_to_pointer.frc`
+went from ~30 memory-heavy instructions per iteration to 9.
+
+**Tests: 139 → 146, all passing.**
+
+## How it works (`CodeGeneration/RegisterAllocator.{h,cpp}`, new)
+
+1. **Liveness:** backward dataflow over the IR (successors from labels and
+   jumps, iterated to a fixed point) gives the temps live after every
+   instruction.
+2. **Interference:** a temp written by an instruction conflicts with every
+   temp live after it, except the source of a plain copy (so `x = t` can
+   share a register and the move disappears). For `dst = a op b`, dst also
+   conflicts with b, because the lowering writes dst before reading b.
+   Parameters conflict with each other (they all arrive at once).
+3. **Assignment:** temps are ranked by uses, weighted x10 per loop nesting
+   level (loops found from backward jumps), and each takes the first register
+   no already-assigned neighbour holds. Temps left over, and address-taken
+   temps (`&x`), use stack slots.
+
+Only **callee-saved** registers are allocated: `rbx`, `r12`-`r15`, and also
+`rsi`/`rdi` on Windows. Values survive calls with no extra code; each function
+saves the registers it uses in its prologue and restores them before every
+`ret`. The scratch registers the lowering uses (rax, rdx, r10, r11) and the
+argument registers are never allocated, so calls, division and legalization
+work unchanged.
+
+## Lowering changes (`CodeGenerator`)
+
+- `operand()` returns the temp's register when it has one.
+- **Compare-and-branch fusion:** `t = a < b; if t == 0 goto L`, with `t`
+  unused afterwards (from liveness), becomes `cmp a, b; jge L` instead of
+  materializing a 0/1 value and testing it.
+- **Comparisons** zero their result after the `cmp` (`mov` keeps the flags), so
+  the result may share a register with an operand.
+- **Loads and stores** address memory through the register already holding
+  the address (`mov ebx, [r14]`) instead of copying it to r10 first, and skip
+  the r11 bounce when the value is a register or a 32-bit immediate.
+- **`mov r, r`** (same register and size) is never emitted.
+- Stack parameters (7th+ on macOS, 5th+ on Windows) that get a register are
+  loaded from the caller's frame in the prologue.
+
+## New options
+
+- `Fractal --no-regalloc ...` keeps every temp in memory (the previous code
+  generation), for debugging and comparison.
+- `Fractal -v` prints the register assignment per function after the IR, e.g.
+  `fn sum: t0.p=r15 t2.total=r12 t3.i=rbx ...`.
+
+## Tests
+
+- **Property test over every program in `Tests/programs`**, with pools of 1,
+  2 and 5 registers: no two simultaneously live temps share a register, `dst`
+  never shares `b`'s register, address-taken temps stay in memory, and no
+  more registers are used than the pool has.
+- Liveness unit tests (straight-line code, loops) and allocation-priority
+  tests (loop counters win; address-taken variables stay in memory).
+- New end-to-end program `register_pressure`: more values live than
+  registers (spills) across a call to a function using the same registers.
+- Eight end-to-end programs are also run with `--no-regalloc`, so the
+  stack-only path stays working.
+
+## Next steps
+
+1. **Caller-saved registers** (rcx, rsi, rdi, r8, r9 on macOS) for temps that
+   are not live across a call; needs care around argument setup.
+2. **Coalescing and better spill choice** (spill the temp with the lowest
+   weight per conflict, not just the lowest weight).
+3. **IR optimizations:** constant folding/propagation, copy propagation and
+   dead-code elimination now pay off directly, since every removed temp frees
+   a register.
