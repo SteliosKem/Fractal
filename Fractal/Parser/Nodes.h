@@ -329,6 +329,9 @@ namespace Fractal {
 	public:
 		Token funcToken;
 		ArgumentList argumentList;
+		// The callee's signature, set by the SemanticAnalyzer. The IRBuilder
+		// uses it to pass array arguments as (pointer, size).
+		std::shared_ptr<const FunctionType> calleeType;
 	};
 
 	//

@@ -444,10 +444,10 @@ TEST_CASE("analyzer: array: inferred literal needs one element type") {
     CHECK(!r->analyzeOk);
 }
 
-TEST_CASE("analyzer: array: parameters cannot be arrays") {
+TEST_CASE("analyzer: array: parameters can be arrays") {
     auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { return 0; } <!define>", "array_rule_10");
     CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
+    CHECK(r->analyzeOk);
 }
 
 TEST_CASE("analyzer: array: functions cannot return arrays") {
@@ -499,7 +499,105 @@ TEST_CASE("analyzer: array: rows of a 2D array must be literals") {
 }
 
 TEST_CASE("analyzer: a rejected array parameter is reported once") {
-    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
+    auto r = analyze("<define> fn f(a: [[i32]]): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
                      "array_param_once");
     CHECK_EQ(r->eh.errorCount(), size_t{1});
+}
+
+// -- Array parameters and .size --------------------------------------------
+
+TEST_CASE("analyzer: array parameter: any length passes to [T]") {
+    auto r = analyze("<define> fn f(a: [i32]): i64 { return a.size; } fn main(): i32 { let x: [i32, 2] = [1, 2]; let y: [i32, 5]; let n: i64 = f(x) + f(y); return 0; } <!define>", "array_param_0");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: element type must match") {
+    auto r = analyze("<define> fn f(a: [i64]): i32 { return 0; } fn main(): i32 { let x: [i32, 2] = [1, 2]; return f(x); } <!define>", "array_param_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T, N] needs exactly N elements") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { let x: [i32, 4] = [1, 2, 3, 4]; return f(x); } <!define>", "array_param_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T] does not pass to [T, N]") {
+    auto r = analyze("<define> fn g(a: [i32, 3]): i32 { return 0; } fn f(a: [i32]): i32 { return g(a); } fn main(): i32 { return 0; } <!define>", "array_param_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T] passes on to [T]") {
+    auto r = analyze("<define> fn g(a: [i32]): i32 { return a[0]; } fn f(a: [i32]): i32 { return g(a); } fn main(): i32 { return 0; } <!define>", "array_param_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: converts to a pointer") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: (i32) = a; return @p; } fn main(): i32 { return 0; } <!define>", "array_param_5");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: cannot take its address") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: ([i32]) = &a; return 0; } fn main(): i32 { return 0; } <!define>", "array_param_6");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: element address is fine") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: (i32) = &a[1]; return @p; } fn main(): i32 { return 0; } <!define>", "array_param_7");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: cannot be assigned whole") {
+    auto r = analyze("<define> fn f(a: [i32], b: [i32]): i32 { a = b; return 0; } fn main(): i32 { return 0; } <!define>", "array_param_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: constant index checked for [T, N]") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return a[3]; } fn main(): i32 { return 0; } <!define>", "array_param_9");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: .size works on local arrays") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; let n: i64 = a.size; return 0; } <!define>", "array_param_10");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: is read-only") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; a.size = 4; return 0; } <!define>", "array_param_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: arrays have no other members") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; let n: i64 = a.length; return 0; } <!define>", "array_param_12");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: not available on pointers") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = 1; let p: (i32) = &x; let n: i64 = p.size; return 0; } <!define>", "array_param_13");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: inner arrays need a size") {
+    auto r = analyze("<define> fn f(m: [[i32]]): i32 { return 0; } fn main(): i32 { return 0; } <!define>", "array_param_14");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: functions still cannot return arrays") {
+    auto r = analyze("<define> fn f(a: [i32]): [i32] { return a; } fn main(): i32 { return 0; } <!define>", "array_param_15");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
 }

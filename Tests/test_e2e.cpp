@@ -289,3 +289,11 @@ TEST_CASE("e2e: arguments passed on in rotated and swapped order") {
     CHECK_EQ(compileAndRun("argument_shuffle"), 58);
     CHECK_EQ(compileAndRun("argument_shuffle", false), 58);
 }
+
+// -- Array parameters ([T] any length, [T, N] fixed) and .size ------------
+
+TEST_CASE("e2e: arrays passed as (pointer, size) parameters") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_parameters"), 135);
+    CHECK_EQ(compileAndRun("array_parameters", false), 135);
+}

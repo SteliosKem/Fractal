@@ -65,7 +65,12 @@ void IRBuilder::emit(Instruction instruction) {
 Value IRBuilder::newTemp(Size size, const std::string& name) {
     // The analyzer makes parameter names unique ("n.0"); show the source
     // name in the IR listing. Lookups use the unique name via m_locals.
-    m_function->temps.push_back({size, name.substr(0, name.find('.')), false});
+    std::string display = name;
+    size_t dot = name.rfind('.');
+    if (dot != std::string::npos && dot + 1 < name.size()
+        && name.find_first_not_of("0123456789", dot + 1) == std::string::npos)
+        display = name.substr(0, dot);
+    m_function->temps.push_back({size, display, false});
     return Value::makeTemp((uint32_t)m_function->temps.size() - 1, size);
 }
 
@@ -137,11 +142,22 @@ void IRBuilder::visit(FunctionDefinition& node) {
     m_function = &m_program.functions.back();
     m_function->name = node.nameToken.value;
     m_locals.clear();
+    m_arrayParameters.clear();
     m_loops.clear();
 
     // Parameters are ordinary temps; the CodeGenerator fills them from the
-    // calling convention's registers and stack slots.
+    // calling convention's registers and stack slots. An array parameter is
+    // two of them: the address of the first element and the element count.
     for (auto& param : node.parameterList) {
+        if (isArrayType(param->type)) {
+            const std::string& name = param->nameToken.value;
+            std::string base = name.substr(0, name.rfind('.'));
+            ArrayParameter array{newTemp(Size::QWord, base), newTemp(Size::QWord, base + ".size")};
+            m_function->params.push_back(array.pointer);
+            m_function->params.push_back(array.size);
+            m_arrayParameters[name] = array;
+            continue;
+        }
         Value temp = newTemp(typeSize(param->type), param->nameToken.value);
         m_function->params.push_back(temp);
         m_locals[param->nameToken.value] = temp;
@@ -329,6 +345,11 @@ void IRBuilder::visit(ArrayList& node) {
 }
 
 void IRBuilder::visit(Identifier& node) {
+    auto array = m_arrayParameters.find(node.idToken.value);
+    if (array != m_arrayParameters.end()) {
+        m_result = array->second.pointer;
+        return;
+    }
     m_result = lookupVariable(node.idToken.value);
     if (!m_result && m_errorHandler)
         m_errorHandler->reportError(
@@ -462,6 +483,19 @@ void IRBuilder::visit(Call& node) {
     Instruction in = make(Op::Call);
     in.label = node.funcToken.value;
     for (size_t i = 0; i < node.argumentList.size(); i++) {
+        // An array argument is passed as (address of first element, count).
+        bool arrayParameter = node.calleeType && i < node.calleeType->parameterTypes.size()
+                              && isArrayType(node.calleeType->parameterTypes[i]);
+        if (arrayParameter) {
+            Expression* array = node.argumentList[i]->expression.get();
+            Value pointer = address(array);
+            Value size = arraySize(array);
+            if (!pointer || !size) return;
+            in.args.push_back(pointer);
+            in.args.push_back(size);
+            continue;
+        }
+
         // An argument must not observe a variable changed by a later one.
         Expression* later = nullptr;
         for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
@@ -477,7 +511,24 @@ void IRBuilder::visit(Call& node) {
 }
 
 void IRBuilder::visit(MemberAccess& node) {
+    // `a.size` (the analyzer accepts no other member yet).
+    if (node.left && isArrayType(node.left->expressionType)) {
+        m_result = arraySize(node.left.get());
+        return;
+    }
     notImplemented("MemberAccess", node.operatorToken.position);
+}
+
+Value IRBuilder::arraySize(Expression* array) {
+    auto type = std::static_pointer_cast<const ArrayType>(array->expressionType);
+    if (type->size > 0) return Value::makeConstant((int64_t)type->size, Size::QWord);
+    // Only a [T] parameter has its size decided at runtime.
+    if (auto* id = dynamic_cast<Identifier*>(array)) {
+        auto it = m_arrayParameters.find(id->idToken.value);
+        if (it != m_arrayParameters.end()) return it->second.size;
+    }
+    notImplemented("size of this array", {});
+    return {};
 }
 
 void IRBuilder::visit(CastExpression& node) {
@@ -514,8 +565,10 @@ Value IRBuilder::address(Expression* lvalue) {
         return generate(deref->expr.get());
 
     // `x`: the variable's address. A temp whose address is taken must live
-    // in memory from now on.
+    // in memory from now on. An array parameter already is an address.
     if (auto* id = dynamic_cast<Identifier*>(lvalue)) {
+        auto array = m_arrayParameters.find(id->idToken.value);
+        if (array != m_arrayParameters.end()) return array->second.pointer;
         Value variable = lookupVariable(id->idToken.value);
         if (!variable) {
             notImplemented("address of unknown identifier '" + id->idToken.value + "'",

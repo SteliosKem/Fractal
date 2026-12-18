@@ -164,8 +164,17 @@ bool SemanticAnalyzer::validateType(const TypePtr& type, const Position& pos) {
     }
     case TypeInfo::Pointer:
         return validateType(std::static_pointer_cast<const PointerType>(type)->pointingType, pos);
-    case TypeInfo::Array:
-        return validateType(std::static_pointer_cast<const ArrayType>(type)->arrayType, pos);
+    case TypeInfo::Array: {
+        // Only the outermost array may leave its size open ([T] parameters).
+        auto element = std::static_pointer_cast<const ArrayType>(type)->arrayType;
+        if (isArrayType(element) && std::static_pointer_cast<const ArrayType>(element)->size == 0) {
+            m_errorHandler->reportError({"Inner arrays need a size: '" + type->typeName()
+                                             + "' must be written like [[T, N]]",
+                                         pos});
+            return false;
+        }
+        return validateType(element, pos);
+    }
     default:
         return true;
     }
@@ -205,15 +214,8 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
-        if (isArrayType(param->type)) {
-            m_errorHandler->reportError(
-                {"Parameter '" + param->nameToken.value + "' cannot be an array; use a pointer "
-                 "'(" + std::static_pointer_cast<const ArrayType>(param->type)->arrayType->typeName()
-                     + ")' (arrays convert to pointers automatically)",
-                 param->nameToken.position});
-            m_ok = false;
-            return;
-        }
+        // Array parameters ([T] any length, [T, N] exactly N) receive the
+        // caller's array as (pointer, size); see visit(MemberAccess) for .size.
         parameterTypes.push_back(param->type);
     }
     m_globalTable[f->nameToken.value] = SymbolEntry{
@@ -592,6 +594,7 @@ void SemanticAnalyzer::visit(Call& node) {
         if (!m_ok) return;
     }
 
+    node.calleeType = funcType;
     if (!compareArgsToParams(funcType->parameterTypes, node)) {
         m_ok = false;
     }
@@ -621,6 +624,16 @@ void SemanticAnalyzer::visit(Assignment& node) {
     analyze(node.left);
     analyze(node.right);
     if (!m_ok) return;
+
+    // `a.size` is analyzed like any member access; it is read-only.
+    if (auto* member = dynamic_cast<MemberAccess*>(node.left.get())) {
+        if (isArrayType(member->left->expressionType)) {
+            m_errorHandler->reportError(
+                {"An array's size cannot be assigned", node.operatorToken.position});
+            m_ok = false;
+            return;
+        }
+    }
 
     if (isArrayType(node.left->expressionType)) {
         m_errorHandler->reportError(
@@ -655,9 +668,22 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         m_ok = false;
         return;
     }
-    if (dynamic_cast<Identifier*>(node.left.get())) {
-        analyze(node.left);
+    analyze(node.left);
+    if (!m_ok) return;
+
+    // Arrays have one member: `.size`, the number of elements (i64).
+    if (isArrayType(node.left->expressionType)) {
+        auto* member = dynamic_cast<Identifier*>(node.right.get());
+        if (!member || member->idToken.value != "size" || node.operatorToken.type != DOT) {
+            m_errorHandler->reportError(
+                {"Arrays have one member, '.size'", exprPosition(node.right.get())});
+            m_ok = false;
+            return;
+        }
+        node.expressionType = fundamental(BasicType::I64);
+        return;
     }
+
     // Without struct layout information in the type system we can't resolve
     // the member's type. Failing here with a clear message prevents callers
     // from dereferencing a null `expressionType` further up the chain (which
@@ -692,6 +718,19 @@ void SemanticAnalyzer::visit(DereferenceExpression& node) {
 }
 
 void SemanticAnalyzer::visit(AddressOfExpression& node) {
+    // Checked before analysis, which renames parameter identifiers.
+    if (auto* id = dynamic_cast<Identifier*>(node.expr.get())) {
+        const SymbolEntry* symbol = lookup(id->idToken.value);
+        if (symbol && symbol->isArrayParameter) {
+            m_errorHandler->reportError(
+                {"Cannot take the address of array parameter '" + id->idToken.value
+                     + "'; use &" + id->idToken.value + "[0] for its first element",
+                 id->idToken.position});
+            m_ok = false;
+            return;
+        }
+    }
+
     analyze(node.expr);
     if (!m_ok) return;
 
@@ -865,7 +904,8 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
         }
         seen.push_back(parameter->nameToken.value);
         std::string newName = createUnique(parameter->nameToken.value);
-        topScope()[parameter->nameToken.value] = {newName, parameter->type};
+        topScope()[parameter->nameToken.value] =
+            SymbolEntry{newName, parameter->type, false, isArrayType(parameter->type)};
         parameter->nameToken.value = newName;
     }
     return true;
@@ -1131,6 +1171,14 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
         }
         return false;
     }
+    // Passing an array to a [T] parameter: any length of the same element
+    // type. ([T, N] parameters need exactly N; sameType above covers that.)
+    if (isArrayType((*original)->expressionType) && isArrayType(target)) {
+        auto from = std::static_pointer_cast<const ArrayType>((*original)->expressionType);
+        auto to = std::static_pointer_cast<const ArrayType>(target);
+        return to->size == 0 && sameType(from->arrayType, to->arrayType);
+    }
+
     // An array converts to a pointer to its first element: [T, N] -> (T).
     if (isArrayType((*original)->expressionType) && isPointerType(target)) {
         auto array = std::static_pointer_cast<const ArrayType>((*original)->expressionType);

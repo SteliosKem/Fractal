@@ -168,3 +168,29 @@ TEST_CASE("ir: printer produces a readable listing") {
     CHECK(text.find("= t0.n + 1") != std::string::npos);
     CHECK(text.find("return t1") != std::string::npos);
 }
+
+TEST_CASE("ir: an array parameter is two IR parameters (pointer, size)") {
+    auto p = buildIR("fn f(a: [i32], n: i32): i64 { return a.size; }", "array_param");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    REQUIRE_EQ(f->params.size(), size_t{3});
+    CHECK(f->params[0].size == Fractal::Size::QWord);
+    CHECK(f->temps[f->params[1].id].name == "a.size");
+    // `return a.size` returns the size parameter itself.
+    CHECK(f->body.back().op == Op::Return);
+    CHECK(f->body.back().a == f->params[1]);
+}
+
+TEST_CASE("ir: passing a sized array to [T] passes its address and a constant size") {
+    auto p = buildIR("fn g(a: [i32]): i32 { return 0; } "
+                     "fn f(): i32 { let x: [i32, 4]; return g(x); }", "array_arg");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    const Fractal::IR::Instruction *call = nullptr;
+    for (const auto &in : f->body)
+        if (in.op == Op::Call) call = &in;
+    REQUIRE(call != nullptr);
+    REQUIRE_EQ(call->args.size(), size_t{2});
+    CHECK(call->args[1].isConstant());
+    CHECK_EQ(call->args[1].constant, int64_t{4});
+}

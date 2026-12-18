@@ -20,6 +20,8 @@ namespace Fractal {
         std::string name;
         TypePtr type;
         bool isConst{ false };
+        // An array parameter: the caller's array, passed as (pointer, size).
+        bool isArrayParameter{ false };
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;

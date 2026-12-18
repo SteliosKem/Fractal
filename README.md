@@ -196,7 +196,8 @@ compiler warns when it finds any.
 | `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
-| `[T, N]`      | array of `N` elements of `T`     | full (locals and globals, nested) |
+| `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
+| `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
 | user-defined  | classes                          | parsed; the name must be a defined class |
 
 ### Definitions
@@ -254,7 +255,8 @@ expr;
 | Logical        | `and`  `or`  `!`                            | full; any non-zero value is true |
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
-| Member access  | `.` (value)  `->` (through pointer)         | parsed |
+| Array size     | `a.size`                                    | full; `i64`, read-only |
+| Member access  | `.` (value)  `->` (through pointer)         | parsed (only `.size` on arrays compiles) |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
 | Null pointer   | `&null`                                     | full; converts to any pointer type |
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
@@ -283,9 +285,15 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
   type inferred) or `let a: [i32] = [1, 2, 3];` (size inferred). Without an
   initializer the size is required; locals are uninitialized, globals are
   zero-filled.
+- Array parameters receive the caller's array as (pointer, size), like a
+  `std::span`: `fn sum(a: [i32])` takes an array of any length,
+  `fn f(a: [i32, 3])` exactly 3 elements (checked at compile time). Inside,
+  `a.size` is the element count and writes go to the caller's array. A `[T]`
+  parameter can be passed on to another `[T]` parameter or converted to a
+  pointer, but not to a `[T, N]` parameter.
 - An array converts to a pointer to its first element: pass `a` where a
-  `(i32)` is expected. Arrays cannot be parameters, return values, copied
-  (`let b = a;`) or assigned as a whole (`a = b;`).
+  `(i32)` is expected. Arrays cannot be return values, copied (`let b = a;`)
+  or assigned as a whole (`a = b;`).
 - `a[i]` is `@(a + i)`: `i` is any integer, counted in elements. A constant
   index outside a sized array is a compile-time error; there are no runtime
   bounds checks.

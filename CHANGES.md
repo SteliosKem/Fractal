@@ -516,3 +516,94 @@ across a call still use only callee-saved registers.
 2. **Better spill choice and coalescing** in the allocator.
 3. **Result hints:** let a function's return value and call results prefer
    `rax` (currently a scratch register, so each costs a move).
+
+---
+
+# Arrays as parameters (pointer + size)
+
+Arrays can now be passed to functions as a whole: the function receives the
+caller's array as its start address and its element count, and can ask for
+the size with `.size`.
+
+**Tests: 150 → 169, all passing.**
+
+## Language
+
+```frc
+// Any length: the size arrives with the array.
+fn sum(a: [i32]): i32 {
+    let total: i32 = 0;
+    let i: i64 = 0;
+    while i < a.size => {
+        total = total + a[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+// Exactly 3 elements, checked at compile time; a.size is the constant 3.
+fn dot3(a: [i32, 3], b: [i32, 3]): i32 { … }
+
+let x: [i32, 4] = [1, 2, 3, 4];
+sum(x);                 // 10; also works for global arrays and rows: sum(m[1])
+let n: i64 = x.size;    // .size works on every array
+```
+
+| Rule | Error message |
+|---|---|
+| `[T]` accepts arrays of any length with element type `T`. | "Argument 1 of 'f' must be '[i64]', got '[i32, 2]'" |
+| `[T, N]` accepts exactly `N` elements. | "Argument 1 of 'dot3' must be '[i32, 3]', got '[i32, 4]'" |
+| A `[T]` parameter passes on to `[T]` or converts to `(T)`, but not to `[T, N]` (size unknown at compile time). | "… must be '[i32, 3]', got '[i32]'" |
+| `a.size` is an `i64` and read-only; arrays have no other members. | "An array's size cannot be assigned" / "Arrays have one member, '.size'" |
+| `&a` on an array parameter is an error (it is not a variable). | "Cannot take the address of array parameter 'a'; use &a[0] …" |
+| Inner arrays need a size (`[[i32, 3]]`, not `[[i32]]`). | "Inner arrays need a size …" |
+| Arrays still cannot be returned, copied or assigned whole. | (unchanged) |
+
+**Semantics:** passing is by reference, like `std::span`: writes through the
+parameter change the caller's array. Copying an array into the function (as
+`std::array` passed by value does) would need a memcpy per call and is not
+what the (pointer, size) description asks for; it can be added later as an
+explicit copy.
+
+## Implementation
+
+- **ABI:** an array argument is two machine words, the address of the first
+  element and the element count (`i64`), in consecutive argument slots. So
+  `fn dot3(a: [i32, 3], b: [i32, 3])` takes four words (rdi, rsi, rdx, rcx on
+  macOS). Sized parameters also receive the count, so every array parameter
+  has the same layout.
+- **Analyzer:** array parameter types are allowed; `[T, N]` converts to a
+  `[T]` parameter; `.size` on arrays (new handling in
+  `visit(MemberAccess)`); calls record the callee's signature
+  (`Call::calleeType`) for the IR builder; `[T]` prints as `[T]` in
+  messages (it printed as `[T, 0]`).
+- **IR builder:** an array parameter becomes two IR parameters (temps
+  `a` and `a.size`); its address is the pointer temp itself, so indexing,
+  `&a[i]`, conversion to a pointer and passing it on reuse the existing
+  address code. At a call, an array argument becomes `address(arg)` plus its
+  size (a constant for sized arrays, the size temp for a `[T]` parameter).
+- **Code generation and register allocation are unchanged:** the extra
+  parameters are ordinary temps. In the `sum` loop above, the pointer and the
+  size each sit in a register and the loop test is `cmp rcx, rbx`.
+
+## Tests
+
+- End-to-end `array_parameters`: `[T]` and `[T, N]` parameters, `.size`,
+  writes visible to the caller, a `[T]` passed on and converted to a pointer,
+  rows of a 2D array, a global array; run with and without register
+  allocation.
+- 16 analyzer tests for the rules above; 2 IR tests (an array parameter is
+  two IR parameters; a sized argument passes a constant size).
+
+## Also updated
+
+The Fractal skill (`~/.claude/skills/fractal`: SKILL.md, reference.md,
+examples.md) described arrays as not passable to functions; it now documents
+array parameters and `.size`, and its sorting example uses `fn sort(a: [i32])`
+(compiled and run to check it).
+
+## Next steps
+
+1. Runtime bounds checks for indexing (optional, e.g. a `--bounds-checks`
+   flag), now that every array knows its size.
+2. Array slices (`a[1..3]` as a `[T]` view).

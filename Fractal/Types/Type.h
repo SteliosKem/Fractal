@@ -157,7 +157,9 @@ namespace Fractal {
 		
 		TypeInfo typeInfo() const override { return TypeInfo::Array; }
 		std::string typeName() const override {
-			return "[" + arrayType->typeName() + ", " + std::to_string(size) + "]";
+			// Size 0 is an array parameter of any length: [T].
+			return size ? "[" + arrayType->typeName() + ", " + std::to_string(size) + "]"
+			            : "[" + arrayType->typeName() + "]";
 		}
 	public:
 		TypePtr arrayType;

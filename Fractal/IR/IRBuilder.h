@@ -71,6 +71,10 @@ private:
     // Address of an lvalue (`x`, `@p`, `a[i]`) as a QWord temp.
     IR::Value address(Expression* lvalue);
 
+    // Number of elements of an array-typed expression: a constant for sized
+    // arrays, the size temp for a [T] parameter.
+    IR::Value arraySize(Expression* array);
+
     // If `e` is a local array element at a constant index (`a[2]`,
     // `m[1][0]`), the element as a direct stack-object operand; else None.
     // Saves computing an address and loading through it.
@@ -97,6 +101,14 @@ private:
     IR::Function* m_function{ nullptr };
     std::unordered_map<std::string, IR::Value> m_locals;
     std::unordered_map<std::string, IR::Value> m_globals;
+
+    // Array parameters: the caller's array, as its first element's address
+    // and its element count (two IR parameters).
+    struct ArrayParameter {
+        IR::Value pointer;
+        IR::Value size;
+    };
+    std::unordered_map<std::string, ArrayParameter> m_arrayParameters;
     std::vector<LoopLabels> m_loops;
     uint64_t m_labelIndex{ 0 };
 
