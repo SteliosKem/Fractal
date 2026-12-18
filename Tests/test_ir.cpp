@@ -367,3 +367,96 @@ TEST_CASE("ir: bounds-check elimination can be turned off") {
                      "bce_off", options);
     CHECK_EQ(boundsChecks(*findFunction(p, "f")), size_t{1});
 }
+
+// -- Bounds-check elimination: more loop shapes and soundness ----------------
+
+TEST_CASE("ir: bounds-check elimination: inclusive bound i <= a.size - 1: no check") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; while i <= a.size - 1 => { t = t + a[i]; i = i + 1; } return t; }", "bce2_0");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: inclusive constant bound within the array: no check") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 0; while i <= 3 => { t = t + a[i]; i = i + 1; } return t; }", "bce2_1");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: inclusive constant bound past the array: checked") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 0; while i <= 4 => { t = t + a[i]; i = i + 1; } return t; }", "bce2_2");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: counting down from a.size - 1 while i >= 0: no check") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = a.size - 1; while i >= 0 => { t = t + a[i]; i = i - 1; } return t; }", "bce2_3");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: counting down while i > -1: no check") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = a.size - 1; while i > -1 => { t = t + a[i]; i = i - 1; } return t; }", "bce2_4");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: i32 counting down from a constant below the size: no check") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 3; while i >= 0 => { t = t + a[i]; i = i - 1; } return t; }", "bce2_5");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: counting down from a.size (one too far): checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = a.size; while i >= 0 => { t = t + a[i]; i = i - 1; } return t; }", "bce2_6");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: counting down without a lower guard: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = a.size - 1; while i < a.size => { t = t + a[i]; i = i - 1; } return t; }", "bce2_7");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: counting down but also incremented: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = a.size - 1; while i >= 0 => { t = t + a[i]; i = i - 1; if t > 100 => i = i + 2; } return t; }", "bce2_8");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: soundness: i32 counter incremented without a guard can wrap: checked") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let i: i32 = 0; let k: i64 = 0; while k < 10 => { i = i + 1; k = k + 1; } if i < 4 => return a[i]; return 0; }", "bce2_9");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: soundness: the same with an i64 counter cannot wrap: no check") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let i: i64 = 0; let k: i64 = 0; while k < 10 => { i = i + 1; k = k + 1; } if i < 4 => return a[i]; return 0; }", "bce2_10");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: soundness: a later lower guard does not revive a stale upper guard: checked") {
+    auto p = buildIR("fn f(a: [i32], i: i64): i32 { if i < a.size => { i = i + 1; if i >= 0 => return a[i]; } return 0; }", "bce2_11");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: both bounds from guards on a parameter: no check") {
+    auto p = buildIR("fn f(a: [i32], i: i64): i32 { if i >= 0 and i < a.size => return a[i]; return 0; }", "bce2_12");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}

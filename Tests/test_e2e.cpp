@@ -320,3 +320,8 @@ TEST_CASE("e2e: return; leaves a function without a return type early") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("early_return"), 10);
 }
+
+TEST_CASE("e2e: count-down and inclusive-bound loops (checks eliminated)") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("loop_shapes"), 31);
+}

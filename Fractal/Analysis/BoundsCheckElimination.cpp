@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace Fractal {
@@ -21,8 +22,12 @@ Expression* stripCasts(Expression* e) {
     return e;
 }
 
+// An integer constant, including a negated one (`-1` parses as -(1)).
 std::optional<int64_t> constantOf(Expression* e) {
-    if (auto* literal = dynamic_cast<IntegerLiteral*>(stripCasts(e))) return literal->value;
+    e = stripCasts(e);
+    if (auto* literal = dynamic_cast<IntegerLiteral*>(e)) return literal->value;
+    if (auto* unary = dynamic_cast<UnaryOperation*>(e); unary && unary->operatorToken.type == MINUS)
+        if (auto inner = constantOf(unary->expression.get())) return -*inner;
     return std::nullopt;
 }
 
@@ -111,19 +116,34 @@ std::set<std::string> assignedIn(Statement* s) {
 
 // -- The pass -----------------------------------------------------------------
 
-// `index < array.size` (array non-empty) or `index < constant`.
+// What a guard (a condition that just evaluated to true) says about an index.
 struct Fact {
+    enum Kind { Upper, Lower } kind{ Upper };
     std::string index;
+    // Upper: index < bound, where bound is `array.size` (array non-empty) or
+    // `constant`. staticSize is the array's static size (0 if unknown).
     std::string array;
+    int64_t staticSize{ 0 };
     int64_t constant{ -1 };
+    // Upper bound as a number, if known.
+    int64_t numeric() const { return !array.empty() ? (staticSize ? staticSize : -1) : constant; }
 };
 
+// How a variable is initialized and assigned across the whole function.
 struct VariableInfo {
     int definitions{ 0 };
-    bool nonNegative{ true };
     bool isI64{ false };
     bool addressTaken{ false };
-    int64_t maxIncrement{ 0 };
+    // Initializer: a constant (>= 0), `X.size - k` (k >= 1), or anything else.
+    std::optional<int64_t> initConstant;
+    std::string initArray;      // X in `X.size - k`
+    int64_t initArraySize{ 0 }; // X's static size (0 if unknown)
+    // Assignments: v = v + c, v = v - c (c >= 0), v = c (c >= 0), or other.
+    bool increments{ false }, decrements{ false }, otherAssignments{ false };
+    int64_t maxConstantAssigned{ -1 };
+    // Set by the first walk: every increment / decrement happens where a
+    // guard keeps the result in 32-bit range (only matters for i32).
+    bool incrementsGuarded{ true }, decrementsGuarded{ true };
 };
 
 class Eliminator {
@@ -133,12 +153,36 @@ public:
 
     void run() {
         collectVariables();
-        std::set<std::string> modified;
-        block(m_function.functionBody.get(), {}, modified);
+        // Walk 1 only checks that i32 increments / decrements are guarded
+        // (needed before invariants can be trusted); walk 2 marks accesses.
+        std::vector<Fact> facts;
+        m_marking = false;
+        block(m_function.functionBody.get(), facts);
+        facts.clear();
+        m_marking = true;
+        block(m_function.functionBody.get(), facts);
     }
 
 private:
-    // -- Step 1: which locals are never negative ------------------------------
+    // -- Variables --------------------------------------------------------------
+
+    // `X.size - k` (k >= 0) as (X, k, X's static size); k = -1 if not that shape.
+    static std::tuple<std::string, int64_t, int64_t> sizeMinus(Expression* e) {
+        e = stripCasts(e);
+        int64_t k = 0;
+        if (auto* op = dynamic_cast<BinaryOperation*>(e); op && op->operatorToken.type == MINUS) {
+            auto c = constantOf(op->right.get());
+            if (!c) return {"", -1, 0};
+            k = *c;
+            e = stripCasts(op->left.get());
+        }
+        auto* member = dynamic_cast<MemberAccess*>(e);
+        if (!member || !dynamic_cast<Identifier*>(member->left.get())
+            || !isArrayType(member->left->expressionType))
+            return {"", -1, 0};
+        auto type = std::static_pointer_cast<const ArrayType>(member->left->expressionType);
+        return {nameOf(member->left.get()), k, (int64_t)type->size};
+    }
 
     void collectVariables() {
         forEachInStatement(
@@ -156,189 +200,273 @@ private:
                 VariableInfo& info = m_variables[v.nameToken.value];
                 info.definitions++;
                 info.isI64 = typeSize(v.variableType) == Size::QWord;
-                auto init = v.initializer ? constantOf(v.initializer.get()) : std::nullopt;
-                if (!init || *init < 0) info.nonNegative = false;
+                if (!v.initializer) return;
+                if (auto c = constantOf(v.initializer.get()); c && *c >= 0) {
+                    info.initConstant = *c;
+                } else if (auto [array, k, size] = sizeMinus(v.initializer.get()); k >= 1) {
+                    info.initArray = array;
+                    info.initArraySize = size;
+                }
             });
     }
 
-    // `v = c` (c >= 0) or `v = v + c` / `v = c + v` (c >= 0) keep v >= 0.
-    void noteAssignment(const std::string& name, Expression* value) {
-        VariableInfo& info = m_variables[name];
-        if (auto c = constantOf(value); c && *c >= 0) return;
-        if (auto* sum = dynamic_cast<BinaryOperation*>(stripCasts(value)); sum && sum->operatorToken.type == PLUS) {
-            for (auto [self, step] : {std::pair{sum->left.get(), sum->right.get()},
-                                      std::pair{sum->right.get(), sum->left.get()}}) {
+    // Classifies `name = value`: v + c, v - c, c, or other.
+    enum class Step { Increment, Decrement, Constant, Other };
+    static Step classify(const std::string& name, Expression* value, int64_t& amount) {
+        if (auto c = constantOf(value); c && *c >= 0) { amount = *c; return Step::Constant; }
+        auto* op = dynamic_cast<BinaryOperation*>(stripCasts(value));
+        if (!op) return Step::Other;
+        auto isSelf = [&](Expression* e) {
+            return dynamic_cast<Identifier*>(stripCasts(e)) && nameOf(e) == name;
+        };
+        if (op->operatorToken.type == PLUS) {
+            for (auto [self, step] : {std::pair{op->left.get(), op->right.get()},
+                                      std::pair{op->right.get(), op->left.get()}}) {
                 auto c = constantOf(step);
-                if (nameOf(self) == name && dynamic_cast<Identifier*>(stripCasts(self)) && c && *c >= 0) {
-                    info.maxIncrement = std::max(info.maxIncrement, *c);
-                    return;
-                }
+                if (isSelf(self) && c && *c >= 0) { amount = *c; return Step::Increment; }
             }
         }
-        info.nonNegative = false;
+        if (op->operatorToken.type == MINUS && isSelf(op->left.get())) {
+            auto c = constantOf(op->right.get());
+            if (c && *c >= 0) { amount = *c; return Step::Decrement; }
+        }
+        return Step::Other;
     }
 
-    // A name that refers to exactly one variable throughout the function.
+    void noteAssignment(const std::string& name, Expression* value) {
+        VariableInfo& info = m_variables[name];
+        int64_t amount = 0;
+        switch (classify(name, value, amount)) {
+        case Step::Increment: info.increments = true; break;
+        case Step::Decrement: info.decrements = true; break;
+        case Step::Constant: info.maxConstantAssigned = std::max(info.maxConstantAssigned, amount); break;
+        case Step::Other: info.otherAssignments = true; break;
+        }
+    }
+
+    // A local (or parameter) whose value only changes through visible
+    // assignments: not address-taken, not a global, not defined twice.
+    bool trackable(const std::string& name) const {
+        auto it = m_variables.find(name);
+        if (m_globals.count(name)) return false;
+        return it == m_variables.end() || (it->second.definitions <= 1 && !it->second.addressTaken);
+    }
+
+    // A name that refers to exactly one array throughout the function.
     bool unambiguous(const std::string& name) const {
         auto it = m_variables.find(name);
         int definitions = it == m_variables.end() ? 0 : it->second.definitions;
         return definitions <= 1 && !(definitions == 1 && m_globals.count(name));
     }
 
+    // Invariant: never negative (starts >= 0, only grows or is set >= 0, and
+    // cannot wrap past the top of its range).
     bool neverNegative(const std::string& name) const {
         auto it = m_variables.find(name);
-        return it != m_variables.end() && it->second.definitions == 1 && it->second.nonNegative
-            && !it->second.addressTaken && !m_globals.count(name);
+        if (it == m_variables.end() || it->second.definitions != 1 || !trackable(name)) return false;
+        const VariableInfo& v = it->second;
+        return v.initConstant && !v.decrements && !v.otherAssignments
+            && (v.isI64 || v.incrementsGuarded);
     }
 
-    // -- Step 2: guards ---------------------------------------------------------
+    // Invariant: always below the given array's size, for an access on
+    // `array` (unambiguous name, or "") with static size `arraySize`. True
+    // when the variable starts at `X.size - k` (k >= 1) or a constant below
+    // the size, and only goes down (without wrapping past the bottom).
+    bool alwaysBelowSize(const std::string& name, const std::string& array, int64_t arraySize) const {
+        auto it = m_variables.find(name);
+        if (it == m_variables.end() || it->second.definitions != 1 || !trackable(name)) return false;
+        const VariableInfo& v = it->second;
+        if (v.increments || v.otherAssignments || !(v.isI64 || v.decrementsGuarded)) return false;
+        if (!v.initArray.empty())
+            return v.maxConstantAssigned < 0
+                && ((v.initArray == array && !array.empty())
+                    || (v.initArraySize && arraySize && v.initArraySize <= arraySize));
+        if (v.initConstant)
+            return arraySize && std::max(*v.initConstant, v.maxConstantAssigned) < arraySize;
+        return false;
+    }
+
+    // -- Guards -----------------------------------------------------------------
 
     static std::vector<Fact> factsFrom(Expression* condition) {
         std::vector<Fact> facts;
         auto* op = dynamic_cast<BinaryOperation*>(stripCasts(condition));
         if (!op) return facts;
-        if (op->operatorToken.type == AND) {
+        TokenType t = op->operatorToken.type;
+        if (t == AND) {
             facts = factsFrom(op->left.get());
             auto more = factsFrom(op->right.get());
             facts.insert(facts.end(), more.begin(), more.end());
             return facts;
         }
-        // `i < bound`, or the same written `bound > i`.
-        Expression *index = nullptr, *bound = nullptr;
-        if (op->operatorToken.type == LESS) { index = op->left.get(); bound = op->right.get(); }
-        if (op->operatorToken.type == GREATER) { index = op->right.get(); bound = op->left.get(); }
-        if (!index || nameOf(index).empty()) return facts;
+        // Normalize `a > b` to `b < a` and `a >= b` to `b <= a`.
+        Expression *left = op->left.get(), *right = op->right.get();
+        if (t == GREATER) { std::swap(left, right); t = LESS; }
+        if (t == GREATER_EQUAL) { std::swap(left, right); t = LESS_EQUAL; }
+        if (t != LESS && t != LESS_EQUAL) return facts;
+        const bool strict = t == LESS;
 
-        Fact fact;
-        fact.index = nameOf(index);
-        if (auto* member = dynamic_cast<MemberAccess*>(stripCasts(bound))) {
-            if (!dynamic_cast<Identifier*>(member->left.get())) return facts;
-            fact.array = nameOf(member->left.get());   // `.size` (the only array member)
-        } else if (auto c = constantOf(bound)) {
-            fact.constant = *c;
-        } else {
-            return facts;
+        // Upper: `i < bound` / `i <= bound`.
+        if (std::string index = nameOf(left); !index.empty()) {
+            Fact fact;
+            fact.kind = Fact::Upper;
+            fact.index = index;
+            if (auto [array, k, size] = sizeMinus(right); k >= (strict ? 0 : 1)) {
+                fact.array = array;              // i < X.size - k  or  i <= X.size - k
+                fact.staticSize = size;
+                facts.push_back(fact);
+            } else if (auto c = constantOf(right)) {
+                fact.constant = strict ? *c : *c + 1;
+                facts.push_back(fact);
+            }
         }
-        facts.push_back(fact);
+        // Lower: `c < i` / `c <= i` with the bound >= 0 afterwards.
+        if (std::string index = nameOf(right); !index.empty()) {
+            if (auto c = constantOf(left); c && (strict ? *c >= -1 : *c >= 0)) {
+                Fact fact;
+                fact.kind = Fact::Lower;
+                fact.index = index;
+                facts.push_back(fact);
+            }
+        }
         return facts;
     }
 
-    // -- Step 3: walk the function, proving accesses ----------------------------
+    // Drops facts about variables assigned by `assigned`.
+    static void kill(std::vector<Fact>& facts, const std::set<std::string>& assigned) {
+        std::erase_if(facts, [&](const Fact& f) { return assigned.count(f.index) > 0; });
+    }
 
-    bool proven(IndexExpression& access, const std::vector<Fact>& facts,
-                const std::set<std::string>& modified) const {
+    // Facts after `condition` was true (none if it assigns anything).
+    static std::vector<Fact> guarded(Expression* condition, std::vector<Fact> facts) {
+        if (!assignedIn(condition).empty()) return facts;
+        auto more = factsFrom(condition);
+        facts.insert(facts.end(), more.begin(), more.end());
+        return facts;
+    }
+
+    // -- Proving accesses -------------------------------------------------------
+
+    bool proven(IndexExpression& access, const std::vector<Fact>& facts) const {
         if (!isArrayType(access.expr->expressionType)) return false;
         std::string index = nameOf(access.index.get());
-        if (index.empty() || modified.count(index) || !neverNegative(index)) return false;
+        if (index.empty() || !trackable(index)) return false;
 
-        // A `.size` guard must name this very array; a constant guard only
-        // needs the array's static size, so any array expression (m[r] in
-        // m[r][c]) qualifies.
         auto* base = dynamic_cast<Identifier*>(access.expr.get());
         std::string array = base && unambiguous(base->idToken.value) ? base->idToken.value : "";
+        int64_t size = (int64_t)std::static_pointer_cast<const ArrayType>(access.expr->expressionType)->size;
 
-        auto type = std::static_pointer_cast<const ArrayType>(access.expr->expressionType);
-        const VariableInfo& info = m_variables.at(index);
-        for (const Fact& fact : facts) {
-            if (fact.index != index) continue;
-            int64_t bound = -1;   // largest possible index + 1, if known
-            if (!fact.array.empty() && fact.array == array) {
-                bound = type->size ? (int64_t)type->size : -1;
-            } else if (fact.array.empty() && type->size && fact.constant <= (int64_t)type->size) {
-                bound = fact.constant;
-            } else {
-                continue;
-            }
-            // An i32 index must not be able to wrap past INT32_MAX.
-            if (!info.isI64 && (bound < 0 || bound + info.maxIncrement > (int64_t)INT32_MAX + 1))
-                continue;
-            return true;
+        bool lower = neverNegative(index), upper = alwaysBelowSize(index, array, size);
+        for (const Fact& f : facts) {
+            if (f.index != index) continue;
+            if (f.kind == Fact::Lower) lower = true;
+            // `.size` of this very array, or a numeric bound within its size.
+            else if ((!f.array.empty() && f.array == array)
+                     || (f.numeric() >= 0 && size && f.numeric() <= size))
+                upper = true;
         }
-        return false;
+        return lower && upper;
+    }
+
+    // Walk 1: an i32 step is guarded if the facts at that point keep its
+    // result within 32 bits.
+    void noteSteps(Expression* e, const std::vector<Fact>& facts) {
+        std::map<std::string, int> count;
+        forEachExpression(e, [&](Expression* x) {
+            auto* a = dynamic_cast<Assignment*>(x);
+            auto* id = a ? dynamic_cast<Identifier*>(a->left.get()) : nullptr;
+            if (!id) return;
+            const std::string& name = id->idToken.value;
+            auto it = m_variables.find(name);
+            if (it == m_variables.end()) return;
+            VariableInfo& info = it->second;
+            int64_t amount = 0;
+            Step step = classify(name, a->right.get(), amount);
+            // More than one assignment to v in one expression: give up.
+            bool repeated = ++count[name] > 1;
+            if (step == Step::Increment) {
+                bool ok = false;
+                for (const Fact& f : facts)
+                    if (f.index == name && f.kind == Fact::Upper && f.numeric() >= 0
+                        && f.numeric() - 1 + amount <= (int64_t)INT32_MAX)
+                        ok = true;
+                if (!ok || repeated) info.incrementsGuarded = false;
+            } else if (step == Step::Decrement) {
+                bool ok = false;
+                for (const Fact& f : facts)
+                    if (f.index == name && f.kind == Fact::Lower && amount <= (int64_t)INT32_MAX)
+                        ok = true;
+                if (!ok || repeated) info.decrementsGuarded = false;
+            }
+        });
     }
 
     // Marks proven accesses in `e`. The right side of `and` also knows the
     // left side's facts.
-    void expression(Expression* e, const std::vector<Fact>& facts,
-                    const std::set<std::string>& modified) {
-        if (!e) return;
+    void expression(Expression* e, const std::vector<Fact>& facts) {
+        if (!e || !m_marking) return;
         if (auto* op = dynamic_cast<BinaryOperation*>(e); op && op->operatorToken.type == AND) {
-            expression(op->left.get(), facts, modified);
-            // The right side runs right after the left side compared its
-            // indexes, so those are fresh there.
-            std::set<std::string> rightModified = modified;
-            auto withLeft = guard(op->left.get(), facts, rightModified);
-            expression(op->right.get(), withLeft, rightModified);
+            expression(op->left.get(), facts);
+            expression(op->right.get(), guarded(op->left.get(), facts));
             return;
         }
         if (auto* access = dynamic_cast<IndexExpression*>(e))
-            if (proven(*access, facts, modified)) access->provenInBounds = true;
-        for (Expression* child : children(e)) expression(child, facts, modified);
+            if (proven(*access, facts)) access->provenInBounds = true;
+        for (Expression* child : children(e)) expression(child, facts);
     }
 
-    // Checks an expression evaluated as one step: assignments inside it make
-    // their variables unreliable for the whole expression.
-    void step(Expression* e, const std::vector<Fact>& facts, std::set<std::string>& modified) {
-        std::set<std::string> local = modified;
-        for (const auto& name : assignedIn(e)) local.insert(name);
-        expression(e, facts, local);
-        modified = local;
+    // An expression evaluated as one step: its assignments make their
+    // variables' facts unreliable within it, and kill them afterwards.
+    void step(Expression* e, std::vector<Fact>& facts) {
+        if (!e) return;
+        if (!m_marking) noteSteps(e, facts);
+        std::vector<Fact> during = facts;
+        auto assigned = assignedIn(e);
+        kill(during, assigned);
+        expression(e, during);
+        kill(facts, assigned);
     }
 
-    // Facts a condition establishes for the code it guards.
-    static std::vector<Fact> guard(Expression* condition, std::vector<Fact> facts,
-                                   std::set<std::string>& modified) {
-        if (!assignedIn(condition).empty()) return facts;
-        for (const Fact& fact : factsFrom(condition)) {
-            facts.push_back(fact);
-            modified.erase(fact.index);   // freshly compared
-        }
-        return facts;
-    }
-
-    void block(Statement* s, const std::vector<Fact>& facts, std::set<std::string>& modified) {
+    void block(Statement* s, std::vector<Fact>& facts) {
         if (!s) return;
         if (auto* n = dynamic_cast<CompoundStatement*>(s)) {
-            for (auto& child : n->statements) block(child.get(), facts, modified);
+            for (auto& child : n->statements) block(child.get(), facts);
         } else if (auto* n = dynamic_cast<IfStatement*>(s)) {
-            step(n->condition.get(), facts, modified);
-            std::set<std::string> thenModified = modified, elseModified = modified;
-            auto thenFacts = guard(n->condition.get(), facts, thenModified);
-            block(n->ifBody.get(), thenFacts, thenModified);
-            block(n->elseBody.get(), facts, elseModified);
-            modified = thenModified;
-            modified.insert(elseModified.begin(), elseModified.end());
+            step(n->condition.get(), facts);
+            auto thenFacts = guarded(n->condition.get(), facts);
+            auto elseFacts = facts;
+            block(n->ifBody.get(), thenFacts);
+            block(n->elseBody.get(), elseFacts);
+            // Afterwards: what held before, minus anything either branch changed.
+            kill(facts, assignedIn(n->ifBody.get()));
+            kill(facts, assignedIn(n->elseBody.get()));
         } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
-            // Each iteration starts at the condition, after any number of
-            // previous iterations: whatever the loop assigns is unreliable
-            // there, except what the condition itself just compared.
-            std::set<std::string> inLoop = modified;
-            for (const auto& name : assignedIn(n->condition.get())) inLoop.insert(name);
-            for (const auto& name : assignedIn(n->loopBody.get())) inLoop.insert(name);
-            expression(n->condition.get(), facts, inLoop);
-            std::set<std::string> bodyModified = inLoop;
-            auto bodyFacts = guard(n->condition.get(), facts, bodyModified);
-            block(n->loopBody.get(), bodyFacts, bodyModified);
-            modified = inLoop;
+            // Each iteration starts at the condition after any number of
+            // earlier iterations: facts about what the loop assigns are stale.
+            kill(facts, assignedIn(n->condition.get()));
+            kill(facts, assignedIn(n->loopBody.get()));
+            step(n->condition.get(), facts);
+            auto bodyFacts = guarded(n->condition.get(), facts);
+            block(n->loopBody.get(), bodyFacts);
         } else if (auto* n = dynamic_cast<LoopStatement*>(s)) {
-            std::set<std::string> inLoop = modified;
-            for (const auto& name : assignedIn(n->loopBody.get())) inLoop.insert(name);
-            std::set<std::string> bodyModified = inLoop;
-            block(n->loopBody.get(), facts, bodyModified);
-            modified = inLoop;
+            kill(facts, assignedIn(n->loopBody.get()));
+            auto bodyFacts = facts;
+            block(n->loopBody.get(), bodyFacts);
         } else if (auto* n = dynamic_cast<ExpressionStatement*>(s)) {
-            step(n->expression.get(), facts, modified);
+            step(n->expression.get(), facts);
         } else if (auto* n = dynamic_cast<ReturnStatement*>(s)) {
-            step(n->expression.get(), facts, modified);
+            step(n->expression.get(), facts);
         } else if (auto* n = dynamic_cast<VariableDefinition*>(s)) {
-            step(n->initializer.get(), facts, modified);
-            modified.insert(n->nameToken.value);
+            step(n->initializer.get(), facts);
+            kill(facts, {n->nameToken.value});
         }
     }
 
     FunctionDefinition& m_function;
     const std::set<std::string>& m_globals;
     std::map<std::string, VariableInfo> m_variables;
+    bool m_marking{ false };
 };
 
 } // namespace

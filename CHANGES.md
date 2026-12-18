@@ -769,3 +769,88 @@ without checks.
 1. Recognize more loop shapes (`i <= a.size - 1`, counting down from
    `a.size - 1` to 0).
 2. Slices (`a[1..3]` as a `[T]`).
+
+---
+
+# Bounds-check elimination: more loop shapes, and a soundness fix
+
+**Tests: 200 → 214, all passing.**
+
+## Soundness bug fixed (in the previous commit, cd22cef)
+
+An `i32` index counted as "never negative" if its increments stayed in range
+*near the guard*. But a counter can be incremented anywhere, for example
+2^31 times in an unrelated loop, wrapping to a negative value that then
+passes `i < a.size`:
+
+```frc
+let i: i32 = 0;
+while k < 3000000000 => { i = i + 1; k = k + 1; }   // i wraps negative
+if i < 4 => return a[i];                             // check was removed
+```
+
+Now an `i32` counter only counts as never negative when **every** increment
+in the function happens under a guard that keeps the result within 32 bits
+(checked in a first walk over the function). `i64` counters cannot
+realistically wrap. Programs written in the usual shape
+(`while i < a.size => { … i = i + 1; }` over a sized array) still lose their
+checks; IR tests cover both the wrapping case (checked) and the `i64` version
+(not checked).
+
+## New loop shapes
+
+The pass now establishes a **lower** bound (`i >= 0`) and an **upper** bound
+(`i < size`) separately, each from either a guard or a whole-function
+invariant of the variable:
+
+| Source | Lower bound | Upper bound |
+|---|---|---|
+| Guard (just true, `i` unchanged since) | `i >= 0`, `i > -1`, `0 <= i` | `i < a.size`, `i < a.size - k`, `i <= a.size - k` (k ≥ 1), `i < N`, `i <= N - 1` |
+| Invariant of `i` | starts at a constant ≥ 0, only increases | starts at `a.size - k` (k ≥ 1) or a constant below the size, only decreases |
+
+Newly accepted:
+
+```frc
+while i <= a.size - 1 => { … a[i] … i = i + 1; }      // inclusive bound
+let i: i64 = a.size - 1;
+while i >= 0 => { … a[i] … i = i - 1; }               // counting down
+if i >= 0 and i < a.size => return a[i];              // both from guards (also for parameters)
+```
+
+Like increments, `i32` decrements must each be under a lower guard to rule
+out wrapping; `i64` always qualifies.
+
+## Restructured analysis
+
+- **Facts are tracked individually** and dropped as soon as their variable is
+  assigned (before: one "modified" set per variable, which a later guard on
+  the same variable could clear, reviving a stale fact about it; the new
+  lower-bound guards would have exposed this). IR test: `if i < a.size =>
+  { i = i + 1; if i >= 0 => return a[i]; }` keeps its check.
+- After an `if`, facts changed in either branch are dropped; at the head of a
+  loop, facts about anything the loop assigns are dropped.
+- Two walks: the first classifies every increment / decrement as guarded or
+  not (needed for the `i32` invariants), the second marks accesses.
+- Constants include negated literals (`-1` parses as `-(1)`), so `i > -1`
+  works and `let i = -1` is correctly not "≥ 0".
+
+## Tests
+
+- 13 IR tests: the new shapes (inclusive bounds, constant inclusive bounds
+  inside and past the array, counting down with `>= 0` and `> -1`, `i32`
+  counting down from a constant, both bounds from guards on a parameter),
+  cases that must keep their check (counting down from `a.size`, no lower
+  guard, counting down but also incremented) and the two soundness cases.
+- End-to-end `loop_shapes` (counting down and an inclusive bound; no checks
+  remain in its assembly; result 31).
+
+## Also updated
+
+README and the Fractal skill (`~/.claude/skills/fractal`) describe the shapes
+that compile without checks.
+
+## Next steps
+
+1. Slices (`a[1..3]` as a `[T]`).
+2. Relational facts between variables (`i < j` with `j < a.size`), as in
+   two-pointer loops like in-place reversal.
