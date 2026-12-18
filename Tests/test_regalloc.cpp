@@ -53,7 +53,7 @@ bool contains(const std::vector<uint32_t> &v, uint32_t t) {
 // Checks every constraint the CodeGenerator relies on. Returns the number of
 // violations (and prints them).
 int checkAllocation(const Fractal::IR::Function &f, const Fractal::RegisterAllocation &a,
-                    size_t poolSize) {
+                    size_t poolSize, const std::vector<Register> &callerSaved) {
     int violations = 0;
     auto regOf = [&](uint32_t t, Register &r) {
         auto it = a.registers.find(t);
@@ -88,12 +88,25 @@ int checkAllocation(const Fractal::IR::Function &f, const Fractal::RegisterAlloc
     }
     for (const auto &[t, r] : a.registers)
         if (f.temps[t].addressTaken) report("address-taken t" + std::to_string(t) + " in a register");
+
+    // A value needed after a call must not be in a register the call destroys.
+    for (size_t i = 0; i < f.body.size(); i++) {
+        if (f.body[i].op != Op::Call) continue;
+        for (uint32_t t : liveOut[i]) {
+            if (f.body[i].dst.isTemp() && f.body[i].dst.id == t) continue;
+            Register r;
+            if (regOf(t, r) && std::find(callerSaved.begin(), callerSaved.end(), r) != callerSaved.end())
+                report("t" + std::to_string(t) + " is live across a call in a caller-saved register");
+        }
+    }
     if (a.usedRegisters.size() > poolSize) report("more registers used than in the pool");
     return violations;
 }
 
 const std::vector<Register> fullPool{Register::BX, Register::R12, Register::R13,
                                      Register::R14, Register::R15};
+const std::vector<Register> callerSavedPool{Register::CX, Register::SI, Register::DI,
+                                            Register::R8, Register::R9};
 
 } // namespace
 
@@ -134,14 +147,22 @@ TEST_CASE("regalloc: allocations are valid for every test program and pool size"
         if (entry.path().extension() != ".frc") continue;
         auto program = buildFile(entry.path());
         programs++;
+        // Callee-saved pools of 1, 2 and 5 registers, each without and with
+        // a caller-saved pool of the same size.
         for (size_t poolSize : {size_t{1}, size_t{2}, fullPool.size()}) {
-            std::vector<Register> pool(fullPool.begin(), fullPool.begin() + poolSize);
-            for (const auto &f : program.functions) {
-                int violations = checkAllocation(f, Fractal::allocateRegisters(f, pool), poolSize);
-                if (violations)
-                    std::cerr << "    in " << entry.path().filename() << " with "
-                              << poolSize << " registers\n";
-                CHECK_EQ(violations, 0);
+            for (bool withCallerSaved : {false, true}) {
+                std::vector<Register> pool(fullPool.begin(), fullPool.begin() + poolSize);
+                std::vector<Register> caller;
+                if (withCallerSaved)
+                    caller.assign(callerSavedPool.begin(), callerSavedPool.begin() + poolSize);
+                for (const auto &f : program.functions) {
+                    int violations = checkAllocation(
+                        f, Fractal::allocateRegisters(f, pool, caller), poolSize, caller);
+                    if (violations)
+                        std::cerr << "    in " << entry.path().filename() << " with "
+                                  << poolSize << " registers\n";
+                    CHECK_EQ(violations, 0);
+                }
             }
         }
     }
@@ -171,4 +192,44 @@ TEST_CASE("regalloc: address-taken variables stay in memory") {
     auto a = Fractal::allocateRegisters(f, fullPool);
     for (uint32_t t = 0; t < f.temps.size(); t++)
         if (f.temps[t].name == "x") CHECK(a.registers.count(t) == 0);
+}
+
+TEST_CASE("regalloc: values live across a call use callee-saved registers only") {
+    auto p = buildSource("fn g(): i32 { return 1; } "
+                         "fn f(): i32 { let keep: i32 = 5; let r: i32 = g(); "
+                         "let tmp: i32 = r + 1; return keep + tmp; }",
+                         "across_call");
+    const Fractal::IR::Function *f = nullptr;
+    for (const auto &fn : p.functions)
+        if (fn.name == "f") f = &fn;
+    REQUIRE(f != nullptr);
+    auto a = Fractal::allocateRegisters(*f, fullPool, callerSavedPool);
+    for (uint32_t t = 0; t < f->temps.size(); t++) {
+        auto it = a.registers.find(t);
+        if (it == a.registers.end()) continue;
+        bool callerSaved = std::find(callerSavedPool.begin(), callerSavedPool.end(), it->second)
+                           != callerSavedPool.end();
+        if (f->temps[t].name == "keep") CHECK(!callerSaved); // survives g()
+        if (f->temps[t].name == "tmp") CHECK(callerSaved);   // after the call: free register
+    }
+}
+
+TEST_CASE("regalloc: a leaf function needs no callee-saved registers") {
+    auto p = buildSource("fn f(a: i32, b: i32): i32 { let c: i32 = a * b; return c + a; }",
+                         "leaf");
+    REQUIRE_EQ(p.functions.size(), size_t{1});
+    auto a = Fractal::allocateRegisters(p.functions[0], fullPool, callerSavedPool);
+    CHECK(a.usedRegisters.empty());
+    CHECK(!a.registers.empty());
+}
+
+TEST_CASE("regalloc: parameters stay in their incoming registers when hinted") {
+    auto p = buildSource("fn f(a: i32, b: i32): i32 { return a - b; }", "hints");
+    REQUIRE_EQ(p.functions.size(), size_t{1});
+    const auto &f = p.functions[0];
+    std::unordered_map<uint32_t, Register> hints{{f.params[0].id, Register::DI},
+                                                 {f.params[1].id, Register::SI}};
+    auto a = Fractal::allocateRegisters(f, fullPool, callerSavedPool, hints);
+    CHECK(a.registers.at(f.params[0].id) == Register::DI);
+    CHECK(a.registers.at(f.params[1].id) == Register::SI);
 }

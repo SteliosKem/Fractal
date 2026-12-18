@@ -335,9 +335,11 @@ Code generation is split in two. `IRBuilder` turns the typed AST into a
 three-address IR: each instruction does one operation and writes at most one
 result into a *temp* (an unlimited virtual register with a fixed size).
 `CodeGenerator` then lowers the IR to x86-64. A register allocator first
-places temps in the callee-saved registers (`rbx`, `r12`-`r15`; plus
-`rsi`/`rdi` on Windows), preferring temps used inside loops; the rest, and
-any variable whose address is taken, get stack slots. Run
+places temps in registers, preferring temps used inside loops: temps not
+needed across a call can use the caller-saved `rcx`, `rsi`, `rdi`, `r8`,
+`r9` (Windows: `rcx`, `r8`, `r9`); the rest use the callee-saved `rbx`,
+`r12`-`r15` (plus `rsi`/`rdi` on Windows). Temps that do not fit, and any
+variable whose address is taken, get stack slots. Run
 `Fractal -v -f file.frc` to see the IR and the register assignment, and
 `Fractal --no-regalloc ...` to compile with every temp in memory (for
 debugging). The IR:

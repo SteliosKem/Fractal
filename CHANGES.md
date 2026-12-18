@@ -440,3 +440,79 @@ work unchanged.
 3. **IR optimizations:** constant folding/propagation, copy propagation and
    dead-code elimination now pay off directly, since every removed temp frees
    a register.
+
+---
+
+# Caller-saved registers
+
+Temps that are not needed across a call can now also use the caller-saved
+registers, which need no saving: `rcx`, `rsi`, `rdi`, `r8`, `r9` on macOS and
+`rcx`, `r8`, `r9` on Windows (`rdx` stays reserved for division). Temps live
+across a call still use only callee-saved registers.
+
+**Tests: 146 → 150, all passing.**
+
+## Effect
+
+- Leaf functions usually need no callee-saved registers at all, so they no
+  longer save and restore any, and a function without stack slots has no
+  `sub rsp, 0`. For example:
+
+  ```
+  _mix:                    ; (a * 3 + b) - c * 2 + a, all i64
+      push rbp
+      mov rbp, rsp
+      mov r8, rdx
+      mov rcx, rdi
+      imul rcx, 3
+      add rcx, rsi
+      mov rsi, r8
+      imul rsi, 2
+      sub rcx, rsi
+      add rcx, rdi
+      mov rax, rcx
+      mov rsp, rbp
+      pop rbp
+      ret
+  ```
+- A loop making 100 million calls to that function: 0.30 s → 0.26 s
+  (~12% faster). Recursive `fib(37)` is unchanged (0.22 s): its values must
+  survive its own calls, so they need callee-saved registers either way.
+  (Measured under Rosetta; relative numbers only.)
+
+## Changes
+
+- **Allocator** (`allocateRegisters(function, calleeSaved, callerSaved,
+  hints)`): temps live after a call (other than the call's own result) are
+  restricted to callee-saved registers; everything else tries caller-saved
+  registers first. `usedRegisters` now lists only the callee-saved registers
+  that need saving.
+- **Register hints:** a parameter prefers the register it arrives in, and a
+  call argument the register it is passed in, so most of those moves vanish.
+- **Parallel moves** (`CodeGenerator::emitParallelMoves`): argument
+  registers for a call, and parameters copied out of the argument registers
+  on entry, are filled as one parallel move. A move is emitted once no pending
+  move still reads its destination; when only cycles remain (e.g. swapping
+  `rdi` and `rsi`), one value is parked in `r10`. On entry, parameters that
+  live in memory are stored first, while the argument registers are intact.
+- **Emitter:** no `sub rsp, 0` for functions without stack slots.
+
+## Tests
+
+- The allocation property check now runs every program with and without a
+  caller-saved pool, and also checks that no value live across a call is in a
+  caller-saved register.
+- Unit tests: a value kept across a call gets a callee-saved register while
+  one computed after it gets a caller-saved one; a leaf function uses no
+  callee-saved registers; hinted parameters keep their incoming registers.
+- New end-to-end program `argument_shuffle`: parameters passed on rotated
+  (a chain of moves) and swapped (a cycle through `r10`), with and without
+  register allocation.
+
+## Next steps
+
+1. **IR optimizations:** constant folding/propagation, copy propagation and
+   dead-code elimination (every removed temp frees a register).
+2. **Better spill choice and coalescing** in the allocator.
+3. **Result hints:** let a function's return value and call results prefer
+   `rax` (currently a scratch register, so each costs a move).

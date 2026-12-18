@@ -202,7 +202,8 @@ namespace Fractal {
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {
         writeILine("push rbp");
         writeILine("mov rbp, rsp");
-        writeILine("sub rsp, " + std::to_string(stackAlloc));
+        if (stackAlloc)   // leaf functions in registers need no frame space
+            writeILine("sub rsp, " + std::to_string(stackAlloc));
     }
 
     void IntelCodeEmission::emitFunctionEpilogue() {

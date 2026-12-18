@@ -62,6 +62,17 @@ private:
     // Restores the callee-saved registers the function used (before `ret`).
     void restoreCalleeSaved();
 
+    // Fills several registers "at once": each source is read before any
+    // destination it shares a register with is overwritten. Cycles (e.g. a
+    // swap of rdi and rsi) are broken through r10. Used for argument setup
+    // and for copying parameters out of the argument registers.
+    struct RegisterMove {
+        OperandPtr source;
+        Register destination;
+        Size size;
+    };
+    void emitParallelMoves(std::vector<RegisterMove> moves);
+
     // The x86 operand for an IR value: the allocated register or a stack
     // slot for temps, a stack slot for stack objects, [rel symbol] for
     // globals, an immediate for constants.

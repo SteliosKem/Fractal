@@ -32,6 +32,15 @@ namespace Fractal {
         return pool;
     }
 
+    // Caller-saved registers handed to the allocator, for temps that are not
+    // live across a call. rdx is left out (cdq / idiv write it), as are the
+    // lowering's scratch registers rax, r10 and r11.
+    static std::vector<Register> callerSavedRegisters(Platform platform) {
+        if (platform == Platform::Win)
+            return {Register::CX, Register::R8, Register::R9};
+        return {Register::CX, Register::SI, Register::DI, Register::R8, Register::R9};
+    }
+
     static const char* registerName(Register r) {
         static const char* names[] = {"rbx?", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp",
                                       "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
@@ -150,6 +159,37 @@ namespace Fractal {
         return std::make_shared<TempOperand>(slot->stackOffset, Size::Byte);
     }
 
+    void CodeGenerator::emitParallelMoves(std::vector<RegisterMove> moves) {
+        auto readsRegister = [](const OperandPtr& op, Register r) {
+            return op->getType() == OperandType::Register
+                && static_cast<const RegisterOperand*>(op.get())->reg == r;
+        };
+        while (!moves.empty()) {
+            // Emit any move whose destination no other pending move reads.
+            bool progress = false;
+            for (size_t k = 0; k < moves.size(); k++) {
+                bool destinationNeeded = false;
+                for (size_t j = 0; j < moves.size(); j++)
+                    if (j != k && readsRegister(moves[j].source, moves[k].destination))
+                        destinationNeeded = true;
+                if (destinationNeeded) continue;
+                emit(move(moves[k].source, reg(moves[k].destination, moves[k].size)));
+                moves.erase(moves.begin() + (long)k);
+                progress = true;
+                break;
+            }
+            if (progress) continue;
+
+            // Only cycles are left: save one destination's current value in
+            // r10 and let its readers take it from there.
+            Register blocked = moves.front().destination;
+            emit(move(reg(blocked, Size::QWord), reg(Register::R10, Size::QWord)));
+            for (auto& m : moves)
+                if (readsRegister(m.source, blocked))
+                    m.source = reg(Register::R10, m.source->getSize());
+        }
+    }
+
     void CodeGenerator::restoreCalleeSaved() {
         for (const auto& [r, slot] : m_savedRegisters)
             emit(move(slot, reg(r, Size::QWord)));
@@ -163,8 +203,20 @@ namespace Fractal {
         m_tempSlots.clear();
         m_objectOffsets.clear();
         m_savedRegisters.clear();
+        // Hints: a parameter prefers the register it arrives in, and a call
+        // argument the register it is passed in, so those moves vanish.
+        std::unordered_map<uint32_t, Register> hints;
+        std::vector<Register> argRegs = argumentRegisters(m_platform);
+        for (size_t i = 0; i < function.params.size() && i < argRegs.size(); i++)
+            hints.emplace(function.params[i].id, argRegs[i]);
+        for (const auto& in : function.body)
+            if (in.op == IR::Op::Call)
+                for (size_t i = 0; i < in.args.size() && i < argRegs.size(); i++)
+                    if (in.args[i].isTemp()) hints.emplace(in.args[i].id, argRegs[i]);
+
         m_allocation = m_registerAllocation
-            ? allocateRegisters(function, allocatableRegisters(m_platform))
+            ? allocateRegisters(function, allocatableRegisters(m_platform),
+                                callerSavedRegisters(m_platform), hints)
             : RegisterAllocation{};
 
         auto funcInstr = std::make_unique<FunctionDefInstruction>(function.name, InstructionList{});
@@ -191,21 +243,31 @@ namespace Fractal {
         // Parameters: the first N arrive in registers and are copied to their
         // slots; the rest already sit on the caller's stack above the return
         // address ([rbp + 16]; on Windows above the 32-byte shadow space).
+        // Parameters that live in memory are stored first, while every
+        // argument register still holds its incoming value; the ones that
+        // live in registers are then filled as one parallel move (a parameter
+        // may be allocated to another parameter's argument register).
         std::vector<Register> registers = argumentRegisters(m_platform);
         int64_t firstStackArg = 16 + (m_platform == Platform::Win ? 32 : 0);
+        std::vector<RegisterMove> toRegisters;
         for (size_t i = 0; i < function.params.size(); i++) {
             const IR::Value& param = function.params[i];
+            OperandPtr incoming;
             if (i < registers.size()) {
-                emit(move(reg(registers[i], param.size), operand(param)));
-                continue;
+                incoming = reg(registers[i], param.size);
+            } else {
+                int64_t offset = firstStackArg + (int64_t)(i - registers.size()) * 8;
+                incoming = std::make_shared<TempOperand>(-offset, param.size);
             }
-            int64_t offset = firstStackArg + (int64_t)(i - registers.size()) * 8;
-            OperandPtr incoming = std::make_shared<TempOperand>(-offset, param.size);
-            if (m_allocation.registers.count(param.id))
-                emit(move(incoming, operand(param)));   // load into its register
+            auto allocated = m_allocation.registers.find(param.id);
+            if (allocated != m_allocation.registers.end())
+                toRegisters.push_back({incoming, allocated->second, param.size});
+            else if (i < registers.size())
+                emit(move(incoming, operand(param)));
             else
-                m_tempSlots[param.id] = incoming;       // use the caller's slot directly
+                m_tempSlots[param.id] = incoming;   // use the caller's slot directly
         }
+        emitParallelMoves(std::move(toRegisters));
 
         m_liveOut = computeLiveness(function);
         for (size_t i = 0; i < function.body.size();)
@@ -404,9 +466,13 @@ namespace Fractal {
         for (size_t i = in.args.size(); i > inRegs; i--)
             emit(push(operand(in.args[i - 1])));
 
-        // Register arguments, sized to each argument's value.
+        // Register arguments, sized to each argument's value. An argument may
+        // itself live in another argument register, so load them as one
+        // parallel move.
+        std::vector<RegisterMove> loads;
         for (size_t i = 0; i < inRegs; i++)
-            emit(move(operand(in.args[i]), reg(registers[i], in.args[i].size)));
+            loads.push_back({operand(in.args[i]), registers[i], in.args[i].size});
+        emitParallelMoves(std::move(loads));
 
         // Windows: 32 bytes of shadow space directly above the return address.
         if (shadowSpace)

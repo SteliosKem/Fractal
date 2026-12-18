@@ -142,7 +142,10 @@ std::vector<std::vector<uint32_t>> computeLiveness(const IR::Function& function)
     return result;
 }
 
-RegisterAllocation allocateRegisters(const IR::Function& f, const std::vector<Register>& pool) {
+RegisterAllocation allocateRegisters(const IR::Function& f,
+                                     const std::vector<Register>& calleeSaved,
+                                     const std::vector<Register>& callerSaved,
+                                     const std::unordered_map<uint32_t, Register>& hints) {
     size_t temps = f.temps.size();
     std::vector<std::set<uint32_t>> interferes(temps);
     auto edge = [&](uint32_t x, uint32_t y) {
@@ -167,6 +170,15 @@ RegisterAllocation allocateRegisters(const IR::Function& f, const std::vector<Re
                    || in.op == Op::Div || in.op == Op::Compare;
         if (binary && in.b.isTemp()) edge((uint32_t)d, in.b.id);
     }
+    // Temps whose value must survive a call (live after it, other than the
+    // call's own result) can only use callee-saved registers.
+    std::vector<bool> acrossCall(temps, false);
+    for (size_t i = 0; i < f.body.size(); i++) {
+        if (f.body[i].op != Op::Call) continue;
+        for (uint32_t t : liveOut[i].items())
+            if (!(f.body[i].dst.isTemp() && f.body[i].dst.id == t)) acrossCall[t] = true;
+    }
+
     // Parameters all arrive at once on entry.
     for (size_t i = 0; i < f.params.size(); i++)
         for (size_t j = i + 1; j < f.params.size(); j++)
@@ -189,9 +201,20 @@ RegisterAllocation allocateRegisters(const IR::Function& f, const std::vector<Re
                      [&](uint32_t x, uint32_t y) { return weight[x] > weight[y]; });
 
     // -- Assignment -----------------------------------------------------------
+    // Caller-saved registers come first: they cost no save / restore.
+    std::vector<Register> anyRegister = callerSaved;
+    anyRegister.insert(anyRegister.end(), calleeSaved.begin(), calleeSaved.end());
+
     RegisterAllocation result;
     for (uint32_t t : order) {
-        for (Register r : pool) {
+        std::vector<Register> candidates = acrossCall[t] ? calleeSaved : anyRegister;
+        // Try the hinted register first, if this temp may use it at all.
+        auto hint = hints.find(t);
+        if (hint != hints.end()) {
+            auto at = std::find(candidates.begin(), candidates.end(), hint->second);
+            if (at != candidates.end()) std::rotate(candidates.begin(), at, at + 1);
+        }
+        for (Register r : candidates) {
             bool taken = false;
             for (uint32_t n : interferes[t]) {
                 auto it = result.registers.find(n);
@@ -199,8 +222,11 @@ RegisterAllocation allocateRegisters(const IR::Function& f, const std::vector<Re
             }
             if (taken) continue;
             result.registers[t] = r;
-            if (std::find(result.usedRegisters.begin(), result.usedRegisters.end(), r)
-                == result.usedRegisters.end())
+            bool isCalleeSaved =
+                std::find(calleeSaved.begin(), calleeSaved.end(), r) != calleeSaved.end();
+            if (isCalleeSaved
+                && std::find(result.usedRegisters.begin(), result.usedRegisters.end(), r)
+                       == result.usedRegisters.end())
                 result.usedRegisters.push_back(r);
             break;
         }

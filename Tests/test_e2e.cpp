@@ -281,3 +281,11 @@ TEST_CASE("e2e: programs give the same results without register allocation") {
     CHECK_EQ(compileAndRun("globals", false), 12);
     CHECK_EQ(compileAndRun("register_pressure", false), 88);
 }
+
+// Parameters passed on in another order: the argument registers are filled
+// as a parallel move, including a cycle (rdi <-> rsi) broken through r10.
+TEST_CASE("e2e: arguments passed on in rotated and swapped order") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("argument_shuffle"), 58);
+    CHECK_EQ(compileAndRun("argument_shuffle", false), 58);
+}
