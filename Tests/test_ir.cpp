@@ -1,0 +1,170 @@
+// test_ir.cpp
+// Unit tests for the three-address IR produced by Fractal::IRBuilder. Each
+// test lexes, parses and analyzes a small program, builds its IR and checks
+// the instructions of one function.
+
+#include "test_framework.h"
+
+#include "Analysis/SemanticAnalyzer.h"
+#include "Error/Error.h"
+#include "IR/IRBuilder.h"
+#include "Lexer/Lexer.h"
+#include "Parser/Parser.h"
+#include "Utilities.h"
+
+#include <algorithm>
+#include <filesystem>
+
+namespace {
+
+using Fractal::IR::Op;
+using Fractal::IR::ValueKind;
+
+// Builds the IR for `<define> source <!define>`. Returns an empty program if
+// any stage reports an error.
+Fractal::IR::Program buildIR(const std::string &source, const std::string &name) {
+    auto path = std::filesystem::temp_directory_path() / ("fractal_irtest_" + name + ".frc");
+    Fractal::writeFile("<define> " + source + " <!define>", path);
+
+    Fractal::ErrorHandler eh;
+    Fractal::Lexer lexer(&eh);
+    Fractal::Parser parser(&eh);
+    Fractal::SemanticAnalyzer analyzer(&eh);
+    Fractal::IR::Program program;
+    if (lexer.analyze(path) && parser.parse(lexer.getTokenList())
+        && analyzer.analyze(&parser.program())) {
+        Fractal::IRBuilder builder(&eh);
+        program = builder.build(parser.program());
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return program;
+}
+
+const Fractal::IR::Function *findFunction(const Fractal::IR::Program &p, const std::string &name) {
+    for (const auto &f : p.functions)
+        if (f.name == name) return &f;
+    return nullptr;
+}
+
+size_t countOps(const Fractal::IR::Function &f, Op op) {
+    return (size_t)std::count_if(f.body.begin(), f.body.end(),
+                                 [&](const auto &in) { return in.op == op; });
+}
+
+} // namespace
+
+TEST_CASE("ir: arithmetic is one operation per instruction into a fresh temp") {
+    auto p = buildIR("fn f(a: i32, b: i32): i32 { return a * b + 1; }", "arith");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    REQUIRE_EQ(f->body.size(), size_t{3}); // mul, add, return
+    CHECK(f->body[0].op == Op::Mul);
+    CHECK(f->body[1].op == Op::Add);
+    CHECK(f->body[1].a == f->body[0].dst);
+    CHECK(f->body[2].op == Op::Return);
+    // Results never overwrite an operand.
+    CHECK(!(f->body[1].dst == f->body[1].a));
+    CHECK(!(f->body[1].dst == f->body[1].b));
+}
+
+TEST_CASE("ir: parameters and variables are named temps") {
+    auto p = buildIR("fn f(n: i32): i32 { let total: i32 = n; return total; }", "names");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    REQUIRE_EQ(f->params.size(), size_t{1});
+    CHECK(f->temps[f->params[0].id].name == "n");
+    REQUIRE(f->body[0].op == Op::Copy);
+    CHECK(f->temps[f->body[0].dst.id].name == "total");
+}
+
+TEST_CASE("ir: casts of constants are folded") {
+    auto p = buildIR("fn f(): i64 { let x: i64 = 5; return x; }", "fold");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::SignExtend), size_t{0});
+    REQUIRE(f->body[0].op == Op::Copy);
+    CHECK(f->body[0].a.isConstant());
+    CHECK(f->body[0].a.size == Fractal::Size::QWord);
+}
+
+TEST_CASE("ir: widening a variable is an explicit sign extension") {
+    auto p = buildIR("fn f(a: i32): i64 { return a; }", "sext");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::SignExtend), size_t{1});
+}
+
+TEST_CASE("ir: a variable is snapshotted before a later side effect changes it") {
+    auto p = buildIR("fn f(): i32 { let x: i32 = 1; return x + (x = 5); }", "order");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    // let x = 1; copy x to a temp; x = 5; temp + x
+    REQUIRE(f->body.size() >= 4);
+    CHECK(f->body[1].op == Op::Copy);
+    CHECK(f->temps[f->body[1].dst.id].name.empty());
+    CHECK(f->temps[f->body[1].a.id].name == "x");
+}
+
+TEST_CASE("ir: and/or short-circuit with conditional jumps") {
+    auto p = buildIR("fn f(a: i32, b: i32): i32 { return a and b; }", "and");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::JumpIfZero), size_t{2});
+    auto p2 = buildIR("fn f(a: i32, b: i32): i32 { return a or b; }", "or");
+    auto *g = findFunction(p2, "f");
+    REQUIRE(g != nullptr);
+    CHECK_EQ(countOps(*g, Op::JumpIfNotZero), size_t{2});
+}
+
+TEST_CASE("ir: constant index into a local array is a direct stack access") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 3] = [1, 2, 3]; a[2] = 9; return a[1]; }",
+                     "direct");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::Load), size_t{0});
+    CHECK_EQ(countOps(*f, Op::Store), size_t{0});
+    CHECK_EQ(countOps(*f, Op::AddressOf), size_t{0});
+    // The return reads element 1 (byte offset 4) of the array directly.
+    const auto &ret = f->body.back();
+    REQUIRE(ret.op == Op::Return);
+    CHECK(ret.a.kind == ValueKind::StackObject);
+    CHECK_EQ(ret.a.offset, int64_t{4});
+}
+
+TEST_CASE("ir: variable index computes an address and loads through it") {
+    auto p = buildIR("fn f(i: i32): i32 { let a: [i32, 3] = [1, 2, 3]; return a[i]; }",
+                     "indexed");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::AddressOf), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Load), size_t{1});
+}
+
+TEST_CASE("ir: taking a variable's address marks it address-taken") {
+    auto p = buildIR("fn f(): i32 { let x: i32 = 1; let p: (i32) = &x; return @p; }", "addr");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    bool xTaken = false, pTaken = false;
+    for (const auto &t : f->temps) {
+        if (t.name == "x") xTaken = t.addressTaken;
+        if (t.name == "p") pTaken = t.addressTaken;
+    }
+    CHECK(xTaken);
+    CHECK(!pTaken);
+}
+
+TEST_CASE("ir: function ending in return gets no extra return") {
+    auto p = buildIR("fn f(): i32 { return 1; }", "one_return");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::Return), size_t{1});
+}
+
+TEST_CASE("ir: printer produces a readable listing") {
+    auto p = buildIR("fn f(n: i32): i32 { return n + 1; }", "print");
+    std::string text = Fractal::IR::toString(p);
+    CHECK(text.find("fn f(t0.n") != std::string::npos);
+    CHECK(text.find("= t0.n + 1") != std::string::npos);
+    CHECK(text.find("return t1") != std::string::npos);
+}

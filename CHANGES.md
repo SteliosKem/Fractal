@@ -289,3 +289,75 @@ converted: arguments, initializers, assignments and returns.
 - Arrays as struct/class members (classes are not lowered yet).
 - Array literals outside a variable initializer (e.g. as call arguments).
 - `@external` arrays.
+
+---
+
+# Three-address IR
+
+Code generation now goes through an intermediate representation, the first
+step towards real register allocation (the main remaining item from the
+"what I'd do differently" list).
+
+**Tests: 128 → 139, all passing** (11 new IR unit tests; every existing test,
+including all end-to-end programs, passes unchanged on the new pipeline).
+
+## Pipeline
+
+Before: `AST → CodeGenerator (x86 instructions, every value in a stack slot,
+shared scratch registers) → legalization → emission`.
+
+Now: `AST → IRBuilder → IR → CodeGenerator (IR → x86) → legalization →
+emission`.
+
+| Stage | Responsibility |
+|---|---|
+| `IR/IRBuilder` (new) | Target-independent: evaluation order, control flow, short-circuiting, pointer-arithmetic scaling, array addressing, string interning, globals. |
+| `IR/IR.h`, `IR/IR.cpp` (new) | The IR data types and a printer (`Fractal -v` shows the IR). |
+| `CodeGeneration/CodeGenerator` | Now only IR → x86: one stack slot per temp, the calling conventions (System V / Win64), stack frame, then the unchanged legalization pass. |
+
+The public interface (`CodeGenerator::generate()`, `instructions()`,
+`genObjects()`) is unchanged, so `Sequence` and the tests did not change
+apart from printing the IR in verbose mode. `GlobalVariable` moved from
+`CodeGenerator.h` to `IR/IR.h`.
+
+## The IR
+
+- **Values:** integer constants, *temps* (unlimited virtual registers with a
+  size), globals, and *stack objects* (local arrays) at a byte offset.
+- **Instructions** (one operation, at most one result): `Copy`,
+  `SignExtend`, `Truncate`, `Negate`, `BitNot`, `LogicalNot`, `Add`, `Sub`,
+  `Mul`, `Div`, `Compare`, `Jump`, `JumpIfZero`, `JumpIfNotZero`, `Label`,
+  `Call`, `Return`, `AddressOf`, `StringAddress`, `Load`, `Store`.
+- **Variables are temps** named after the variable; parameters too.
+  `TempInfo::addressTaken` records temps whose address escapes (`&x`), which
+  a register allocator must keep in memory.
+- **Invariants** the lowering relies on: every computed result goes into a
+  fresh temp (a result never aliases its second operand), and operand sizes
+  match (casts become explicit `SignExtend` / `Truncate`).
+
+## Behaviour and code quality
+
+The generated programs behave the same. Along the way:
+
+- **Evaluation order is now explicit.** If a later operand may write to a
+  variable (an assignment or a call), an earlier operand that reads the
+  variable is copied first: `x + (x = 5)` uses the old `x`, and
+  `f(x, x = 2)` passes the old `x` first. Before, this worked only because
+  of how the x86 code happened to be laid out.
+- **Constant casts are folded** (`let x: i64 = 5` stores 5 directly instead of
+  sign-extending a temporary).
+- **Constant-index access to local arrays** (`a[2]`, `m[1][0]`) reads and
+  writes the stack slot directly instead of computing an address and loading
+  through it.
+- **No redundant `return 0`** after a function that already ends in `return`.
+- Call and division results no longer need the old `spill()` workaround: the
+  IR gives every result its own temp.
+
+## Next steps
+
+1. **Register allocation:** compute liveness over the IR, build an
+   interference graph, color temps onto the free registers (rbx, r12-r15,
+   then caller-saved ones around calls), and spill the rest to stack slots.
+   Only `CodeGenerator::operand()` and the prologue / epilogue need to change.
+2. **IR optimizations** that are now easy: constant folding and propagation,
+   copy propagation, dead-code elimination.

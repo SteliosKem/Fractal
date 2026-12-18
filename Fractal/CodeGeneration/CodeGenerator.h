@@ -1,19 +1,23 @@
 // CodeGenerator.h
-// Visitor-based IR generator. Implements ExpressionVisitor and
-// StatementVisitor so each node kind is handled by a statically-typed visit()
-// method, with no static_pointer_cast on dispatch.
+// The x86-64 half of code generation. generate() first lowers the analyzed
+// AST to the three-address IR (IRBuilder), then lowers each IR instruction to
+// x86 instructions:
 //
-// Because visit() must return void, expression results are stashed on
-// m_result and retrieved by the generate() helper. Instruction-emitting
-// visit() methods take the current target list via m_currentList.
+//   * Every IR temp gets its own stack slot ("pseudo-register replacement").
+//     A register allocator can later replace this mapping without touching
+//     the IR builder.
+//   * The calling convention (System V on macOS, Win64 on Windows), the
+//     stack frame layout and argument passing live here.
+//   * A legalization pass then rewrites instructions x86 cannot encode
+//     (two memory operands, 64-bit immediates, imul to memory, ...).
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #pragma once
 
 #include "Error/Error.h"
+#include "IR/IR.h"
 #include "Instructions.h"
 #include "Parser/Nodes.h"
-#include "Parser/Visitor.h"
 
 namespace Fractal {
 
@@ -22,106 +26,40 @@ enum class Platform {
     Mac
 };
 
-// A global variable to be emitted into the data section: `values` holds
-// every element (one for a scalar, all leaf elements of an array in memory
-// order). If `values` is empty, `zeroBytes` bytes are zero-filled instead.
-struct GlobalVariable {
-    std::string name;
-    Size elementSize;
-    std::vector<int64_t> values;
-    int64_t zeroBytes{ 0 };
-};
-
 struct CodeGenObjects {
     const std::vector<std::string>* externals{};
     const std::unordered_map<std::string, std::string>* strings{};
     const std::vector<GlobalVariable>* globals{};
 };
 
-class CodeGenerator : public ExpressionVisitor, public StatementVisitor {
+class CodeGenerator {
 public:
     CodeGenerator(ErrorHandler* errorHandler) : m_errorHandler{ errorHandler } {}
 
+    // AST -> IR -> x86. Errors (unsupported features) are reported to the
+    // ErrorHandler; callers must check it before emitting the result.
     const InstructionList& generate(const ProgramFile& program, Platform platform);
+
     const InstructionList& instructions() const { return m_instructions; }
-    const CodeGenObjects genObjects() const { return CodeGenObjects{&m_externals, &m_strings, &m_globals}; }
-
-    // ExpressionVisitor
-    void visit(IntegerLiteral& node) override;
-    void visit(FloatLiteral& node) override;
-    void visit(StringLiteral& node) override;
-    void visit(CharacterLiteral& node) override;
-    void visit(NullPointer& node) override;
-    void visit(ArrayList& node) override;
-    void visit(BinaryOperation& node) override;
-    void visit(UnaryOperation& node) override;
-    void visit(Identifier& node) override;
-    void visit(Call& node) override;
-    void visit(Assignment& node) override;
-    void visit(MemberAccess& node) override;
-    void visit(CastExpression& node) override;
-    void visit(DereferenceExpression& node) override;
-    void visit(AddressOfExpression& node) override;
-    void visit(IndexExpression& node) override;
-
-    // StatementVisitor — plain statements
-    void visit(NullStatement& node) override;
-    void visit(CompoundStatement& node) override;
-    void visit(IfStatement& node) override;
-    void visit(LoopStatement& node) override;
-    void visit(WhileStatement& node) override;
-    void visit(BreakStatement& node) override;
-    void visit(ContinueStatement& node) override;
-    void visit(ExpressionStatement& node) override;
-    void visit(ReturnStatement& node) override;
-
-    // StatementVisitor — definitions
-    void visit(FunctionDefinition& node) override;
-    void visit(VariableDefinition& node) override;
-    void visit(ClassDefinition& node) override;
-    void visit(DecoratedDefinition& node) override;
+    const IR::Program& ir() const { return m_ir; }
+    const CodeGenObjects genObjects() const {
+        return CodeGenObjects{&m_ir.externals, &m_ir.strings, &m_ir.globals};
+    }
 
 private:
-    // Visit `node` and return the OperandPtr it produced. Saves and restores
-    // m_result so nested expression evaluations compose correctly. Takes a
-    // raw pointer so callers can pass `expr.get()` without moving the
-    // unique_ptr; passing nullptr is allowed.
-    OperandPtr generate(Expression* expression);
+    // -- IR -> x86 ----------------------------------------------------------
+    void lowerFunction(const IR::Function& function);
+    void lowerInstruction(const IR::Instruction& in);
+    void lowerCall(const IR::Instruction& in);
 
-    // Reports an "unimplemented codegen for X" error and resets m_result. Used
-    // by every visit() that hasn't been lowered yet, so unsupported language
-    // features fail loudly instead of silently producing broken assembly.
-    void notImplemented(const std::string& nodeName, const Position& pos);
+    // The x86 operand for an IR value: a stack slot for temps and stack
+    // objects, [rel symbol] for globals, an immediate for constants.
+    OperandPtr operand(const IR::Value& value);
+    // The low byte of a temp's stack slot (for setcc).
+    OperandPtr lowByte(const IR::Value& temp);
 
-    // Emit a single instruction into the active target list.
+    // Emit a single instruction into the current function.
     void emit(InstructionPtr instr) { m_currentList->push_back(std::move(instr)); }
-
-    // -- Helpers grouped by node kind (called from visit()) -----------------
-    OperandPtr arithmetic(BinaryOperation& node);
-    OperandPtr relational(BinaryOperation& node);
-    OperandPtr logical(BinaryOperation& node);
-    OperandPtr idiv(BinaryOperation& node);
-
-    std::string internString(const std::string& str);
-
-    // Copies a register result (AX after a call or division) into a fresh
-    // stack slot, so evaluating another expression cannot overwrite it.
-    OperandPtr spill(OperandPtr operand);
-
-    // Storage of a local or global variable, or nullptr if unknown.
-    OperandPtr lookupVariable(const std::string& name);
-
-    // Computes the address of an lvalue (variable, `@p`, `a[i]`) into a
-    // fresh QWord stack slot. Shared by loads, stores and `&`.
-    OperandPtr address(Expression* lvalue);
-
-    // Stores the elements of an array literal into the stack array whose
-    // first element is at [rbp - baseOffset].
-    void storeArrayLiteral(ArrayList& list, TypePtr arrayType, int64_t baseOffset);
-
-    // Loads / stores a value of `size` through the address held in `addr`.
-    OperandPtr loadThrough(OperandPtr addr, Size size);
-    void storeThrough(OperandPtr addr, OperandPtr value, Size size);
 
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
@@ -162,42 +100,19 @@ private:
     void validateBinOperands(InstructionList* instructions, size_t i,
                              OperandPtr source, OperandPtr* other);
 
-    // -- Label counters -----------------------------------------------------
-    uint64_t generateComparisonIndex();
-    uint64_t generateIfIndex();
-    uint64_t generateLoopIndex();
-
 private:
-    struct LoopInfo {
-        std::string startLabel;
-        std::string exitLabel;
-    };
-
+    IR::Program m_ir{};
     InstructionList m_instructions{};
-    ProgramFile* m_program{ nullptr };  // non-owning, borrowed from caller
-    int64_t m_currentStackIndex{};
-    std::unordered_map<std::string, OperandPtr> m_localVarMap{};
-    uint64_t m_currentComparisonIndex{};
-    uint64_t m_currentIfIndex{};
-    uint64_t m_currentLoopIndex{};
-    std::vector<LoopInfo> m_loopStack{};
     Platform m_platform{};
-    std::vector<std::string> m_externals{};
-    std::unordered_map<std::string, std::string> m_strings{};
-    std::vector<GlobalVariable> m_globals{};
-    std::unordered_map<std::string, OperandPtr> m_globalVarMap{};
 
-    // Visitor scratch state. m_currentList is the InstructionList that
-    // emit() pushes into; m_result is set by Expression visit() methods.
+    // Per-function lowering state.
+    const IR::Function* m_function{ nullptr };
+    int64_t m_currentStackIndex{};
+    std::unordered_map<uint32_t, OperandPtr> m_tempSlots{};    // temp id -> slot
+    std::unordered_map<uint32_t, int64_t> m_objectOffsets{};   // stack object id -> offset
     InstructionList* m_currentList{ nullptr };
-    OperandPtr m_result{};
 
     ErrorHandler* m_errorHandler{ nullptr };
-
-    // ScopedEmitTarget (defined in the .cpp) saves/restores m_currentList
-    // around a nested emission so visit methods can't leak target state.
-    friend struct ScopedEmitTarget;
 };
-
 
 } // namespace Fractal

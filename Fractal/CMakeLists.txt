@@ -25,6 +25,11 @@ set(FRACTAL_CORE_SOURCES
     Analysis/SemanticAnalyzer.h
     Analysis/SemanticAnalyzer.cpp
 
+    IR/IR.h
+    IR/IR.cpp
+    IR/IRBuilder.h
+    IR/IRBuilder.cpp
+
     CodeGeneration/Instructions.h
     CodeGeneration/CodeGenerator.h
     CodeGeneration/CodeGenerator.cpp

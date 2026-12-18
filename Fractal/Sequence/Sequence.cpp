@@ -129,7 +129,7 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     // Success: still show any warnings.
     reportDiagnostics(errorHandler);
     if (options.verbose) {
-        std::cout << "Analysis Completed\n";
+        std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir());
         for (const auto& instruction : instructions) instruction->print();
         std::cout << '\n';
     }

@@ -1,0 +1,107 @@
+// IRBuilder.h
+// Lowers the analyzed AST into the three-address IR (see IR.h). This is the
+// target-independent half of code generation: it decides evaluation order,
+// control flow and memory accesses, but knows nothing about x86 registers,
+// calling conventions or instruction encodings (that is CodeGenerator's job).
+//
+// Invariants the CodeGenerator relies on:
+//   * Every arithmetic / comparison / load result goes into a fresh temp, so
+//     an instruction's dst never aliases its b operand.
+//   * Operand sizes match the instruction (the analyzer inserted casts; the
+//     builder turns them into SignExtend / Truncate).
+// Copyright (c) 2025-present, Stylianos Kementzetzidis
+
+#pragma once
+
+#include "Error/Error.h"
+#include "IR.h"
+#include "Parser/Nodes.h"
+#include "Parser/Visitor.h"
+
+namespace Fractal {
+
+class IRBuilder : public ExpressionVisitor, public StatementVisitor {
+public:
+    explicit IRBuilder(ErrorHandler* errorHandler) : m_errorHandler{ errorHandler } {}
+
+    IR::Program build(const ProgramFile& program);
+
+    // ExpressionVisitor
+    void visit(IntegerLiteral& node) override;
+    void visit(FloatLiteral& node) override;
+    void visit(StringLiteral& node) override;
+    void visit(CharacterLiteral& node) override;
+    void visit(NullPointer& node) override;
+    void visit(ArrayList& node) override;
+    void visit(BinaryOperation& node) override;
+    void visit(UnaryOperation& node) override;
+    void visit(Identifier& node) override;
+    void visit(Call& node) override;
+    void visit(Assignment& node) override;
+    void visit(MemberAccess& node) override;
+    void visit(CastExpression& node) override;
+    void visit(DereferenceExpression& node) override;
+    void visit(AddressOfExpression& node) override;
+    void visit(IndexExpression& node) override;
+
+    // StatementVisitor
+    void visit(NullStatement& node) override;
+    void visit(CompoundStatement& node) override;
+    void visit(IfStatement& node) override;
+    void visit(LoopStatement& node) override;
+    void visit(WhileStatement& node) override;
+    void visit(BreakStatement& node) override;
+    void visit(ContinueStatement& node) override;
+    void visit(ExpressionStatement& node) override;
+    void visit(ReturnStatement& node) override;
+    void visit(FunctionDefinition& node) override;
+    void visit(VariableDefinition& node) override;
+    void visit(ClassDefinition& node) override;
+    void visit(DecoratedDefinition& node) override;
+
+private:
+    // Evaluates `expression` and returns the value holding its result.
+    IR::Value generate(Expression* expression);
+
+    // Like generate(), but if the result is a variable and `later` may
+    // write to variables, copies it to a fresh temp first. Keeps `x + (x = 5)`
+    // and `f(x, x = 2)` from seeing the updated value on the left.
+    IR::Value generateBefore(Expression* expression, Expression* later);
+
+    // Address of an lvalue (`x`, `@p`, `a[i]`) as a QWord temp.
+    IR::Value address(Expression* lvalue);
+
+    // If `e` is a local array element at a constant index (`a[2]`,
+    // `m[1][0]`), the element as a direct stack-object operand; else None.
+    // Saves computing an address and loading through it.
+    IR::Value directElement(Expression* e);
+
+    // Stores an array literal into stack object `object` at byte `offset`.
+    void storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t object, int64_t offset);
+
+    void emit(IR::Instruction instruction);
+    IR::Value newTemp(Size size, const std::string& name = "");
+    std::string newLabel(const std::string& prefix);
+    IR::Value lookupVariable(const std::string& name);
+    std::string internString(const std::string& str);
+
+    void notImplemented(const std::string& what, const Position& pos);
+
+private:
+    struct LoopLabels {
+        std::string continueLabel;
+        std::string breakLabel;
+    };
+
+    IR::Program m_program;
+    IR::Function* m_function{ nullptr };
+    std::unordered_map<std::string, IR::Value> m_locals;
+    std::unordered_map<std::string, IR::Value> m_globals;
+    std::vector<LoopLabels> m_loops;
+    uint64_t m_labelIndex{ 0 };
+
+    IR::Value m_result;  // set by expression visit() methods
+    ErrorHandler* m_errorHandler{ nullptr };
+};
+
+} // namespace Fractal

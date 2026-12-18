@@ -314,8 +314,11 @@ Parser           Fractal/Parser/        AST (definitions + statements)
 SemanticAnalyzer Fractal/Analysis/      typed AST, scope resolution, casts
    │
    ▼
-CodeGenerator    Fractal/CodeGeneration/ Intel-style IR (3-address-ish)
+IRBuilder        Fractal/IR/            three-address IR (virtual registers)
    │
+   ▼
+CodeGenerator    Fractal/CodeGeneration/ x86_64 instructions: calling
+   │                                    convention, stack frame, legalization
    ▼
 IntelCodeEmission Fractal/CodeEmission/ NASM-syntax x86_64 assembly
    │
@@ -325,6 +328,34 @@ nasm + gcc       (shelled out by Sequence)
    ▼
 native executable
 ```
+
+### The IR
+
+Code generation is split in two. `IRBuilder` turns the typed AST into a
+three-address IR: each instruction does one operation and writes at most one
+result into a *temp* (an unlimited virtual register with a fixed size).
+`CodeGenerator` then lowers the IR to x86-64. It currently gives every temp
+its own stack slot; a register allocator can replace that step without
+changing the IR builder. Run `Fractal -v -f file.frc` to see the IR:
+
+```
+fn sum(t0.p:i64, t1.n:i32):
+    t2.total:i32 = 0
+    t3.i:i32 = 0
+.While1:
+    t4:i32 = t3.i < t1.n
+    if t4 == 0 goto .EndWhile2
+    t5:i64 = sext t3.i
+    t6:i64 = t5 * 4
+    t7:i64 = t0.p + t6
+    t8:i32 = *t7
+    t9:i32 = t2.total + t8
+    t2.total:i32 = t9
+    ...
+```
+
+Temps named after a variable (`t2.total`) are that variable; `stack0[8]` is
+byte 8 of a local array; `@name` is a global.
 
 ### Sequence (build system)
 
