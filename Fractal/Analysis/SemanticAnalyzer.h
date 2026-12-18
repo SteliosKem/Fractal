@@ -86,6 +86,11 @@ namespace Fractal {
         // Type-checks `node` when either operand is a pointer.
         void analyzePointerOperation(BinaryOperation& node);
 
+        // Checks an array literal against an array variable's declared type,
+        // converting elements to the element type. Returns the resolved type
+        // (an unsized [T] takes the literal's length), or nullptr on error.
+        TypePtr checkArrayLiteral(ArrayList& list, const TypePtr& target, const std::string& name);
+
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);
         int32_t findNameLocal(const Token& nameToken);
@@ -126,6 +131,14 @@ namespace Fractal {
         // mode (used by decorated definitions). Mirrors the previous toSave
         // parameter without threading it through every visit().
         bool m_saveMode{ false };
+
+        // True while analyzing an array variable's initializer: array
+        // literals are only allowed there.
+        bool m_allowArrayLiteral{ false };
+        // True when that variable declares its array type: elements are then
+        // converted straight to the declared element type (checkArrayLiteral)
+        // instead of being unified with each other first.
+        bool m_arrayLiteralHasTarget{ false };
 
         ErrorHandler* m_errorHandler{ nullptr };
     };

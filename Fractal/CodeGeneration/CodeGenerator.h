@@ -22,11 +22,14 @@ enum class Platform {
     Mac
 };
 
-// A global variable to be emitted into the data section.
+// A global variable to be emitted into the data section: `values` holds
+// every element (one for a scalar, all leaf elements of an array in memory
+// order). If `values` is empty, `zeroBytes` bytes are zero-filled instead.
 struct GlobalVariable {
     std::string name;
-    Size size;
-    int64_t value;
+    Size elementSize;
+    std::vector<int64_t> values;
+    int64_t zeroBytes{ 0 };
 };
 
 struct CodeGenObjects {
@@ -108,6 +111,18 @@ private:
     // Storage of a local or global variable, or nullptr if unknown.
     OperandPtr lookupVariable(const std::string& name);
 
+    // Computes the address of an lvalue (variable, `@p`, `a[i]`) into a
+    // fresh QWord stack slot. Shared by loads, stores and `&`.
+    OperandPtr address(Expression* lvalue);
+
+    // Stores the elements of an array literal into the stack array whose
+    // first element is at [rbp - baseOffset].
+    void storeArrayLiteral(ArrayList& list, TypePtr arrayType, int64_t baseOffset);
+
+    // Loads / stores a value of `size` through the address held in `addr`.
+    OperandPtr loadThrough(OperandPtr addr, Size size);
+    void storeThrough(OperandPtr addr, OperandPtr value, Size size);
+
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
     InstructionPtr lea(OperandPtr source, OperandPtr destination);
@@ -128,6 +143,8 @@ private:
 
     // -- Stack --------------------------------------------------------------
     int64_t allocateStack(Size size);
+    // Reserves `bytes` of 8-byte aligned stack space (arrays).
+    int64_t allocateBytes(int64_t bytes);
 
     // -- Validation -- second pass over emitted instructions ---------------
     void validateInstructions(InstructionList* instructions);

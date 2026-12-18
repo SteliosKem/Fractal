@@ -178,7 +178,11 @@ namespace Fractal {
 		switch (a->typeInfo()) {
 			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type;
 			case TypeInfo::UserDefined: return static_pointer_cast<const UserDefinedType>(a)->name == static_pointer_cast<const UserDefinedType>(b)->name;
-			case TypeInfo::Array: return sameType(static_pointer_cast<const ArrayType>(a)->arrayType, static_pointer_cast<const ArrayType>(b)->arrayType);
+			case TypeInfo::Array: {
+				auto a_ = static_pointer_cast<const ArrayType>(a);
+				auto b_ = static_pointer_cast<const ArrayType>(b);
+				return a_->size == b_->size && sameType(a_->arrayType, b_->arrayType);
+			}
 			case TypeInfo::Pointer: return sameType(static_pointer_cast<const PointerType>(a)->pointingType, static_pointer_cast<const PointerType>(b)->pointingType);
 			case TypeInfo::Function: {
 				std::shared_ptr<const FunctionType> a_ = static_pointer_cast<const FunctionType>(a);
@@ -224,6 +228,10 @@ namespace Fractal {
 		return type && ((bool)isNumType(type) || isPointerType(type));
 	}
 
+	inline bool isArrayType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Array;
+	}
+
 	// Storage size of a value of `type`, shared by the analyzer (pointer
 	// arithmetic scaling) and the code generator (stack slots, registers).
 	inline Size typeSize(TypePtr type) {
@@ -246,6 +254,23 @@ namespace Fractal {
 		default:
 			return Size::DWord;
 		}
+	}
+
+	// Size in bytes of a value of `type` in memory. Same as typeSize() for
+	// scalars; an array [T, N] takes N elements of T laid out contiguously.
+	inline int64_t typeByteSize(TypePtr type) {
+		if (isArrayType(type)) {
+			auto array = static_pointer_cast<const ArrayType>(type);
+			return (int64_t)array->size * typeByteSize(array->arrayType);
+		}
+		return (int64_t)typeSize(type);
+	}
+
+	// The innermost non-array element type: i32 for [[i32, 3], 2].
+	inline TypePtr leafElementType(TypePtr type) {
+		while (isArrayType(type))
+			type = static_pointer_cast<const ArrayType>(type)->arrayType;
+		return type;
 	}
 
 	inline std::optional<TypePtr> getCommonPointerType(TypePtr a, TypePtr b) {

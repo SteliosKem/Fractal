@@ -193,9 +193,28 @@ namespace Fractal {
 
         // Globals go to the data section with their analyzer-folded value.
         if (node.isGlobal) {
-            m_globals.push_back({node.nameToken.value, varSize, node.constantValue});
+            GlobalVariable global{node.nameToken.value, varSize, {}, 0};
+            if (isArrayType(node.variableType)) {
+                global.elementSize = getTypeSize(leafElementType(node.variableType));
+                global.values = node.constantValues;
+                if (global.values.empty())
+                    global.zeroBytes = typeByteSize(node.variableType);
+            } else {
+                global.values = {node.constantValue};
+            }
+            m_globals.push_back(std::move(global));
             m_globalVarMap[node.nameToken.value] =
                 std::make_shared<GlobalOperand>(node.nameToken.value, varSize);
+            return;
+        }
+
+        // Local arrays: a block of stack memory. The operand names the first
+        // element ([rbp - offset]); it is only ever used through `lea`.
+        if (isArrayType(node.variableType)) {
+            int64_t offset = allocateBytes(typeByteSize(node.variableType));
+            m_localVarMap[node.nameToken.value] = std::make_shared<TempOperand>(offset, Size::QWord);
+            if (auto* literal = dynamic_cast<ArrayList*>(node.initializer.get()))
+                storeArrayLiteral(*literal, node.variableType, offset);
             return;
         }
 
@@ -354,7 +373,86 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(ArrayList& node) {
+        // Literals are lowered by visit(VariableDefinition) via
+        // storeArrayLiteral; the analyzer rejects them anywhere else.
         notImplemented("ArrayList", node.position);
+    }
+
+    void CodeGenerator::storeArrayLiteral(ArrayList& list, TypePtr arrayType, int64_t baseOffset) {
+        TypePtr element = std::static_pointer_cast<const ArrayType>(arrayType)->arrayType;
+        int64_t elementBytes = typeByteSize(element);
+        for (size_t k = 0; k < list.elements.size(); k++) {
+            // Element k starts at base + k * size, i.e. at [rbp - (offset - k * size)].
+            int64_t offset = baseOffset - (int64_t)k * elementBytes;
+            Expression* value = list.elements[k].expression.get();
+            if (auto* row = dynamic_cast<ArrayList*>(value)) {
+                storeArrayLiteral(*row, element, offset);
+                continue;
+            }
+            OperandPtr operand = generate(value);
+            if (operand)
+                emit(move(operand, std::make_shared<TempOperand>(offset, getTypeSize(element))));
+        }
+    }
+
+    OperandPtr CodeGenerator::address(Expression* lvalue) {
+        // `@p`: the address is the pointer's value.
+        if (auto* deref = dynamic_cast<DereferenceExpression*>(lvalue))
+            return spill(generate(deref->expr.get()));
+
+        // `x`: lea of the variable's storage.
+        if (auto* id = dynamic_cast<Identifier*>(lvalue)) {
+            OperandPtr storage = lookupVariable(id->idToken.value);
+            if (!storage) {
+                notImplemented("address of unknown identifier '" + id->idToken.value + "'",
+                               id->idToken.position);
+                return nullptr;
+            }
+            OperandPtr slot = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            OperandPtr scratch = reg(Register::R10, Size::QWord);
+            emit(lea(storage, scratch));   // lea r10, [rbp - X] / [rel global]
+            emit(move(scratch, slot));
+            return slot;
+        }
+
+        // `a[i]`: base + i * element size. The base is the array's own
+        // address, or the pointer's value when indexing through a pointer.
+        if (auto* index = dynamic_cast<IndexExpression*>(lvalue)) {
+            OperandPtr base = isArrayType(index->expr->expressionType)
+                                  ? address(index->expr.get())
+                                  : spill(generate(index->expr.get()));
+            if (!base) return nullptr;
+            OperandPtr offset = spill(generate(index->index.get())); // i64 (analyzer cast)
+            if (!offset) return nullptr;
+
+            OperandPtr slot = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            emit(move(offset, slot));
+            int64_t elementBytes = typeByteSize(index->expressionType);
+            if (elementBytes > 1)
+                emit(mul(slot, intConst(elementBytes)));
+            emit(add(slot, base));
+            return slot;
+        }
+
+        // Only member access reaches here (the analyzer rejects the rest).
+        auto* member = dynamic_cast<MemberAccess*>(lvalue);
+        notImplemented("address of this expression",
+                       member ? member->operatorToken.position : Position{});
+        return nullptr;
+    }
+
+    OperandPtr CodeGenerator::loadThrough(OperandPtr addr, Size size) {
+        OperandPtr result = std::make_shared<TempOperand>(allocateStack(size), size);
+        emit(move(addr, reg(Register::R10, Size::QWord)));           // mov r10, <address>
+        emit(move(indirect(Register::R10, size), reg(Register::R11, size))); // mov r11, [r10]
+        emit(move(reg(Register::R11, size), result));
+        return result;
+    }
+
+    void CodeGenerator::storeThrough(OperandPtr addr, OperandPtr value, Size size) {
+        emit(move(addr, reg(Register::R10, Size::QWord)));           // mov r10, <address>
+        emit(move(value, reg(Register::R11, size)));                 // mov r11, <value>
+        emit(move(reg(Register::R11, size), indirect(Register::R10, size))); // mov [r10], r11
     }
 
     OperandPtr CodeGenerator::lookupVariable(const std::string& name) {
@@ -572,37 +670,19 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(Assignment& node) {
-        // `@ptr = rhs` — store through the pointer. The default lvalue path
-        // ("compute the lvalue's storage, then mov into it") doesn't apply
-        // because the storage isn't a fixed stack slot — it's named by a
-        // runtime pointer value held in the inner expression.
-        if (auto* deref = dynamic_cast<DereferenceExpression*>(node.left.get())) {
-            OperandPtr rhsValue = generate(node.right.get());
+        // `@ptr = rhs` / `a[i] = rhs` — store through a computed address. The
+        // storage is not a fixed slot, so compute its address at runtime.
+        if (dynamic_cast<DereferenceExpression*>(node.left.get())
+            || dynamic_cast<IndexExpression*>(node.left.get())) {
+            // Evaluate the rhs first and keep it out of registers, so
+            // computing the address (calls, divisions) cannot overwrite it.
+            OperandPtr rhsValue = spill(generate(node.right.get()));
             if (!rhsValue) return;
 
-            // If the rhs lives in a register (e.g. AX from a Call), evaluating
-            // the pointer expression next could clobber it (another Call, or
-            // an idiv which uses AX/DX as scratch). Spill to a stable stack
-            // slot so the value survives the LHS evaluation. TempOperand and
-            // IntegerConstant don't move on us, so we only spill registers.
-            if (rhsValue->getType() == OperandType::Register) {
-                Size sz = rhsValue->getSize();
-                auto spill = std::make_shared<TempOperand>(allocateStack(sz), sz);
-                emit(move(rhsValue, spill));
-                rhsValue = spill;
-            }
+            OperandPtr addr = address(node.left.get());
+            if (!addr) return;
 
-            OperandPtr ptrValue = generate(deref->expr.get());
-            if (!ptrValue) return;
-
-            Size sz = resultSize(*deref);
-            OperandPtr ptrReg  = reg(Register::R10, Size::QWord);
-            OperandPtr valReg  = reg(Register::R11, sz);
-            OperandPtr through = indirect(Register::R10, sz);
-
-            emit(move(ptrValue, ptrReg));   // mov r10, <pointer>
-            emit(move(rhsValue, valReg));   // mov r11x, <rhs>
-            emit(move(valReg, through));    // mov [r10], r11x
+            storeThrough(addr, rhsValue, resultSize(*node.left));
             m_result = rhsValue;            // value of an assignment is the rhs
             return;
         }
@@ -675,6 +755,12 @@ namespace Fractal {
     }
 
     void CodeGenerator::visit(CastExpression& node) {
+        // Array -> pointer: the value is the address of the first element.
+        if (node.expr && isArrayType(node.expr->expressionType)) {
+            m_result = address(node.expr.get());
+            return;
+        }
+
         Size typeSize = getTypeSize(node.target);
         OperandPtr temp = std::make_shared<TempOperand>(allocateStack(typeSize), typeSize);
         // Moving between different sizes is handled by legalization
@@ -686,61 +772,23 @@ namespace Fractal {
         m_result = temp;
     }
 
-    // `&ident` — produce a pointer to a local. We look up the variable's stack
-    // slot in m_localVarMap, `lea` its address into a scratch register, then
-    // store that pointer into a fresh QWord stack slot we return as the
-    // expression's value. Going through a stack slot (rather than returning
-    // the scratch register directly) keeps the result composable with the
-    // rest of the codegen, which expects to chain TempOperands.
+    // `&x` / `&a[i]` — the address computed by address().
     void CodeGenerator::visit(AddressOfExpression& node) {
-        auto* id = dynamic_cast<Identifier*>(node.expr.get());
-        if (!id) {
-            // SemanticAnalyzer also accepts MemberAccess as addressable, but
-            // until MemberAccess codegen lands there's nothing to lower.
-            notImplemented("AddressOf of a non-identifier target", node.position);
-            return;
-        }
-
-        OperandPtr storage = lookupVariable(id->idToken.value);
-        if (!storage) {
-            notImplemented("AddressOf of unknown identifier '" + id->idToken.value + "'",
-                           id->idToken.position);
-            return;
-        }
-
-        OperandPtr resultSlot =
-            std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
-        OperandPtr scratch = reg(Register::R10, Size::QWord);
-        emit(lea(storage, scratch));      // lea r10, [rbp - X] / [rel global]
-        emit(move(scratch, resultSlot));  // mov [rbp - Y], r10
-        m_result = resultSlot;
+        m_result = address(node.expr.get());
     }
 
-    // `@ptr` — load through a pointer. We evaluate the inner expression (which
-    // must produce a pointer value), funnel it into a register so the indirect
-    // load has a base it can name, then read the pointed-to value into a fresh
-    // stack slot sized by the analyzer-determined result type.
+    // `@ptr` — load through a pointer, sized by the analyzer's result type.
     void CodeGenerator::visit(DereferenceExpression& node) {
-        OperandPtr pointerValue = generate(node.expr.get());
+        OperandPtr pointerValue = spill(generate(node.expr.get()));
         if (!pointerValue) return;
-
-        Size sz = resultSize(node);
-        OperandPtr resultSlot = std::make_shared<TempOperand>(allocateStack(sz), sz);
-
-        // R10 holds the pointer for the load; R11 is the load destination.
-        // Using two scratches avoids any mem-mem combination after legalize.
-        OperandPtr ptrReg  = reg(Register::R10, Size::QWord);
-        OperandPtr valReg  = reg(Register::R11, sz);
-        OperandPtr through = indirect(Register::R10, sz);
-
-        emit(move(pointerValue, ptrReg));  // mov r10, <pointer value>
-        emit(move(through, valReg));       // mov r11x, [r10]
-        emit(move(valReg, resultSlot));    // mov [rbp - Z], r11x
-        m_result = resultSlot;
+        m_result = loadThrough(pointerValue, resultSize(node));
     }
 
+    // `a[i]` — load the element at the computed address.
     void CodeGenerator::visit(IndexExpression& node) {
-        notImplemented("IndexExpression", node.bracketToken.position);
+        OperandPtr addr = address(&node);
+        if (!addr) return;
+        m_result = loadThrough(addr, resultSize(node));
     }
 
     // -- Instruction factories --------------------------------------------------
@@ -812,6 +860,13 @@ namespace Fractal {
 
     InstructionPtr CodeGenerator::label(const std::string& name) {
         return std::make_unique<Label>(name);
+    }
+
+    int64_t CodeGenerator::allocateBytes(int64_t bytes) {
+        // The block's start is [rbp - index]; rbp is 16-byte aligned, so an
+        // index that is a multiple of 8 makes the first element 8-aligned.
+        m_currentStackIndex = (m_currentStackIndex + bytes + 7) & ~int64_t(7);
+        return m_currentStackIndex;
     }
 
     int64_t CodeGenerator::allocateStack(Size size) {

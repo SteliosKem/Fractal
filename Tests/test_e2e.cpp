@@ -213,3 +213,50 @@ TEST_CASE("e2e: printf with an aligned stack") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("printf_aligned"), 2);
 }
+
+// -- Arrays and indexing ----------------------------------------------------
+
+TEST_CASE("e2e: local array literal summed in a loop") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_sum"), 15);
+}
+
+TEST_CASE("e2e: array elements assigned and read back") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_assign_elements"), 30);
+}
+
+TEST_CASE("e2e: index is a full expression") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_index_expression"), 70);
+}
+
+TEST_CASE("e2e: array converts to pointer; pointers index") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_to_pointer"), 110);
+}
+
+TEST_CASE("e2e: two-dimensional array") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_2d"), 64);
+}
+
+TEST_CASE("e2e: address of an array element") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_element_address"), 44);
+}
+
+TEST_CASE("e2e: global arrays, initialized and zero-filled") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_global"), 13);
+}
+
+TEST_CASE("e2e: array of pointers and widened i64 array") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_of_pointers"), 17);
+}
+
+TEST_CASE("e2e: array literals never truncate wide values") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_wide_literal"), 2);
+}

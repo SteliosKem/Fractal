@@ -338,9 +338,10 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
             return std::make_unique<MemberAccess>(std::move(left), token, std::move(right));
         }
         case LEFT_BRACKET: {
-            BindingPower bindingPower = tokenBindingPower(token);
-            ExpressionPtr index = parseExpression(bindingPower);
-            consume(RIGHT_BRACKET, "Expected ']'");
+            // The brackets delimit the index, so parse a full expression
+            // inside them (`a[i + 1]`), not one at '['s binding power.
+            ExpressionPtr index = parseExpression();
+            consume(RIGHT_BRACKET, "Expected ']' to close the index");
             return std::make_unique<IndexExpression>(std::move(left), token, std::move(index));
         }
         default:

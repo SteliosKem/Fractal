@@ -537,6 +537,9 @@ namespace Fractal {
 		// Value a global is initialized with in the data section. Computed by
 		// the SemanticAnalyzer, which only accepts constant initializers.
 		int64_t constantValue{ 0 };
+		// For a global array initialized by a literal: every leaf element,
+		// flattened in memory order. Empty means zero-initialized.
+		std::vector<int64_t> constantValues;
 	};
 
 	enum class ClassDecoration {

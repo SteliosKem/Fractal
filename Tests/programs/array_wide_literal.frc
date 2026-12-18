@@ -1,0 +1,13 @@
+<define>
+
+// Declared [i64] literals convert each element directly (no truncation);
+// inferred literals take the widest element type.
+fn main(): i32 {
+    let a: [i64, 2] = [1, 3000000000];
+    let b = [1, 3000000000];
+    let r: i64 = a[1] - b[1] + a[0] + b[0];
+    let x: i32 = r;
+    return x;
+}
+
+<!define>

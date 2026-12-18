@@ -220,3 +220,8 @@ TEST_CASE("parser: unknown decorator does not cascade") {
                    "bad_decorator");
     CHECK_EQ(r.errors.size(), size_t{1});
 }
+
+TEST_CASE("parser: the index is a full expression (a[i + 1])") {
+    auto r = parse("<define> fn main(): i32 { return a[i + 1]; } <!define>", "index_expr");
+    CHECK(r.ok);
+}

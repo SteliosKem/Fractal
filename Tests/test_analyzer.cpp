@@ -381,3 +381,125 @@ TEST_CASE("analyzer: type names in messages match the source syntax") {
     REQUIRE_EQ(r->eh.errorCount(), size_t{1});
     CHECK(r->eh.errors()[0].message.find("'str'") != std::string::npos);
 }
+
+// -- Arrays and indexing ----------------------------------------------------
+
+TEST_CASE("analyzer: array: constant index out of bounds") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[3]; } <!define>", "array_rule_0");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: negative constant index") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[-1]; } <!define>", "array_rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: index must be an integer") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[\"x\"]; } <!define>", "array_rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: only arrays and pointers can be indexed") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = 1; return x[0]; } <!define>", "array_rule_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: pointer can be indexed") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; return p[0]; } <!define>", "array_rule_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: cannot be copied") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, 2]; let b = a; return 0; } <!define>", "array_rule_5");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: cannot be assigned as a whole") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, 2]; let b: [i32, 2] = [3, 4]; a = b; return 0; } <!define>", "array_rule_6");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: literal size must match") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2]; return 0; } <!define>", "array_rule_7");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: element type must convert") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, \"x\"]; return 0; } <!define>", "array_rule_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: inferred literal needs one element type") {
+    auto r = analyze("<define> fn main(): i32 { let a = [1, \"x\"]; return 0; } <!define>", "array_rule_9");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: parameters cannot be arrays") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { return 0; } <!define>", "array_rule_10");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: functions cannot return arrays") {
+    auto r = analyze("<define> fn f(): [i32, 3] { return 0; } fn main(): i32 { return 0; } <!define>", "array_rule_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: unsized array needs an initializer") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32]; return 0; } <!define>", "array_rule_12");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: unsized array takes the literal's size") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32] = [4, 5, 6]; return a[2]; } <!define>", "array_rule_13");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: literal outside an initializer") {
+    auto r = analyze("<define> fn f(p: (i32)): i32 { return 0; } fn main(): i32 { return f([1, 2]); } <!define>", "array_rule_14");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: converts to a pointer to its element type") {
+    auto r = analyze("<define> fn f(p: (i32)): i32 { return p[0]; } fn main(): i32 { let a: [i32, 2] = [1, 2]; return f(a); } <!define>", "array_rule_15");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: does not convert to a different pointer type") {
+    auto r = analyze("<define> fn f(p: (i64)): i32 { return 0; } fn main(): i32 { let a: [i32, 2] = [1, 2]; return f(a); } <!define>", "array_rule_16");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: global initializer must be constant") {
+    auto r = analyze("<define> fn g(): i32 { return 1; } let a: [i32, 2] = [1, g()]; fn main(): i32 { return 0; } <!define>", "array_rule_17");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: rows of a 2D array must be literals") {
+    auto r = analyze("<define> fn main(): i32 { let m: [[i32, 2], 2] = [1, 2]; return 0; } <!define>", "array_rule_18");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: a rejected array parameter is reported once") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
+                     "array_param_once");
+    CHECK_EQ(r->eh.errorCount(), size_t{1});
+}

@@ -1,0 +1,14 @@
+<define>
+
+// Elements can be pointers; widening i32 literals into an [i64] array.
+fn main(): i32 {
+    let x: i32 = 5;
+    let y: i32 = 6;
+    let ptrs: [(i32), 2] = [&x, &y];
+    @ptrs[1] = 9;
+    let wide: [i64, 2] = [1, 2];
+    let w: i32 = wide[0] + wide[1];
+    return @ptrs[0] + y + w;
+}
+
+<!define>

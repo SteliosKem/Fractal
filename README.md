@@ -16,7 +16,7 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-mac` — macOS x86_64
 
 Several language features are parsed but not yet fully lowered (classes,
-floating-point arithmetic, arrays). See [Language Reference](#language-reference)
+floating-point arithmetic). See [Language Reference](#language-reference)
 for the current support matrix.
 
 ---
@@ -196,7 +196,7 @@ compiler warns when it finds any.
 | `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
-| `[T, N]`      | array of `N` elements of `T`     | parsed         |
+| `[T, N]`      | array of `N` elements of `T`     | full (locals and globals, nested) |
 | user-defined  | classes                          | parsed; the name must be a defined class |
 
 ### Definitions
@@ -257,12 +257,12 @@ expr;
 | Member access  | `.` (value)  `->` (through pointer)         | parsed |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
 | Null pointer   | `&null`                                     | full; converts to any pointer type |
-| Indexing       | `a[i]`                                      | parsed |
+| Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
 | Literals       | `42`  `"string"`                            | full; integers beyond 32 bits are `i64` |
 | Literals       | `3.14`  `'c'`                               | parsed |
-| Arrays         | `[1, 2, 3]`                                 | parsed |
+| Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
 
 Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
 `true` / `false`.
@@ -279,6 +279,16 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
 - Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
   Pointers allow only the pointer arithmetic listed above.
 - A function call is not assignable (`f() = 1` is an error).
+- Arrays: `let a: [i32, 3] = [1, 2, 3];`, `let a = [1, 2, 3];` (size and
+  type inferred) or `let a: [i32] = [1, 2, 3];` (size inferred). Without an
+  initializer the size is required; locals are uninitialized, globals are
+  zero-filled.
+- An array converts to a pointer to its first element: pass `a` where a
+  `(i32)` is expected. Arrays cannot be parameters, return values, copied
+  (`let b = a;`) or assigned as a whole (`a = b;`).
+- `a[i]` is `@(a + i)`: `i` is any integer, counted in elements. A constant
+  index outside a sized array is a compile-time error; there are no runtime
+  bounds checks.
 - After a syntax error the parser skips to the next statement and continues,
   so one compile reports several independent errors.
 

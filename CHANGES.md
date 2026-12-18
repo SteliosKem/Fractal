@@ -210,3 +210,82 @@ declared but never defined); `Parser::previous()`, `Parser::atDefineEnd()`.
   bug, not tied to user code.
 - Build-system errors (missing `build_config.json`, failed `nasm` / `gcc`
   commands): not about a source position.
+
+---
+
+# Arrays and indexing
+
+Fixed-size arrays now compile end to end, together with indexing on arrays
+and pointers.
+
+**Tests: 98 → 128, all passing** (9 end-to-end programs, 20 analyzer tests,
+1 parser test).
+
+## Language
+
+```frc
+let a: [i32, 5] = [1, 2, 3, 4, 5];   // sized, initialized
+let b = [10, 20, 30];                 // type and size inferred: [i32, 3]
+let c: [i64] = [1, 2];                // size inferred: [i64, 2]
+let buf: [i64, 16];                   // uninitialized (globals: zero-filled)
+let m: [[i32, 3], 2] = [[1, 2, 3], [4, 5, 6]];
+
+a[i + 1] = a[0] * 2;                  // read and write elements
+m[1][2] = 0;                          // nested indexing
+let p: (i32) = &a[2];                 // address of an element
+let q: (i32) = a;                     // array -> pointer to first element
+sum(a, 5);                            // fn sum(p: (i32), n: i32): i32
+q[3] = 7;                             // pointers index too: @(q + 3)
+```
+
+## Rules (checked by the semantic analyzer)
+
+| Rule | Error message |
+|---|---|
+| Index must be an integer; it is widened to `i64`. | "Array index must be an integer, got 'str'" |
+| Only arrays and pointers can be indexed. | "Cannot index a value of type 'i32'; …" |
+| Constant out-of-range index on a sized array. | "Index 3 is out of bounds for an array of 3 elements" |
+| A literal's length must match the declared size. | "Array literal has 2 elements, but 'a' has 3" |
+| Elements must convert to the element type. | "Cannot store a value of type 'str' in 'a', whose elements are 'i32'" |
+| An inferred literal needs one element type; numbers widen to the widest. | "Array elements must all have the same type: …" |
+| An array without a size needs a literal initializer. | "Array 'a' needs a size, e.g. [i32, 10], …" |
+| Array literals only initialize array variables. | "Array literals can only initialize array variables …" |
+| Arrays are not copied or assigned as a whole. | "Arrays cannot be copied; …" / "Arrays cannot be assigned as a whole; …" |
+| Arrays are not parameters or return values (use pointers). | "Parameter 'a' cannot be an array; use a pointer '(i32)' …" |
+| Global array initializers must be integer constants. | "Global variable 'a' must be initialized with an integer constant" |
+
+`[T, N]` converts to `(T)` (same element type) wherever a value is
+converted: arguments, initializers, assignments and returns.
+
+## Code generation
+
+- **Storage.** A local array is a block of `N × element size` bytes on the
+  stack, with its first element 8-byte aligned. A global array is emitted to
+  `.data` as `dd` / `dq` values, or as `times N db 0` when it has no
+  initializer.
+- **Addresses.** A new `CodeGenerator::address()` computes the address of
+  any lvalue: `x` (`lea`), `@p` (the pointer's value) and `a[i]`
+  (base + i × element size). Base is the array's address or, for a pointer,
+  its value. Loads (`a[i]`, `@p`), stores (`a[i] = v`, `@p = v`), `&x`,
+  `&a[i]` and array-to-pointer conversion all use it, through two new helpers
+  `loadThrough()` / `storeThrough()`. The previous separate dereference code
+  paths were replaced by these.
+- **Literals** are stored element by element straight into the array's stack
+  slots (`storeArrayLiteral()`, recursive for nested arrays).
+
+## Fixes made along the way
+
+- **Parser:** the index was parsed at `[`'s binding power, so `a[i + 1]`
+  failed with "Expected ']'". It is now a full expression.
+- **`sameType`** ignored array sizes (`[i32, 2]` equalled `[i32, 3]`).
+- **Pointer arithmetic** on pointers to arrays scaled by 8 instead of the
+  array's byte size (`typeByteSize()` replaces `typeSize()` there).
+- A function whose signature was rejected in pass 1 reported the same
+  error a second time when its body was analyzed.
+
+## Not supported yet
+
+- Runtime bounds checks.
+- Arrays as struct/class members (classes are not lowered yet).
+- Array literals outside a variable initializer (e.g. as call arguments).
+- `@external` arrays.

@@ -18,11 +18,13 @@ static bool isLvalue(Expression* e) {
     return dynamic_cast<Identifier*>(e)
         || dynamic_cast<Call*>(e)
         || dynamic_cast<MemberAccess*>(e)
-        || dynamic_cast<DereferenceExpression*>(e);
+        || dynamic_cast<DereferenceExpression*>(e)
+        || dynamic_cast<IndexExpression*>(e);
 }
 
 static bool isAddressable(Expression* e) {
-    return dynamic_cast<Identifier*>(e) || dynamic_cast<MemberAccess*>(e);
+    return dynamic_cast<Identifier*>(e) || dynamic_cast<MemberAccess*>(e)
+        || dynamic_cast<IndexExpression*>(e);
 }
 
 // "Side-effecting" expressions are ones whose value is allowed to be ignored
@@ -119,7 +121,21 @@ static Position statementPosition(Statement* s) {
 
 // Size in bytes of the value a pointer of type `pointerType` points at.
 static int64_t pointeeSize(const TypePtr& pointerType) {
-    return (int64_t)typeSize(std::static_pointer_cast<const PointerType>(pointerType)->pointingType);
+    return typeByteSize(std::static_pointer_cast<const PointerType>(pointerType)->pointingType);
+}
+
+// Flattens a fully-converted array literal of integer constants into `out`
+// in memory order. Used for global array initializers.
+static bool evalConstantArray(Expression* e, std::vector<int64_t>& out) {
+    if (auto* list = dynamic_cast<ArrayList*>(e)) {
+        for (auto& element : list->elements)
+            if (!evalConstantArray(element.expression.get(), out)) return false;
+        return true;
+    }
+    int64_t value = 0;
+    if (!evalConstant(e, value)) return false;
+    out.push_back(value);
+    return true;
 }
 
 
@@ -179,10 +195,25 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     }
 
     if (!validateType(f->returnType, f->nameToken.position)) { m_ok = false; return; }
+    if (isArrayType(f->returnType)) {
+        m_errorHandler->reportError({"Functions cannot return arrays; return a pointer instead",
+                                     f->nameToken.position});
+        m_ok = false;
+        return;
+    }
     std::vector<TypePtr> parameterTypes;
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        if (isArrayType(param->type)) {
+            m_errorHandler->reportError(
+                {"Parameter '" + param->nameToken.value + "' cannot be an array; use a pointer "
+                 "'(" + std::static_pointer_cast<const ArrayType>(param->type)->arrayType->typeName()
+                     + ")' (arrays convert to pointers automatically)",
+                 param->nameToken.position});
+            m_ok = false;
+            return;
+        }
         parameterTypes.push_back(param->type);
     }
     m_globalTable[f->nameToken.value] = SymbolEntry{
@@ -315,27 +346,55 @@ void SemanticAnalyzer::visit(NullPointer& node) {
 // -- Expressions: composites -------------------------------------------------
 
 void SemanticAnalyzer::visit(ArrayList& node) {
-    TypePtr firstType;
-
-    if (!node.elements.empty()) {
-        analyze(node.elements[0].expression);
-        if (!m_ok) return;
-        firstType = node.elements[0].expression->expressionType;
+    if (!m_allowArrayLiteral) {
+        m_errorHandler->reportError(
+            {"Array literals can only initialize array variables "
+             "(e.g. let a: [i32, 3] = [1, 2, 3];)",
+             node.position});
+        m_ok = false;
+        return;
+    }
+    if (node.elements.empty()) {
+        m_errorHandler->reportError({"Array literals cannot be empty", node.position});
+        m_ok = false;
+        return;
     }
 
-    for (size_t i = 1; i < node.elements.size(); i++) {
-        analyze(node.elements[i].expression);
+    // Nested literals stay allowed (rows of a 2D array); any other element
+    // expression may not itself contain an array literal.
+    auto analyzeElement = [&](ExpressionPtr& element) {
+        bool saved = m_allowArrayLiteral;
+        m_allowArrayLiteral = dynamic_cast<ArrayList*>(element.get()) != nullptr;
+        analyze(element);
+        m_allowArrayLiteral = saved;
+    };
+
+    for (auto& element : node.elements) {
+        analyzeElement(element.expression);
         if (!m_ok) return;
-        if (!tryCast(&node.elements[i].expression, firstType)) {
+    }
+
+    // With a declared type, checkArrayLiteral converts each element.
+    if (m_arrayLiteralHasTarget) return;
+
+    // Inferred: all elements share one type. Numbers widen to the widest
+    // element type, so [1, 3000000000] is [i64, 2] (never truncated).
+    TypePtr firstType = node.elements[0].expression->expressionType;
+    for (auto& element : node.elements) {
+        const TypePtr& t = element.expression->expressionType;
+        if ((bool)isNumType(t) && (bool)isNumType(firstType)) {
+            if ((int)isNumType(t) > (int)isNumType(firstType)) firstType = t;
+        } else if (!sameType(t, firstType)) {
             m_errorHandler->reportError(
-                {"Cannot insert element of type '"
-                     + node.elements[i].expression->expressionType->typeName()
-                     + "' to array which holds elements of type '" + firstType->typeName() + "'",
-                 node.elements[i].pos});
+                {"Array elements must all have the same type: found '" + t->typeName()
+                     + "' after '" + node.elements[0].expression->expressionType->typeName() + "'",
+                 element.pos});
             m_ok = false;
             return;
         }
     }
+    for (auto& element : node.elements)
+        tryCast(&element.expression, firstType);
 
     node.expressionType = std::make_shared<ArrayType>(firstType, node.elements.size());
     node.elementType = firstType;
@@ -563,6 +622,14 @@ void SemanticAnalyzer::visit(Assignment& node) {
     analyze(node.right);
     if (!m_ok) return;
 
+    if (isArrayType(node.left->expressionType)) {
+        m_errorHandler->reportError(
+            {"Arrays cannot be assigned as a whole; assign their elements instead",
+             exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+
     if (!tryCast(&node.right, node.left->expressionType)) {
         m_errorHandler->reportError(
             {"Cannot assign expression of type '" + node.right->expressionType->typeName()
@@ -637,8 +704,52 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
 }
 
 void SemanticAnalyzer::visit(IndexExpression& node) {
-    m_errorHandler->reportError({"Index expression is not yet supported in semantic analysis (array layouts are not implemented)", node.bracketToken.position});
-    m_ok = false;
+    analyze(node.expr);
+    analyze(node.index);
+    if (!m_ok) return;
+
+    const TypePtr base = node.expr->expressionType;
+    TypePtr element;
+    if (isArrayType(base)) {
+        element = std::static_pointer_cast<const ArrayType>(base)->arrayType;
+    } else if (isPointerType(base)
+               && !isFundamental(std::static_pointer_cast<const PointerType>(base)->pointingType,
+                                 BasicType::Null)) {
+        element = std::static_pointer_cast<const PointerType>(base)->pointingType;
+    } else {
+        m_errorHandler->reportError({"Cannot index a value of type '" + base->typeName()
+                                         + "'; only arrays and pointers can be indexed",
+                                     node.bracketToken.position});
+        m_ok = false;
+        return;
+    }
+
+    if (!(bool)isNumType(node.index->expressionType)) {
+        m_errorHandler->reportError({"Array index must be an integer, got '"
+                                         + node.index->expressionType->typeName() + "'",
+                                     exprPosition(node.index.get())});
+        m_ok = false;
+        return;
+    }
+
+    // Catch constant out-of-range indexes on arrays of known size.
+    int64_t constantIndex = 0;
+    if (isArrayType(base) && evalConstant(node.index.get(), constantIndex)) {
+        size_t size = std::static_pointer_cast<const ArrayType>(base)->size;
+        if (size > 0 && (constantIndex < 0 || (uint64_t)constantIndex >= size)) {
+            m_errorHandler->reportError(
+                {"Index " + std::to_string(constantIndex) + " is out of bounds for an array of "
+                     + std::to_string(size) + " elements",
+                 exprPosition(node.index.get())});
+            m_ok = false;
+            return;
+        }
+    }
+
+    // Addresses are computed in 64 bits.
+    if (!isFundamental(node.index->expressionType, BasicType::I64))
+        cast(&node.index, fundamental(BasicType::I64));
+    node.expressionType = element;
 }
 
 // -- Statements -------------------------------------------------------------
@@ -761,10 +872,11 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
 }
 
 void SemanticAnalyzer::visit(FunctionDefinition& node) {
-    // The signature was registered by declareFunctions() in pass 1.
+    // The signature was registered by declareFunctions() in pass 1. If it is
+    // missing, declaring it failed and the error was already reported.
     if (!findNameGlobal(node.nameToken)) {
-        declareFunctions(&node);
-        if (!m_ok) return;
+        m_ok = false;
+        return;
     }
 
     pushScope();
@@ -816,11 +928,60 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         return;
     }
 
-    if (node.initializer) {
+    auto* literal = dynamic_cast<ArrayList*>(node.initializer.get());
+
+    if (isArrayType(node.variableType) && !literal) {
+        auto array = std::static_pointer_cast<const ArrayType>(node.variableType);
+        if (array->size == 0) {
+            m_errorHandler->reportError(
+                {"Array '" + node.nameToken.value + "' needs a size, e.g. [" +
+                     array->arrayType->typeName() + ", 10], or an array literal initializer",
+                 node.nameToken.position});
+            m_ok = false;
+            return;
+        }
+    }
+
+    if (literal) {
+        // Array literal: only valid for array variables.
+        bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+        m_allowArrayLiteral = true;
+        m_arrayLiteralHasTarget = isArrayType(node.variableType);
+        analyze(node.initializer);
+        m_allowArrayLiteral = saved;
+        m_arrayLiteralHasTarget = savedTarget;
+        if (!m_ok) return;
+
+        if (isFundamental(node.variableType, BasicType::None)) {
+            node.variableType = literal->expressionType;
+        } else if (isArrayType(node.variableType)) {
+            TypePtr resolved = checkArrayLiteral(*literal, node.variableType, node.nameToken.value);
+            if (!resolved) return;
+            node.variableType = resolved;
+        } else {
+            m_errorHandler->reportError(
+                {"Cannot initialize '" + node.nameToken.value + "' of type '"
+                     + node.variableType->typeName() + "' with an array literal",
+                 literal->position});
+            m_ok = false;
+            return;
+        }
+    } else if (node.initializer) {
         analyze(node.initializer);
         if (!m_ok) return;
 
-        else if (node.variableType->typeInfo() == TypeInfo::Fundamental
+        // Arrays are not values: `let b = a;` would need a copy.
+        if (isArrayType(node.initializer->expressionType)
+            && !isPointerType(node.variableType)) {
+            m_errorHandler->reportError(
+                {"Arrays cannot be copied; initialize '" + node.nameToken.value
+                     + "' with a pointer type to refer to the array instead",
+                 exprPosition(node.initializer.get())});
+            m_ok = false;
+            return;
+        }
+
+        if (node.variableType->typeInfo() == TypeInfo::Fundamental
             && std::static_pointer_cast<const FundamentalType>(node.variableType)->type
                    == BasicType::None) {
             node.variableType = node.initializer->expressionType;
@@ -854,7 +1015,10 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
 
     if (node.isGlobal) {
         // Globals live in the data section, so their value must be known now.
-        if (node.initializer && !evalConstant(node.initializer.get(), node.constantValue)) {
+        bool constant = !node.initializer
+            || (literal ? evalConstantArray(literal, node.constantValues)
+                        : evalConstant(node.initializer.get(), node.constantValue));
+        if (!constant) {
             m_errorHandler->reportError(
                 {"Global variable '" + node.nameToken.value
                      + "' must be initialized with an integer constant",
@@ -902,6 +1066,48 @@ void SemanticAnalyzer::visit(DecoratedDefinition& node) {
 
 // -- Type conversion helpers (unchanged) ------------------------------------
 
+TypePtr SemanticAnalyzer::checkArrayLiteral(ArrayList& list, const TypePtr& target,
+                                            const std::string& name) {
+    auto array = std::static_pointer_cast<const ArrayType>(target);
+    if (array->size != 0 && array->size != list.elements.size()) {
+        m_errorHandler->reportError(
+            {"Array literal has " + std::to_string(list.elements.size()) + " elements, but '"
+                 + name + "' has " + std::to_string(array->size),
+             list.position});
+        m_ok = false;
+        return nullptr;
+    }
+
+    for (auto& element : list.elements) {
+        if (isArrayType(array->arrayType)) {
+            // Rows of a multi-dimensional array must be literals too.
+            auto* row = dynamic_cast<ArrayList*>(element.expression.get());
+            if (!row) {
+                m_errorHandler->reportError(
+                    {"Expected an array literal for a row of '" + name + "'", element.pos});
+                m_ok = false;
+                return nullptr;
+            }
+            if (!checkArrayLiteral(*row, array->arrayType, name)) return nullptr;
+        } else if (!tryCast(&element.expression, array->arrayType)) {
+            m_errorHandler->reportError(
+                {"Cannot store a value of type '" + element.expression->expressionType->typeName()
+                     + "' in '" + name + "', whose elements are '"
+                     + array->arrayType->typeName() + "'",
+                 element.pos});
+            m_ok = false;
+            return nullptr;
+        }
+    }
+
+    TypePtr resolved = array->size != 0
+        ? target
+        : std::make_shared<ArrayType>(array->arrayType, list.elements.size());
+    list.expressionType = resolved;
+    list.elementType = array->arrayType;
+    return resolved;
+}
+
 bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) {
     if (sameType((*a)->expressionType, (*b)->expressionType)) return true;
     Size x = isNumType((*a)->expressionType);
@@ -925,6 +1131,17 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
         }
         return false;
     }
+    // An array converts to a pointer to its first element: [T, N] -> (T).
+    if (isArrayType((*original)->expressionType) && isPointerType(target)) {
+        auto array = std::static_pointer_cast<const ArrayType>((*original)->expressionType);
+        auto pointee = std::static_pointer_cast<const PointerType>(target)->pointingType;
+        if (sameType(array->arrayType, pointee)) {
+            cast(original, target);
+            return true;
+        }
+        return false;
+    }
+
     // Pointers convert only to the same pointer type, or from `&null` to any
     // pointer type.
     if (isPointerType((*original)->expressionType) && isPointerType(target)) {

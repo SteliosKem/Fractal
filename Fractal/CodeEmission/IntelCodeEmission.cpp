@@ -87,9 +87,18 @@ namespace Fractal {
         // Global variables, with the constant value the analyzer folded.
         if (codeGenObjects.globals) {
             for (const auto& global : *codeGenObjects.globals) {
-                const char* directive = global.size == Size::QWord ? "dq" : "dd";
                 writeLine("align 8");
-                writeLine(mangle(global.name) + ": " + directive + " " + std::to_string(global.value));
+                if (global.values.empty()) {
+                    // Zero-initialized array.
+                    writeLine(mangle(global.name) + ": times " + std::to_string(global.zeroBytes)
+                              + " db 0");
+                    continue;
+                }
+                std::string line = mangle(global.name) + ": "
+                                 + (global.elementSize == Size::QWord ? "dq " : "dd ");
+                for (size_t i = 0; i < global.values.size(); i++)
+                    line += (i ? ", " : "") + std::to_string(global.values[i]);
+                writeLine(line);
             }
         }
 

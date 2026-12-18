@@ -1,0 +1,10 @@
+<define>
+
+// Two-dimensional array: rows of a [[i32, 3], 2].
+fn main(): i32 {
+    let m: [[i32, 3], 2] = [[1, 2, 3], [4, 5, 6]];
+    m[0][0] = m[1][2] * 10;
+    return m[0][0] + m[1][0];
+}
+
+<!define>
