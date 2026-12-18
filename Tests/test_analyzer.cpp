@@ -601,3 +601,29 @@ TEST_CASE("analyzer: array parameter: functions still cannot return arrays") {
     CHECK(r->parseOk);
     CHECK(!r->analyzeOk);
 }
+
+// -- return; -----------------------------------------------------------------
+
+TEST_CASE("analyzer: return: `return;` in a function without a return type") {
+    auto r = analyze("<define> fn f(x: i32) { if x < 0 => return; } fn main(): i32 { f(1); return 0; } <!define>", "return_rule_0");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: `return;` in a function with a return type") {
+    auto r = analyze("<define> fn f(): i32 { return; } fn main(): i32 { return f(); } <!define>", "return_rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: a value from a function without a return type") {
+    auto r = analyze("<define> fn f() { return 5; } fn main(): i32 { f(); return 0; } <!define>", "return_rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: `return;` in main without a return type") {
+    auto r = analyze("<define> fn main() { return; } <!define>", "return_rule_3");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}

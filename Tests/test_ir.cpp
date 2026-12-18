@@ -244,3 +244,126 @@ TEST_CASE("ir: bounds checks can be turned off") {
     CHECK_EQ(boundsChecks(*findFunction(p, "f")), size_t{0});
     CHECK(findFunction(p, Fractal::IRBuilder::BoundsErrorHandler) == nullptr);
 }
+
+// -- Bounds-check elimination ------------------------------------------------
+
+TEST_CASE("ir: bounds-check elimination: while i < a.size with an i64 counter: no check") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; while i < a.size => { t = t + a[i]; i = i + 1; } return t; }", "bce_0");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: i32 counter over a sized array: no check") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 0; while i < a.size => { t = t + a[i]; i = i + 1; } return t; }", "bce_1");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: constant bound within the array's size: no check") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 0; while i < 4 => { t = t + a[i]; i = i + 1; } return t; }", "bce_2");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: constant bound larger than the array: checked") {
+    auto p = buildIR("fn f(): i32 { let a: [i32, 4] = [1, 2, 3, 4]; let t: i32 = 0; let i: i32 = 0; while i < 5 => { t = t + a[i]; i = i + 1; } return t; }", "bce_3");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: i32 counter over a [T] parameter could wrap: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i32 = 0; while i < a.size => { t = t + a[i]; i = i + 1; } return t; }", "bce_4");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: index changed before the access: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; while i < a.size => { i = i + 1; t = t + a[i]; } return t; }", "bce_5");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: index may be negative (starts at -1): checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = -1; while i < a.size => { t = t + a[i]; i = i + 1; } return t; }", "bce_6");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: index decremented somewhere: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; while i < a.size => { t = t + a[i]; i = i - 1; } return t; }", "bce_7");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: index is a parameter (may be negative): checked") {
+    auto p = buildIR("fn f(a: [i32], i: i64): i32 { if i < a.size => return a[i]; return 0; }", "bce_8");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: guard on a different array: checked") {
+    auto p = buildIR("fn f(a: [i32], b: [i32]): i32 { let i: i64 = 0; if i < b.size => return a[i]; return 0; }", "bce_9");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: if guard: no check") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let i: i64 = 2; if i < a.size => return a[i]; return 0; }", "bce_10");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: access after the if (not guarded): checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let i: i64 = 2; if i < a.size => i = 0; return a[i]; }", "bce_11");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: right side of `and` in the condition: no check") {
+    auto p = buildIR("fn f(a: [i32]): i64 { let i: i64 = 0; while i < a.size and a[i] != 0 => { i = i + 1; } return i; }", "bce_12");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination: index whose address is taken: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; let p: (i64) = &i; while i < a.size => { t = t + a[i]; i = i + 1; } return t; }", "bce_13");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: outer guard, index changed in a nested loop: checked") {
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; let k: i64 = 0; if i < a.size => { while k < 3 => { t = t + a[i]; i = i + 1; k = k + 1; } } return t; }", "bce_14");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{1});
+}
+
+TEST_CASE("ir: bounds-check elimination: nested loops over a 2D array: no checks") {
+    auto p = buildIR("fn f(m: [[i32, 3]]): i32 { let t: i32 = 0; let r: i64 = 0; while r < m.size => { let c: i64 = 0; while c < 3 => { t = t + m[r][c]; c = c + 1; } r = r + 1; } return t; }", "bce_15");
+    auto *f = findFunction(p, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(boundsChecks(*f), size_t{0});
+}
+
+TEST_CASE("ir: bounds-check elimination can be turned off") {
+    Fractal::IRBuilderOptions options;
+    options.eliminateRedundantChecks = false;
+    auto p = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0; "
+                     "while i < a.size => { t = t + a[i]; i = i + 1; } return t; }",
+                     "bce_off", options);
+    CHECK_EQ(boundsChecks(*findFunction(p, "f")), size_t{1});
+}

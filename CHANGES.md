@@ -696,3 +696,76 @@ the exit code and `--no-bounds-checks`.
    condition proves `index < size` and the index cannot be negative (e.g. it
    starts at 0 and only grows).
 2. Slices (`a[1..3]` as a `[T]`).
+
+---
+
+# `return;` and bounds-check elimination
+
+**Tests: 177 → 200, all passing.**
+
+## `return;` in functions without a return type
+
+Before, `return;` was a parse error everywhere ("Expected an expression,
+found ';'"), so a function without a return type could not leave early.
+
+- The parser accepts `return;` (`ReturnStatement::expression` is `nullptr`).
+- The analyzer allows it only in functions without a return type. In a
+  function with one it reports "Function 'f' must return a value of type
+  'i32'"; `return 5;` in a function without one now reports "Function 'f' has
+  no return type, so it cannot return a value; write `return;` or give it a
+  return type" (was "Cannot return type 'i32' from a function which returns
+  type 'null'").
+- In `main` without a return type, `return;` exits with 0, like falling off
+  the end, so the exit code is always defined.
+- Tests: end-to-end `early_return` (exit 10), four analyzer rules, one parser
+  test.
+
+## Bounds-check elimination (`Analysis/BoundsCheckElimination.{h,cpp}`, new)
+
+Runtime bounds checks that the program's own conditions already guarantee are
+removed at compile time. On the 100-million-access benchmark this brings the
+checked build back to the unchecked speed (0.11 s → 0.08 s): all its checks
+are proven redundant.
+
+An access `a[i]` loses its check only when all of these hold:
+
+1. **A guard proves `i < size`:** a `while` or `if` condition, or the left
+   side of an `and`, of the form `i < a.size` (same array) or `i < N` with
+   `N` at most the array's static size; `a.size > i` also works.
+2. **`i` is unchanged since the guard:** not assigned earlier in the same
+   iteration, nor anywhere in a nested loop between the guard and the access,
+   nor inside the expression containing the access.
+3. **`i` is never negative:** a local defined exactly once with a constant
+   ≥ 0, only ever assigned constants ≥ 0 or `i = i + c` with `c` ≥ 0, and
+   its address is never taken.
+4. **`i` cannot wrap:** `i64`, or an `i32` whose bound plus its largest
+   increment fits in 32 bits. So an `i32` counter over a `[T]` parameter
+   (size unknown) keeps its check; an `i64` counter does not need one.
+5. **Names are unambiguous:** the array (for `.size` guards) and the index
+   are each defined at most once in the function and are not shadowing a
+   global. Constant guards (`c < 3`) work for any array expression of known
+   size, e.g. the inner access in `m[r][c]`.
+
+The pass runs per function on the analyzed AST, before IR building, and only
+sets `IndexExpression::provenInBounds`; the IR builder skips the check for
+flagged accesses. `IRBuilderOptions::eliminateRedundantChecks` turns it off.
+
+Tests: 17 IR tests covering eliminated cases (`while`/`if` guards, `.size` and
+constant bounds, `and` conditions, nested 2D loops) and every reason to keep a
+check (index changed first, possibly negative, decremented, a parameter,
+address-taken, guard on another array, bound larger than the array, `i32`
+over `[T]`, change in a nested loop, access outside the guard). The three
+out-of-bounds programs still exit with 101.
+
+## Also updated
+
+README (rules), and the Fractal skill (`~/.claude/skills/fractal`): `return;`
+is now documented as supported (it was listed under "not implemented"), with
+the two new error messages, and the reference explains which loops compile
+without checks.
+
+## Next steps
+
+1. Recognize more loop shapes (`i <= a.size - 1`, counting down from
+   `a.size - 1` to 0).
+2. Slices (`a[1..3]` as a `[T]`).

@@ -304,7 +304,11 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
   index is checked at runtime: an index outside the array prints
   `file.frc:line:col: index 5 is out of bounds for an array of 3 elements` to
   stderr and exits with code 101. Pointer indexing (`p[i]`) is not checked;
-  `--no-bounds-checks` turns the checks off.
+  `--no-bounds-checks` turns the checks off. Checks the code already
+  guarantees are removed at compile time, e.g. in
+  `let i: i64 = 0; while i < a.size => { … a[i] … i = i + 1; }`.
+- `return;` (no value) leaves a function without a return type; in a function
+  with one, every `return` needs a value.
 - After a syntax error the parser skips to the next statement and continues,
   so one compile reports several independent errors.
 

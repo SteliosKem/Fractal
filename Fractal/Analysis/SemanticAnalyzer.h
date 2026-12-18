@@ -116,6 +116,7 @@ namespace Fractal {
         ProgramFile* m_program{ nullptr };
         SymbolTable m_globalTable{};
         std::shared_ptr<const FunctionType> m_currentFunction{ nullptr };
+        std::string m_currentFunctionName{};
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};

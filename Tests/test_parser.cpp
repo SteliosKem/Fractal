@@ -225,3 +225,8 @@ TEST_CASE("parser: the index is a full expression (a[i + 1])") {
     auto r = parse("<define> fn main(): i32 { return a[i + 1]; } <!define>", "index_expr");
     CHECK(r.ok);
 }
+
+TEST_CASE("parser: `return;` without a value parses") {
+    auto r = parse("<define> fn f() { return; } <!define>", "bare_return");
+    CHECK(r.ok);
+}

@@ -248,6 +248,9 @@ namespace Fractal {
 		ExpressionPtr expr;
 		Token bracketToken;
 		ExpressionPtr index;
+		// Set by eliminateBoundsChecks() when the access cannot be out of
+		// bounds; the IRBuilder then emits no runtime check.
+		bool provenInBounds{ false };
 	};
 
 	class CastExpression : public Expression {
@@ -468,7 +471,7 @@ namespace Fractal {
 			std::cout << '\n';
 		}
 	public:
-		ExpressionPtr expression;
+		ExpressionPtr expression; // nullptr for `return;`
 		Token token;
 	};
 

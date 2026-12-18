@@ -873,10 +873,32 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
         return;
     }
 
+    const bool returnsNothing = isFundamental(m_currentFunction->returnType, BasicType::Null);
+
+    // `return;` is only valid where there is nothing to return.
+    if (!node.expression) {
+        if (!returnsNothing) {
+            m_errorHandler->reportError(
+                {"Function '" + m_currentFunctionName + "' must return a value of type '"
+                     + m_currentFunction->returnType->typeName() + "'",
+                 node.token.position});
+            m_ok = false;
+        }
+        return;
+    }
+
     analyze(node.expression);
     if (!m_ok) return;
 
     Position valuePos = exprPosition(node.expression.get());
+    if (returnsNothing) {
+        m_errorHandler->reportError(
+            {"Function '" + m_currentFunctionName + "' has no return type, so it cannot return "
+             "a value; write `return;` or give it a return type",
+             valuePos.sourceFilePath.empty() ? node.token.position : valuePos});
+        m_ok = false;
+        return;
+    }
     if (!tryCast(&node.expression, m_currentFunction->returnType)) {
         m_errorHandler->reportError(
             {"Cannot return type '" + node.expression->expressionType->typeName()
@@ -935,6 +957,7 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
 
     m_currentFunction =
         std::static_pointer_cast<const FunctionType>(m_globalTable[node.nameToken.value].type);
+    m_currentFunctionName = node.nameToken.value;
     analyze(node.functionBody);
 
     // A function with a return type must not fall off its end.

@@ -391,7 +391,9 @@ StatementPtr Parser::statementNull() {
 StatementPtr Parser::statementReturn() {
     Token* token = m_currentToken;
     advance();
-    StatementPtr statement = std::make_unique<ReturnStatement>(parseExpression(), *token);
+    // `return;` (no value) leaves a function without a return type.
+    ExpressionPtr value = match(SEMICOLON) ? nullptr : parseExpression();
+    StatementPtr statement = std::make_unique<ReturnStatement>(std::move(value), *token);
     CONSUME_SEMICOLON();
     return statement;
 }

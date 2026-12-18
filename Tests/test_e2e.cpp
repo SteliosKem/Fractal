@@ -315,3 +315,8 @@ TEST_CASE("e2e: [T] parameter index is checked against its size") {
     CHECK_EQ(compileAndRun("bounds_parameter"), 101);
     CHECK_EQ(compileAndRun("bounds_parameter", false), 101);
 }
+
+TEST_CASE("e2e: return; leaves a function without a return type early") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("early_return"), 10);
+}

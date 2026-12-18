@@ -27,6 +27,9 @@ struct IRBuilderOptions {
     // How the bounds-check handler reports: dprintf to stderr (POSIX) or
     // printf (Windows, which has no dprintf).
     bool reportWithDprintf{ true };
+    // Skip checks that a loop / if condition already proves (see
+    // Analysis/BoundsCheckElimination.h).
+    bool eliminateRedundantChecks{ true };
 };
 
 class IRBuilder : public ExpressionVisitor, public StatementVisitor {

@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include "IRBuilder.h"
+#include "Analysis/BoundsCheckElimination.h"
 
 #include <algorithm>
 
@@ -167,6 +168,13 @@ void IRBuilder::visit(FunctionDefinition& node) {
         m_locals[param->nameToken.value] = temp;
     }
 
+    // Drop the checks the function's own loop / if conditions make redundant.
+    if (m_options.boundsChecks && m_options.eliminateRedundantChecks) {
+        std::set<std::string> globals;
+        for (const auto& [name, value] : m_globals) globals.insert(name);
+        eliminateBoundsChecks(node, globals);
+    }
+
     if (node.functionBody) node.functionBody->accept(*this);
 
     // Falling off the end returns 0 (only reachable for functions without a
@@ -261,6 +269,12 @@ void IRBuilder::visit(ExpressionStatement& node) {
 }
 
 void IRBuilder::visit(ReturnStatement& node) {
+    // `return;` in `main` (no return type) exits with 0, like falling off
+    // the end; elsewhere it returns nothing.
+    if (!node.expression && m_function->name == "main") {
+        emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
+        return;
+    }
     emit(make(Op::Return, {}, generate(node.expression.get())));
 }
 
@@ -677,7 +691,8 @@ Value IRBuilder::address(Expression* lvalue) {
 
         // Runtime bounds check for arrays (pointers carry no size). A
         // constant index into a sized array was already checked statically.
-        if (m_options.boundsChecks && isArrayType(index->expr->expressionType)) {
+        if (m_options.boundsChecks && isArrayType(index->expr->expressionType)
+            && !index->provenInBounds) {
             Value size = arraySize(index->expr.get());
             if (!size) return {};
             if (!(offset.isConstant() && size.isConstant()))

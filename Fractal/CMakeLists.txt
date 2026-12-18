@@ -24,6 +24,8 @@ set(FRACTAL_CORE_SOURCES
 
     Analysis/SemanticAnalyzer.h
     Analysis/SemanticAnalyzer.cpp
+    Analysis/BoundsCheckElimination.h
+    Analysis/BoundsCheckElimination.cpp
 
     IR/IR.h
     IR/IR.cpp
