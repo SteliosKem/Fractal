@@ -10,6 +10,7 @@ add_executable(fractal_tests
     test_e2e.cpp
     test_ir.cpp
     test_regalloc.cpp
+    test_diagnostics.cpp
 )
 
 target_link_libraries(fractal_tests PRIVATE FractalCore)

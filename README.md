@@ -83,7 +83,75 @@ Options:
   -v, --verbose          Print tokens, AST, IR, register assignment and asm
   --no-regalloc          Keep every value in memory (debugging)
   --no-bounds-checks     Don't check array indexes at runtime
+  --diagnostics-format <text|json>
+                         How errors and warnings are reported (default text)
+  --json                 Same as --diagnostics-format json
 ```
+
+### Diagnostics
+
+By default errors and warnings go to stderr as text, located as
+`file:line:column` (1-based), with the line and the offending range
+underlined, any notes (e.g. where a duplicate name was first defined) and a
+summary line. Colors are used only on a terminal.
+
+#### Machine-readable diagnostics (JSON)
+
+With `--json` (or `--diagnostics-format json`) the compiler prints exactly
+one JSON document on stdout when it finishes, whether the build succeeded or
+not; everything else it would print on stdout (e.g. `-v` dumps) goes to
+stderr instead. The exit code is still 0 on success and 1 on failure.
+
+```json
+{
+  "version": 1,
+  "success": false,
+  "errorCount": 1,
+  "warningCount": 0,
+  "output": null,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "stage": "analyzer",
+      "message": "Variable 'x' is already defined in local scope",
+      "file": "/abs/path/src/main.frc",
+      "range": {
+        "start": { "line": 4, "column": 9, "offset": 49 },
+        "end":   { "line": 4, "column": 10, "offset": 50 }
+      },
+      "sourceLine": "    let x = 2;",
+      "notes": [
+        {
+          "message": "'x' was first defined here",
+          "file": "/abs/path/src/main.frc",
+          "range": {
+            "start": { "line": 3, "column": 9, "offset": 34 },
+            "end":   { "line": 3, "column": 10, "offset": 35 }
+          },
+          "sourceLine": "    let x = 1;"
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | Format version; bumped only for incompatible changes. |
+| `success` | `true` if an executable was produced. |
+| `output` | Absolute path of the produced executable, or `null`. |
+| `diagnostics` | Sorted: diagnostics without a file first, then by file and position. |
+| `severity` | `"error"` or `"warning"`. |
+| `stage` | Which pass reported it: `lexer`, `parser`, `analyzer`, `codegen` or `build` (configuration, missing files, `nasm`/`gcc`). |
+| `file` | Absolute path, or `null` when the diagnostic has no location. Usually the source file; configuration errors point into `build_config.json`. |
+| `range` | `null` or `start`/`end`. `line` and `column` are 1-based; `offset` is a 0-based byte offset into the file. `end` is exclusive, so the range covers bytes `[start.offset, end.offset)`; it can be empty (e.g. "expected ';'" at end of file). Columns count bytes, and a tab counts as one. |
+| `sourceLine` | The whole line `range.start` is on, without its line ending. |
+| `notes` | Related locations, each with `message`, `file`, `range`, `sourceLine`. |
+| `detail` | Present only when there is more to say than the message, e.g. the output of a failed `nasm`/`gcc` run, or the accepted values of a config key. |
+
+For editors using the Language Server Protocol, subtract 1 from `line` and
+`column` to get LSP's 0-based positions (exact for ASCII source).
 
 ### Quick start — your first project
 
@@ -393,6 +461,9 @@ byte 8 of a local array; `@name` is a global.
 2. Drives lexer → parser → analyzer → codegen → emitter
 3. Writes `<BuildPath>/intermediate/<Name>.asm`
 4. Shells out to `nasm -f {elf64|macho64}` then `gcc` to assemble and link
+5. Collects every diagnostic, including failed `nasm`/`gcc` runs (their
+   output becomes the error's `detail`), and prints them once at the end as
+   text or JSON
 
 ---
 

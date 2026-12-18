@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <algorithm>
 #include <cstdio>
+#include <map>
+#include "json.hpp"
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
 #else
@@ -62,12 +64,25 @@ namespace Fractal {
 		}
 	}
 
+	const char* stageName(Stage stage) {
+		switch (stage) {
+		case Stage::Build:    return "build";
+		case Stage::Lexer:    return "lexer";
+		case Stage::Parser:   return "parser";
+		case Stage::Analyzer: return "analyzer";
+		case Stage::CodeGen:  return "codegen";
+		}
+		return "build";
+	}
+
 	void ErrorHandler::reportError(const Error& error) {
 		m_errorList.push_back(error);
+		m_errorList.back().stage = m_stage;
 	}
 
 	void ErrorHandler::reportWarning(const Error& error) {
 		m_warningList.push_back(error);
+		m_warningList.back().stage = m_stage;
 	}
 
 	void ErrorHandler::outputErrors() const {
@@ -106,6 +121,11 @@ namespace Fractal {
 	//   Error: Undefined name 'missing'
 	//   test.frc:2:25:  return missing + 1;
 	//                          ^~~~~~~
+	//
+	// Notes follow their diagnostic in the same shape, headed "Note:"; a
+	// detail (e.g. linker output) follows indented.
+	static void printSnippet(std::ostream& out, const Position& pos, const std::string& _color);
+
 	void ErrorHandler::print(const Error& error, ErrorType type) const {
 		std::ostream& out = std::cerr;
 
@@ -114,9 +134,27 @@ namespace Fractal {
 			<< (type == ErrorType::Error ? "Error" : "Warning")
 			<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
 		out << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
+		printSnippet(out, error.position, _color);
 
+		for (const Note& note : error.notes) {
+			out << color(Color::Purple) << "Note: " << attribute(Attribute::Reset)
+				<< note.message << '\n';
+			printSnippet(out, note.position, color(Color::Purple));
+		}
+
+		if (!error.detail.empty()) {
+			std::string line;
+			for (char c : error.detail) {
+				if (c != '\n') { line += c; continue; }
+				out << "    " << line << '\n';
+				line.clear();
+			}
+			if (!line.empty()) out << "    " << line << '\n';
+		}
+	}
+
+	static void printSnippet(std::ostream& out, const Position& pos, const std::string& _color) {
 		// Messages that are not tied to a source location have nothing to underline.
-		const Position& pos = error.position;
 		if (pos.sourceFilePath.empty()) return;
 
 		std::string line = readLine(pos.sourceFilePath, pos.line);
@@ -152,5 +190,118 @@ namespace Fractal {
 		out << _color << "^";
 		if (e > s + 1) out << std::string(e - s - 1, '~');
 		out << color(Color::Default) << "\n";
+	}
+}
+
+namespace Fractal {
+	namespace {
+		// Line and column (both 1-based) of a byte offset in `text`.
+		struct LineColumn { uint32_t line; uint32_t column; };
+
+		LineColumn lineColumnAt(const std::string& text, size_t offset) {
+			uint32_t line = 1;
+			size_t lineStart = 0;
+			for (size_t i = 0; i < offset; i++)
+				if (text[i] == '\n') { line++; lineStart = i + 1; }
+			return { line, (uint32_t)(offset - lineStart + 1) };
+		}
+
+		// The whole line containing `offset`, without its line ending.
+		std::string lineAt(const std::string& text, size_t offset) {
+			size_t begin = 0;
+			for (size_t i = 0; i < offset; i++)
+				if (text[i] == '\n') begin = i + 1;
+			size_t end = text.find('\n', begin);
+			std::string line = text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			return line;
+		}
+
+		class JsonWriter {
+		public:
+			// {"file", "range", "sourceLine"} for a position; nulls if it has none.
+			void addLocation(nlohmann::ordered_json& j, const Position& pos) {
+				if (pos.sourceFilePath.empty()) {
+					j["file"] = nullptr;
+					j["range"] = nullptr;
+					return;
+				}
+				std::error_code ec;
+				std::filesystem::path absolute = std::filesystem::absolute(pos.sourceFilePath, ec);
+				j["file"] = (ec ? pos.sourceFilePath : absolute).lexically_normal().string();
+
+				const std::string& text = source(pos.sourceFilePath);
+				size_t start = std::min<size_t>(pos.startIndex, text.size());
+				size_t end = std::min<size_t>(std::max(pos.endIndex, pos.startIndex), text.size());
+				LineColumn s = lineColumnAt(text, start);
+				LineColumn e = lineColumnAt(text, end);
+				j["range"] = {
+					{"start", {{"line", s.line}, {"column", s.column}, {"offset", start}}},
+					{"end", {{"line", e.line}, {"column", e.column}, {"offset", end}}},
+				};
+				j["sourceLine"] = lineAt(text, start);
+			}
+
+			nlohmann::ordered_json diagnostic(const Error& error, const char* severity) {
+				nlohmann::ordered_json j;
+				j["severity"] = severity;
+				j["stage"] = stageName(error.stage);
+				j["message"] = error.message;
+				addLocation(j, error.position);
+				nlohmann::ordered_json notes = nlohmann::ordered_json::array();
+				for (const Note& note : error.notes) {
+					nlohmann::ordered_json n;
+					n["message"] = note.message;
+					addLocation(n, note.position);
+					notes.push_back(n);
+				}
+				j["notes"] = notes;
+				if (!error.detail.empty()) j["detail"] = error.detail;
+				return j;
+			}
+
+		private:
+			// Files are read once each; a file that cannot be read gives "".
+			const std::string& source(const std::filesystem::path& path) {
+				auto it = m_sources.find(path.string());
+				if (it != m_sources.end()) return it->second;
+				std::string text;
+				try { text = readFile(path); } catch (...) {}
+				return m_sources.emplace(path.string(), std::move(text)).first->second;
+			}
+
+			std::map<std::string, std::string> m_sources;
+		};
+	}
+
+	std::string ErrorHandler::toJson(const std::filesystem::path& output) const {
+		JsonWriter writer;
+		struct Entry { const Error* error; const char* severity; };
+		std::vector<Entry> entries;
+		for (const Error& e : m_errorList) entries.push_back({ &e, "error" });
+		for (const Error& w : m_warningList) entries.push_back({ &w, "warning" });
+		// Source order: diagnostics without a file first, then by file and offset.
+		std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+			const Position& pa = a.error->position;
+			const Position& pb = b.error->position;
+			if (pa.sourceFilePath.empty() != pb.sourceFilePath.empty())
+				return pa.sourceFilePath.empty();
+			if (pa.sourceFilePath != pb.sourceFilePath) return pa.sourceFilePath < pb.sourceFilePath;
+			return pa.startIndex < pb.startIndex;
+		});
+
+		nlohmann::ordered_json diagnostics = nlohmann::ordered_json::array();
+		for (const Entry& entry : entries)
+			diagnostics.push_back(writer.diagnostic(*entry.error, entry.severity));
+
+		nlohmann::ordered_json root;
+		root["version"] = 1;
+		root["success"] = m_errorList.empty();
+		root["errorCount"] = m_errorList.size();
+		root["warningCount"] = m_warningList.size();
+		root["output"] = output.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(output.string());
+		root["diagnostics"] = diagnostics;
+		// Invalid UTF-8 (e.g. in a quoted source token) must not throw.
+		return root.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
 	}
 }

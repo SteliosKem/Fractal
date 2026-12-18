@@ -188,6 +188,13 @@ void SemanticAnalyzer::declareTypes(Definition* d) {
     }
 }
 
+// A "'x' was first defined here" note, if `table` knows where `name` was defined.
+static std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) {
+    auto it = table.find(name);
+    if (it == table.end() || it->second.position.sourceFilePath.empty()) return {};
+    return {{"'" + name + "' was first defined here", it->second.position}};
+}
+
 void SemanticAnalyzer::declareFunctions(Definition* d) {
     if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
         declareFunctions(dec->definition.get());
@@ -198,7 +205,8 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
 
     if (findNameGlobal(f->nameToken)) {
         m_errorHandler->reportError(
-            {"Function '" + f->nameToken.value + "' is already defined", f->nameToken.position});
+            {"Function '" + f->nameToken.value + "' is already defined", f->nameToken.position,
+             firstDefinedHere(f->nameToken.value, m_globalTable)});
         m_ok = false;
         return;
     }
@@ -219,7 +227,8 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         parameterTypes.push_back(param->type);
     }
     m_globalTable[f->nameToken.value] = SymbolEntry{
-        f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes)};
+        f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes),
+        false, false, f->nameToken.position};
 }
 
 bool SemanticAnalyzer::findNameGlobal(const Token& nameToken) {
@@ -912,22 +921,29 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
 // -- Definitions -------------------------------------------------------------
 
 bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
-    std::vector<std::string> seen;
+    // Source names and positions (nameToken.value is renamed below).
+    std::vector<std::pair<std::string, Position>> seen;
     for (const auto& parameter : paramList) {
         if (findNameGlobal(parameter->nameToken))
             m_errorHandler->reportWarning(
                 {"Parameter '" + parameter->nameToken.value + "' shadows a global name",
                  parameter->nameToken.position});
-        if (std::find(seen.begin(), seen.end(), parameter->nameToken.value) != seen.end()) {
+        auto first = std::find_if(seen.begin(), seen.end(), [&](const auto& s) {
+            return s.first == parameter->nameToken.value;
+        });
+        if (first != seen.end()) {
             m_errorHandler->reportError(
                 {"Parameter '" + parameter->nameToken.value + "' is already defined",
-                 parameter->nameToken.position});
+                 parameter->nameToken.position,
+                 {{"'" + parameter->nameToken.value + "' was first defined here",
+                   first->second}}});
             return false;
         }
-        seen.push_back(parameter->nameToken.value);
+        seen.emplace_back(parameter->nameToken.value, parameter->nameToken.position);
         std::string newName = createUnique(parameter->nameToken.value);
         topScope()[parameter->nameToken.value] =
-            SymbolEntry{newName, parameter->type, false, isArrayType(parameter->type)};
+            SymbolEntry{newName, parameter->type, false, isArrayType(parameter->type),
+                        parameter->nameToken.position};
         parameter->nameToken.value = newName;
     }
     return true;
@@ -1067,8 +1083,9 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
     auto declareBrokenGlobal = [&]() {
         if (node.isGlobal && !findNameGlobal(node.nameToken)
             && !isFundamental(node.variableType, BasicType::None))
-            m_globalTable[node.nameToken.value] =
-                SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
+            m_globalTable[node.nameToken.value] = SymbolEntry{
+                node.nameToken.value, node.variableType, node.isConst, false,
+                node.nameToken.position};
     };
 
     if (!m_ok) {
@@ -1093,22 +1110,23 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         if (findNameGlobal(node.nameToken)) {
             m_errorHandler->reportError(
                 {"Variable '" + node.nameToken.value + "' is already defined globally",
-                 node.nameToken.position});
+                 node.nameToken.position, firstDefinedHere(node.nameToken.value, m_globalTable)});
             m_ok = false;
             return;
         }
-        m_globalTable[node.nameToken.value] =
-            SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
+        m_globalTable[node.nameToken.value] = SymbolEntry{
+            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position};
     } else {
         if (findNameLocal(node.nameToken) > -1) {
             m_errorHandler->reportError(
                 {"Variable '" + node.nameToken.value + "' is already defined in local scope",
-                 node.nameToken.position});
+                 node.nameToken.position,
+                 firstDefinedHere(node.nameToken.value, m_localStack[findNameLocal(node.nameToken)])});
             m_ok = false;
             return;
         }
-        topScope()[node.nameToken.value] =
-            SymbolEntry{node.nameToken.value, node.variableType, node.isConst};
+        topScope()[node.nameToken.value] = SymbolEntry{
+            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position};
     }
 }
 

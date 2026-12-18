@@ -11,8 +11,12 @@
 #include "Lexer/Lexer.h"
 #include "Parser/Parser.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <sys/wait.h>
+#endif
 
 namespace Fractal {
 
@@ -20,13 +24,53 @@ static std::string quote(const std::filesystem::path &p) {
     return "\"" + p.string() + "\"";
 }
 
-static bool runCommand(const std::string &cmd) {
-    int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        std::cout << "Command failed (exit " << rc << "): " << cmd << '\n';
+// Runs `cmd`, capturing what it prints. On failure reports an error whose
+// detail is that output; on success the output (e.g. a linker warning) is
+// passed through to stderr in text mode and dropped in JSON mode.
+static bool runCommand(const std::string &cmd, const std::string &what,
+                       ErrorHandler &errorHandler, const BuildOptions &options) {
+#if defined(_WIN32) || defined(_WIN64)
+    FILE *pipe = _popen((cmd + " 2>&1").c_str(), "r");
+#else
+    FILE *pipe = popen((cmd + " 2>&1").c_str(), "r");
+#endif
+    if (!pipe) {
+        errorHandler.reportError({"Could not run " + what + ": " + cmd, Position{}});
         return false;
     }
+    std::string output;
+    char buffer[4096];
+    while (size_t n = std::fread(buffer, 1, sizeof buffer, pipe))
+        output.append(buffer, n);
+#if defined(_WIN32) || defined(_WIN64)
+    int rc = _pclose(pipe);
+#else
+    int status = pclose(pipe);
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+    if (rc != 0) {
+        Error error{what + " failed (exit " + std::to_string(rc) + "): " + cmd, Position{}};
+        error.detail = output;
+        errorHandler.reportError(error);
+        return false;
+    }
+    if (!options.jsonDiagnostics) std::cerr << output;
     return true;
+}
+
+// Position of byte `offset` in `text`, a file at `path`, for diagnostics
+// about files other than the source (e.g. build_config.json).
+static Position positionIn(const std::filesystem::path &path, const std::string &text,
+                           size_t offset) {
+    offset = std::min(offset, text.size());
+    Position position;
+    position.sourceFilePath = path;
+    position.line = 1;
+    for (size_t i = 0; i < offset; i++)
+        if (text[i] == '\n') { position.line++; position.lineIndexOffset = (uint32_t)i + 1; }
+    position.startIndex = (uint32_t)offset;
+    position.endIndex = (uint32_t)std::min(offset + 1, text.size());
+    return position;
 }
 
 void to_json(json &j, const Project &p) {
@@ -86,21 +130,14 @@ static bool parseArchitecture(const std::string &arch, Platform &platform) {
 
 // Runs the compiler pipeline on a single source file and writes <stem>.asm,
 // <stem>.o, and the final native executable into outDir. The stem is the
-// source file's name without extension.
-// Prints every warning and error collected so far, then a one-line summary.
-// Returns false so failure paths can `return reportDiagnostics(eh);`.
-static bool reportDiagnostics(const ErrorHandler &errorHandler) {
-    errorHandler.outputWarnings();
-    errorHandler.outputErrors();
-    errorHandler.outputSummary();
-    return !errorHandler.hasErrors();
-}
-
+// source file's name without extension. Diagnostics go to `errorHandler`;
+// `produced` is set to the executable's path on success.
 static bool compilePipeline(const std::filesystem::path &sourceFile,
                             const std::filesystem::path &outDir,
                             Platform platform,
-                            const BuildOptions &options) {
-    ErrorHandler errorHandler;
+                            const BuildOptions &options,
+                            ErrorHandler &errorHandler,
+                            std::filesystem::path &produced) {
     Lexer lexer(&errorHandler);
     Parser parser(&errorHandler);
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
@@ -109,27 +146,26 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     codeGenerator.setBoundsChecks(options.boundsChecks);
     IntelCodeEmission emitter{};
 
-    if (!lexer.analyze(sourceFile))
-        return reportDiagnostics(errorHandler);
+    errorHandler.setStage(Stage::Lexer);
+    if (!lexer.analyze(sourceFile)) return false;
     if (options.verbose) lexer.print();
 
-    if (!parser.parse(lexer.getTokenList()))
-        return reportDiagnostics(errorHandler);
+    errorHandler.setStage(Stage::Parser);
+    if (!parser.parse(lexer.getTokenList())) return false;
     if (options.verbose) {
         for (auto &definition : parser.definitions()) definition->print();
         for (auto &statement : parser.statements()) statement->print();
     }
 
-    if (!semanticAnalyzer.analyze(&parser.program()))
-        return reportDiagnostics(errorHandler);
+    errorHandler.setStage(Stage::Analyzer);
+    if (!semanticAnalyzer.analyze(&parser.program())) return false;
 
+    errorHandler.setStage(Stage::CodeGen);
     const auto &instructions = codeGenerator.generate(parser.program(), platform);
     // Unsupported features report errors during codegen; never assemble the
     // incomplete output.
-    if (errorHandler.hasErrors())
-        return reportDiagnostics(errorHandler);
-    // Success: still show any warnings.
-    reportDiagnostics(errorHandler);
+    if (errorHandler.hasErrors()) return false;
+    errorHandler.setStage(Stage::Build);
     if (options.verbose) {
         std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir())
                   << "-- Registers --\n" << codeGenerator.allocationSummary() << '\n';
@@ -150,14 +186,17 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
     writeFile(asmOutput, asmPath);
 
     bool ok = false;
+    std::filesystem::path binPath = outDir / (platform == Platform::Win ? stem + ".exe" : stem);
     if (platform == Platform::Win) {
-        std::filesystem::path exePath = outDir / (stem + ".exe");
-        ok = runCommand("nasm -f win64 " + quote(asmPath) + " -o " + quote(objPath))
-          && runCommand("gcc " + quote(objPath) + " -o " + quote(exePath));
+        ok = runCommand("nasm -f win64 " + quote(asmPath) + " -o " + quote(objPath),
+                        "Assembler (nasm)", errorHandler, options)
+          && runCommand("gcc " + quote(objPath) + " -o " + quote(binPath),
+                        "Linker (gcc)", errorHandler, options);
     } else {
-        std::filesystem::path binPath = outDir / stem;
-        ok = runCommand("nasm -f macho64 " + quote(asmPath) + " -o " + quote(objPath))
-          && runCommand("arch -x86_64 gcc " + quote(objPath) + " -o " + quote(binPath));
+        ok = runCommand("nasm -f macho64 " + quote(asmPath) + " -o " + quote(objPath),
+                        "Assembler (nasm)", errorHandler, options)
+          && runCommand("arch -x86_64 gcc " + quote(objPath) + " -o " + quote(binPath),
+                        "Linker (gcc)", errorHandler, options);
     }
 
     if (!options.keepAsm) {
@@ -165,56 +204,103 @@ static bool compilePipeline(const std::filesystem::path &sourceFile,
         std::filesystem::remove(asmPath, ec);
     }
 
+    if (ok) produced = binPath;
+    return ok;
+}
+
+// Runs `build` with a fresh ErrorHandler, then prints its diagnostics once:
+// as text on stderr with a summary line, or as one JSON document on stdout.
+// In JSON mode everything else written to stdout (e.g. -v dumps) goes to
+// stderr, so stdout holds only the JSON.
+template <typename Build>
+static bool runBuild(const BuildOptions &options, Build &&build) {
+    ErrorHandler errorHandler;
+    std::filesystem::path produced;
+
+    std::streambuf *savedStdout = nullptr;
+    if (options.jsonDiagnostics) savedStdout = std::cout.rdbuf(std::cerr.rdbuf());
+    bool ok = build(errorHandler, produced) && !errorHandler.hasErrors();
+    if (savedStdout) std::cout.rdbuf(savedStdout);
+
+    if (options.jsonDiagnostics) {
+        std::cout << errorHandler.toJson(ok ? produced : std::filesystem::path{}) << std::flush;
+    } else {
+        errorHandler.outputWarnings();
+        errorHandler.outputErrors();
+        errorHandler.outputSummary();
+    }
     return ok;
 }
 
 bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &options) {
-    if (!std::filesystem::exists(projectDir / "build_config.json")) {
-        std::cout << "There is no build_config.json file in the current directory.\n";
-        return false;
-    }
+    return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
+        std::filesystem::path configPath = projectDir / "build_config.json";
+        if (!std::filesystem::exists(configPath)) {
+            errorHandler.reportError(
+                {"There is no build_config.json file in " + projectDir.string(), Position{}});
+            return false;
+        }
 
-    Project project{};
-    try {
-        json doc = json::parse(readFile(projectDir / "build_config.json"));
-        doc.get_to(project);
-    } catch (const json::exception &e) {
-        // Malformed JSON or a missing key used to crash the compiler.
-        std::cerr << "Error: invalid build_config.json: " << e.what() << '\n'
-                  << "Expected keys: Name, SourcePath, BuildPath, Architecture.\n";
-        return false;
-    }
+        Project project{};
+        std::string config = readFile(configPath);
+        try {
+            json doc = json::parse(config);
+            doc.get_to(project);
+        } catch (const json::parse_error &e) {
+            // Malformed JSON: point at the byte where parsing failed.
+            Error error{"Invalid build_config.json: " + std::string(e.what()),
+                        positionIn(configPath, config, e.byte > 0 ? e.byte - 1 : 0)};
+            errorHandler.reportError(error);
+            return false;
+        } catch (const json::exception &e) {
+            Error error{"Invalid build_config.json: " + std::string(e.what()), Position{}};
+            error.detail = "Expected keys: Name, SourcePath, BuildPath, Architecture.";
+            errorHandler.reportError(error);
+            return false;
+        }
 
-    Platform platform;
-    if (!parseArchitecture(project.architecture, platform)) {
-        std::cout << "Invalid architecture '" << project.architecture
-                  << "' specified in build config. Aborting.\n";
-        return false;
-    }
+        Platform platform;
+        if (!parseArchitecture(project.architecture, platform)) {
+            Error error{"Invalid architecture '" + project.architecture
+                            + "' in build_config.json",
+                        Position{}};
+            error.detail = "Supported: x86_64-intel-mac, x86_64-intel-win.";
+            size_t at = config.find("\"" + project.architecture + "\"");
+            if (at != std::string::npos) {
+                error.position = positionIn(configPath, config, at);
+                error.position.endIndex = (uint32_t)(at + project.architecture.size() + 2);
+            }
+            errorHandler.reportError(error);
+            return false;
+        }
 
-    std::filesystem::path sourceFile =
-        projectDir / project.srcPath / (project.name + ".frc");
-    std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
+        std::filesystem::path sourceFile =
+            projectDir / project.srcPath / (project.name + ".frc");
+        std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
 
-    return compilePipeline(sourceFile, outDir, platform, options);
+        return compilePipeline(sourceFile, outDir, platform, options, errorHandler, produced);
+    });
 }
 
 bool buildSingleFile(const std::filesystem::path &sourceFile,
                      const std::filesystem::path &outDir,
                      const BuildOptions &options) {
-    if (!std::filesystem::exists(sourceFile)) {
-        std::cout << "Source file does not exist: " << sourceFile << '\n';
-        return false;
-    }
+    return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
+        if (!std::filesystem::exists(sourceFile)) {
+            errorHandler.reportError(
+                {"Source file does not exist: " + sourceFile.string(), Position{}});
+            return false;
+        }
 
-    Platform platform;
-    parseArchitecture(defaultArchitecture(), platform);
+        Platform platform;
+        parseArchitecture(defaultArchitecture(), platform);
 
-    std::filesystem::path target = outDir.empty()
-        ? sourceFile.parent_path()
-        : outDir;
+        std::filesystem::path target = outDir.empty()
+            ? sourceFile.parent_path()
+            : outDir;
 
-    return compilePipeline(sourceFile, target, platform, options);
+        return compilePipeline(sourceFile, target, platform, options, errorHandler, produced);
+    });
 }
 
 } // namespace Fractal

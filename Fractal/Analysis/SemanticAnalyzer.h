@@ -22,6 +22,8 @@ namespace Fractal {
         bool isConst{ false };
         // An array parameter: the caller's array, passed as (pointer, size).
         bool isArrayParameter{ false };
+        // Where the name was defined, for "first defined here" notes.
+        Position position{};
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;

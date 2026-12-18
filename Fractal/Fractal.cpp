@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,9 @@ void printUsage() {
         << "  -v, --verbose                     Dump tokens, AST, IR, and asm\n"
         << "  --no-regalloc                     Keep every value in memory (debugging)\n"
         << "  --no-bounds-checks                Don't check array indexes at runtime\n"
+        << "  --diagnostics-format <text|json>  How errors and warnings are printed\n"
+        << "                                    (json: one document on stdout, for editors)\n"
+        << "  --json                            Same as --diagnostics-format json\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
         << "  -f <file>                         Compile a single .frc file\n"
@@ -75,6 +79,17 @@ int main(int argc, char **argv) {
     options.verbose = input.cmdOptionExists("-v") || input.cmdOptionExists("--verbose");
     options.registerAllocation = !input.cmdOptionExists("--no-regalloc");
     options.boundsChecks = !input.cmdOptionExists("--no-bounds-checks");
+    options.jsonDiagnostics = input.cmdOptionExists("--json");
+    if (input.cmdOptionExists("--diagnostics-format")) {
+        const std::string format = input.getCmdOption("--diagnostics-format");
+        if (format == "json") options.jsonDiagnostics = true;
+        else if (format == "text") options.jsonDiagnostics = false;
+        else {
+            std::cerr << "Unknown diagnostics format '" << format
+                      << "'. Use 'text' or 'json'.\n";
+            return EXIT_FAILURE;
+        }
+    }
 
     const std::string projectName = input.getCmdOption("create");
     if (!projectName.empty()) {

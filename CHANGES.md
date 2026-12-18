@@ -854,3 +854,70 @@ that compile without checks.
 1. Slices (`a[1..3]` as a `[T]`).
 2. Relational facts between variables (`i < j` with `j < a.size`), as in
    two-pointer loops like in-place reversal.
+
+# Machine-readable (JSON) diagnostics
+
+`--json` (or `--diagnostics-format json`) prints every error and warning as
+one JSON document on stdout, for editors and other tools. The format is
+documented in the README ("Machine-readable diagnostics").
+
+## What a diagnostic carries
+
+- `severity`, `message`.
+- `stage`: the pass that reported it (`lexer`, `parser`, `analyzer`,
+  `codegen`, `build`). `ErrorHandler::setStage` stamps it, so no reporting
+  site changed.
+- `file` (absolute), `range` with `line`/`column` (1-based) and `offset`
+  (0-based byte offset) for both `start` and `end` (exclusive), computed from
+  the file's text, so multi-line ranges and LSP conversions are exact.
+- `sourceLine`: the text of the line, so a tool needs no file access.
+- `notes`: related locations. New: "already defined" errors for functions,
+  globals, locals and parameters now point at the first definition (symbol
+  table entries remember where they were defined). Text output shows these
+  as `Note:` blocks too.
+- `detail`: extra text, e.g. a failed `nasm`/`gcc` run's output.
+- Top level: `version`, `success`, `errorCount`, `warningCount`, and
+  `output` (the executable's path on success).
+
+## Build-system errors are diagnostics now
+
+They used to be printed directly, partly on stdout, so tools could not see
+them. Now they go through the error handler like everything else:
+
+- Missing `build_config.json` or source file: `stage: "build"`, no location.
+- Malformed `build_config.json`: located at the byte where parsing failed
+  (in text mode, the config line is shown and underlined).
+- Unknown `Architecture`: underlines the value; `detail` lists valid values.
+- `nasm`/`gcc` failure: their output is captured and attached as `detail`
+  instead of being interleaved with the compiler's output. On success their
+  output (e.g. the harmless macOS `ld` warning) is passed through to stderr
+  in text mode and dropped in JSON mode.
+
+## Other behavior changes
+
+- Diagnostics are printed once, when the build finishes (previously warnings
+  on a successful build were printed before assembling). In JSON mode stdout
+  holds only the JSON document: `-v` dumps go to stderr.
+- JSON diagnostics are sorted by file and position; text output keeps its
+  order (warnings, then errors).
+- Build-system messages now go to stderr with the usual `Error:` prefix and
+  count towards the summary line.
+- An unknown `--diagnostics-format` value is rejected.
+
+## Tests
+
+8 tests in `Tests/test_diagnostics.cpp` (214 → 222): document shape and a
+range checked against the source text; line/column agreeing with offsets for
+lexer, parser and analyzer errors; stages; notes on all four kinds of
+duplicate; sort order; location-less errors (`null` file and range);
+`build_config.json` errors located in the config; a successful `-v` build
+whose stdout is still pure JSON and whose `output` exists. A failing
+assembler was checked by hand with a fake `nasm` on `PATH`.
+
+## Next steps
+
+1. Stable error codes (e.g. `"code": "E0103"`) so editors can attach quick
+   fixes and documentation per error.
+2. Fix-it suggestions (e.g. a missing `;` with its insertion point).
+3. More notes: e.g. "declared here" for a call with wrong arguments, or the
+   function signature for a bad `return`.

@@ -25,6 +25,9 @@ namespace Fractal {
         bool keepAsm{ true };    // keep <name>.asm in intermediate/
         bool registerAllocation{ true }; // false: every temp in a stack slot
         bool boundsChecks{ true };       // check array indexes at runtime
+        // Print every diagnostic as one JSON document on stdout instead of
+        // text on stderr (all other stdout output moves to stderr).
+        bool jsonDiagnostics{ false };
     };
 
     // Returns a default architecture string for the host machine.
