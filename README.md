@@ -88,6 +88,9 @@ Options:
   --json                 Same as --diagnostics-format json
   --check                Only report errors and warnings: write no files,
                          don't assemble or link (for editors)
+  --std / --no-std       Compile with / without the standard library
+                         (default: the project's "Std"; off for -f)
+  --std-path <dir>       Where the standard library is (also FRACTAL_STD_PATH)
 ```
 
 ### Diagnostics
@@ -221,7 +224,8 @@ file under `src/` (subfolders included) is part of the program too; see
     "Name":         "hello",
     "SourcePath":   "src",
     "BuildPath":    "build",
-    "Architecture": "x86_64-intel-mac"
+    "Architecture": "x86_64-intel-mac",
+    "Std":          true
 }
 ```
 
@@ -231,6 +235,7 @@ file under `src/` (subfolders included) is part of the program too; see
 | `SourcePath`   | Directory holding `.frc` sources, relative to project root. Every `.frc` file in it, subfolders included, is compiled. |
 | `BuildPath`    | Output directory for intermediate `.asm`/`.o` and binaries. |
 | `Architecture` | `x86_64-intel-win` or `x86_64-intel-mac`.                   |
+| `Std`          | Optional. `true`: compile with the [standard library](#standard-library). `Fractal create` sets it. |
 
 ---
 
@@ -614,6 +619,7 @@ expr;
 | Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
 | Null pointer   | `&null`                                     | full; converts to any pointer type |
+| `void *`       | `(null)`                                    | any pointer or `str` converts to it, and it to any pointer or `str`; `+ n` / `- n` move by bytes; can't be dereferenced |
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
@@ -803,12 +809,76 @@ source line (the bounds-check error handler) has no markers.
 
 ---
 
+## Standard library
+
+With `--std`, or `"Std": true` in `build_config.json` (new projects have it),
+two files are compiled with the program:
+
+- **[`std/c.frc`](std/c.frc)**: only an `<external>` section, declaring the C
+  functions a program commonly needs, once: `printf` / `fprintf` /
+  `snprintf` / `scanf` (with `...`), `puts`, `putchar`, `getchar`, files
+  (`fopen`, `fdopen`, `fgets`, `fputs`, `fread`, `fwrite`, ...), memory
+  (`malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memset`, ...), strings
+  (`strlen`, `strcmp`, `strcpy`, `strcat`, `strdup`, `strstr`, ...),
+  conversions (`atoi`, `atoll`, `strtoll`), `abs` / `llabs`, `rand` /
+  `srand`, `exit`, `getenv`, `system`, `time` and `ctype.h`.
+- **[`std/std.frc`](std/std.frc)**: Fractal code built on them.
+
+| Area | What `std.frc` has |
+|---|---|
+| Printing | `print`, `println`, `printInt`, `printlnInt`, `printBool`, `printlnBool`, `newline` |
+| Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
+| Integer math | `min`, `max`, `clamp`, `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime` |
+| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `prefix`, `split` (new strings: `free()` them) |
+| `StringBuilder` | `append`, `appendInt`, `appendChar`, `length`, `toStr`, `clear`, `release` |
+| `I64List` | a growable list of integers: `push`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` |
+| `StrList` | a growable list of strings: `push`, `get`, `size`, `indexOf`, `join`, `release` |
+| Input | `readLine(): Line`, where `enum Line { Text(str), End }` |
+| Random, time | `randomInt(low, high)`, `seedRandom()`, `now()` |
+| Arrays | `sumI32`, `sumI64`, `sortI32`, `sortI64` (any length: `[T]` parameters) |
+| C types | `class File { }`, C's `FILE`, used as `(File)` |
+
+```frc
+let words = split("one two three", " ");
+println(words.join(", "));          // one, two, three
+let total: I64List;
+total.push(3);
+total.push(4);
+printlnInt(total.sum());            // 7
+match readLine() { ... }
+```
+
+- A program contains only the library code it uses: library functions it
+  never reaches, C functions nothing calls and their strings are left out.
+  A hello world built with `--std` is the same size as one without it.
+- The library's names are taken: a program defining `println` gets
+  "Function 'println' is already defined" with a note pointing at the
+  library. Build without `--std` to use your own.
+- The library is found at `--std-path <dir>`, else `$FRACTAL_STD_PATH`, else
+  the `std/` folder of the source tree the compiler was built from.
+- Library files can only contain definitions (no top-level code).
+
+Two language features exist mostly for the library:
+
+- **`...`**: a C function in `<external>` can end its parameters with `...`
+  (`fn printf(format: str, ...): i32;`). Calls then take any number of
+  further numbers, bools and enums (as `i32`), pointers and strings, as in
+  C. Fractal functions can't use it.
+- **`(null)` is `void *`**: see the Expressions table. `malloc` returns one,
+  so `let p: (i64) = malloc(64);` and `let s: str = malloc(16);` work, and
+  `free` takes any pointer or string.
+
+---
+
 ## Repository layout
 
 ```
 Fractal-1/
 ├── CMakeLists.txt
 ├── CMakePresets.json
+├── std/                          # the standard library (--std)
+│   ├── c.frc                     # C functions, as <external> declarations
+│   └── std.frc                   # Fractal code built on them
 ├── Fractal/                      # compiler source
 │   ├── Fractal.cpp               # CLI entry point
 │   ├── Common.h, Utilities.*     # shared helpers

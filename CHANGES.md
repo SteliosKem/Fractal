@@ -1892,3 +1892,84 @@ enum's name.
 - **Tests: 364 → 365** (`Tests/test_symbols.cpp`): both layouts, both
   signatures, references to variants as `Color.Green`, as a bare name in a
   match arm and in `extract(...)`.
+
+---
+
+# Standard library
+
+Two files under `std/`, compiled with the program when `--std` is given or
+`build_config.json` has `"Std": true` (`Fractal create` sets it; existing
+projects and `-f` builds are unchanged unless they opt in):
+
+- **`std/c.frc`**: only an `<external>` section declaring about 75 C
+  functions once: printing and formatting (`printf`, `fprintf`, `snprintf`,
+  `scanf`, `puts`, …), files, memory, strings, conversions, `ctype.h`,
+  `rand`, `exit`, `getenv`, `system`, `time`. It uses `i64` for `long long`
+  and `size_t`, and the `llabs` / `atoll` / `strtoll` forms, so the
+  declarations are right on Windows too, where `long` is 32 bits.
+- **`std/std.frc`**: Fractal code built on those functions.
+  - printing (`println`, `printInt`, …);
+  - `panic` / `assert`;
+  - integer math (`min`, `max`, `clamp`, `sign`, `power`, `gcd`, `lcm`,
+    `isqrt`, `isPrime`);
+  - strings (`streq`, `startsWith`, `endsWith`, `contains`, `concat`,
+    `repeat`, `intToStr`, `parseInt`, `prefix`, `split`);
+  - `StringBuilder`, `I64List` (with quicksort) and `StrList`;
+  - `readLine(): Line` with `enum Line { Text(str), End }`;
+  - randomness and time;
+  - array sums and sorts;
+  - `class File { }` for C's `FILE`.
+
+## How it's built in
+
+- **Finding the files:** `--std-path <dir>`, else `$FRACTAL_STD_PATH`,
+  else the `std/` folder of the source tree (`FRACTAL_STD_DIR`, set by
+  CMake). A missing library is an error that says which file is missing.
+- **Library files** (`ProgramFile::isLibrary`) can only contain
+  definitions. Their definitions come first in the program, so a program
+  defining a name the library uses gets the error at its own definition,
+  with a note: "'println' is part of the standard library, defined here
+  (choose another name)".
+- **Only what's used:** a program contains only the library code it uses.
+  `IRBuilder::pruneUnused` keeps the program's own functions and every
+  library function reachable from them through calls. Library functions
+  are marked `FunctionDefinition::fromLibrary` → `IR::Function::library`.
+  It also drops C declarations nothing calls and string literals nothing
+  uses, and adds the runtime-error handlers (bounds, extract) only if
+  remaining code calls them. A hello world with `--std` contains `main`,
+  `println` and one `extern printf`: the same size as without the library.
+  String labels now come from a counter, since pruning removes entries.
+
+## Language additions it needed
+
+- **`...` in C functions:** `fn printf(format: str, ...): i32;`. Extra
+  arguments may be numbers, bools and enums (passed as `i32`), pointers
+  and strings; anything else is an error. Calls need at least the declared
+  arguments ("'printf' expects at least 1 argument, but got 0"). Only
+  `<external>` / `@external` functions can be variadic, and `...` must be
+  last. Implemented as `FunctionType::variadic`; the IR passes the extra
+  arguments like any others.
+- **`(null)` is `void *`:**
+  - any pointer or `str` converts to `(null)`, and `(null)` converts to any
+    pointer or `str`;
+  - `p + n`, `p - n` and `p - q` on `(null)` count bytes (GNU C's rule);
+  - dereferencing and indexing it stay errors.
+
+  Before this, `(null)` was only the type of `&null`, and nothing converted
+  to it.
+
+## Tests: 364 → 375
+
+- **`Tests/test_std.cpp` (9):**
+  - every library function's output, including a 300-character line read
+    through `readLine`;
+  - `panic` exits with 1;
+  - a hello world contains no unused library code, C functions or bounds
+    handler;
+  - a clash with a library name, and the same program without `--std`;
+  - library files with top-level code, and a missing library;
+  - a `"Std": true` project made by `Fractal create` builds;
+  - `...` with numbers, i64s, strings, bools and enums, and its three
+    errors;
+  - `(null)` conversions and byte arithmetic, end to end.
+- **Parser (1):** `...` parses and must be last.
