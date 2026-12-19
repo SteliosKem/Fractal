@@ -181,7 +181,7 @@ linking.
 | Field | Meaning |
 |---|---|
 | `definitions` | Every class, field, method, function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
-| `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields. |
+| `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
 Ranges use the same format as diagnostics' ranges.

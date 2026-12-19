@@ -1512,3 +1512,20 @@ project's files.
   signatures and layouts; references across files, through pointers, by
   name in methods and in object literals; types of names; symbols of the
   parts that analyze when there are errors; no `symbols` without the flag.
+
+---
+
+# Class names in types are references
+
+`--symbols` now also reports every class name written in a type —
+`let p: (Vec)`, `[Vec, 4]`, field, parameter and return types — as a
+reference to the class, so editors can find and rename them with the rest.
+
+- `UserDefinedType::position`: where the parser read the class name (empty
+  for types the compiler builds itself). `validateType` keeps it when it
+  resolves the class, and records the reference there.
+- "Unknown type 'X'" now points at the class name in the type rather than
+  at the variable, parameter or function it belongs to.
+- **Tests: 313 → 315** (`Tests/test_symbols.cpp`): class names in field,
+  pointer, array, parameter, return and local types; the unknown-type
+  position.

@@ -176,3 +176,36 @@ TEST_CASE("symbols: absent without --symbols") {
     std::cout.rdbuf(saved);
     CHECK(!json::parse(captured.str()).contains("symbols"));
 }
+
+TEST_CASE("symbols: class names in type annotations refer to the class") {
+    bool ok = false;
+    const char *source =
+        "<define>\n"                                              // 1
+        "class Vec { public x: i32; }\n"                          // 2
+        "class Box { public v: Vec; public next: (Box); }\n"      // 3
+        "fn make(a: [Vec, 2], p: (Vec)): Vec { return a[0]; }\n"  // 4
+        "<!define>\n"                                             // 5
+        "let vs: [Vec, 2];\n"                                     // 6
+        "let b: Box;\n"                                           // 7
+        "return make(vs, &vs[1]).x;\n";                           // 8
+    json doc = symbolsOf("annotations", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    CHECK(referenceAt(s, "app.frc", 3, 23) == "class Vec");  // a field's type
+    CHECK(referenceAt(s, "app.frc", 3, 42) == "class Box");  // inside a pointer, its own class
+    CHECK(referenceAt(s, "app.frc", 4, 13) == "class Vec");  // inside an array parameter
+    CHECK(referenceAt(s, "app.frc", 4, 26) == "class Vec");  // a pointer parameter
+    CHECK(referenceAt(s, "app.frc", 4, 33) == "class Vec");  // the return type
+    CHECK(referenceAt(s, "app.frc", 6, 10) == "class Vec");  // a local array
+    CHECK(referenceAt(s, "app.frc", 7, 8) == "class Box");
+}
+
+TEST_CASE("symbols: an unknown class in a type is reported where it is written") {
+    bool ok = true;
+    json doc = symbolsOf("unknown_type", {{"app.frc", "let p: (Nope) = &null;\nreturn 0;\n"}}, ok);
+    CHECK(!ok);
+    REQUIRE(doc["diagnostics"].size() == 1);
+    const json &d = doc["diagnostics"][0];
+    CHECK(d["message"] == "Unknown type 'Nope'");
+    CHECK(d["range"]["start"]["column"] == 9);
+}

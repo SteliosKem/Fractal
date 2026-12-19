@@ -198,12 +198,16 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
     case TypeInfo::UserDefined: {
         auto user = std::static_pointer_cast<const UserDefinedType>(type);
         if (user->layout) return true;
+        const Position& written = user->position.sourceFilePath.empty() ? pos : user->position;
         auto cls = m_userDefinedTypes.find(user->name);
         if (cls == m_userDefinedTypes.end()) {
-            m_errorHandler->reportError({"Unknown type '" + user->name + "'", pos});
+            m_errorHandler->reportError({"Unknown type '" + user->name + "'", written});
             return false;
         }
-        type = std::make_shared<UserDefinedType>(user->name, &cls->second->layout);
+        type = std::make_shared<UserDefinedType>(user->name, &cls->second->layout, user->position);
+        // The class name in a type annotation refers to the class (--symbols).
+        if (SymbolIndex* symbols = index())
+            symbols->refer(user->position, symbols->find("c:" + user->name));
         return true;
     }
     case TypeInfo::Pointer: {
