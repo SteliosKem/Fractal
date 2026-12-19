@@ -704,7 +704,7 @@ DefinitionPtr Parser::definitionClass() {
 
     consume(RIGHT_BRACE, "Expected '}'");
 
-    return std::make_unique<ClassDefinition>(nameToken->value, std::move(classMembers));
+    return std::make_unique<ClassDefinition>(*nameToken, std::move(classMembers));
 }
 
 bool Parser::parse(const TokenList& tokens) {

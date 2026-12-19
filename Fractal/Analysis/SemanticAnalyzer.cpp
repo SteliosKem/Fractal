@@ -139,8 +139,7 @@ bool SemanticAnalyzer::validateType(const TypePtr& type, const Position& pos) {
     switch (type->typeInfo()) {
     case TypeInfo::UserDefined: {
         const std::string& name = std::static_pointer_cast<const UserDefinedType>(type)->name;
-        if (std::find(m_userDefinedTypes.begin(), m_userDefinedTypes.end(), name)
-            == m_userDefinedTypes.end()) {
+        if (m_userDefinedTypes.find(name) == m_userDefinedTypes.end()) {
             m_errorHandler->reportError({"Unknown type '" + name + "'", pos});
             return false;
         }
@@ -164,19 +163,46 @@ bool SemanticAnalyzer::validateType(const TypePtr& type, const Position& pos) {
     }
 }
 
-void SemanticAnalyzer::declareTypes(Definition* d) {
-    if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
-        m_userDefinedTypes.push_back(c->className);
-    } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
-        declareTypes(dec->definition.get());
-    }
-}
-
 // A "'x' was first defined here" note, if `table` knows where `name` was defined.
 static std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) {
     auto it = table.find(name);
     if (it == table.end() || it->second.position.sourceFilePath.empty()) return {};
     return {{"'" + name + "' was first defined here", it->second.position}};
+}
+
+// Runs before declareFunctions() and before globals are declared, so it only
+// sees other classes; functions and globals check against classes themselves
+// (see classNameClash()).
+void SemanticAnalyzer::declareTypes(Definition* d) {
+    if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
+        auto previous = m_userDefinedTypes.find(c->className);
+        if (previous != m_userDefinedTypes.end()) {
+            std::vector<Note> notes;
+            if (!previous->second.sourceFilePath.empty())
+                notes.push_back({"'" + c->className + "' was first defined here", previous->second});
+            m_errorHandler->reportError({"Class '" + c->className + "' is already defined",
+                                         c->nameToken.position, notes});
+            m_ok = false;
+            return;
+        }
+        m_userDefinedTypes[c->className] = c->nameToken.position;
+    } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
+        declareTypes(dec->definition.get());
+    }
+}
+
+// Reports `what` 'name' sharing its name with a class. Types and values
+// share one namespace, so `fn Point` next to `class Point` is ambiguous.
+bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& nameToken) {
+    auto cls = m_userDefinedTypes.find(nameToken.value);
+    if (cls == m_userDefinedTypes.end()) return false;
+    std::vector<Note> notes;
+    if (!cls->second.sourceFilePath.empty())
+        notes.push_back({"Class '" + nameToken.value + "' is defined here", cls->second});
+    m_errorHandler->reportError({what + " '" + nameToken.value + "' has the same name as a class",
+                                 nameToken.position, notes});
+    m_ok = false;
+    return true;
 }
 
 void SemanticAnalyzer::declareFunctions(Definition* d) {
@@ -194,6 +220,7 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         m_ok = false;
         return;
     }
+    if (classNameClash("Function", f->nameToken)) return;
 
     if (!validateType(f->returnType, f->nameToken.position)) { m_ok = false; return; }
     if (isArrayType(f->returnType)) {
@@ -258,7 +285,11 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     // run reports one error per broken function instead of stopping at the
     // first. `failed` remembers whether anything went wrong.
     bool failed = false;
-    for (auto& definition : m_program->definitions) declareTypes(definition.get());
+    for (auto& definition : m_program->definitions) {
+        m_ok = true;
+        declareTypes(definition.get());
+        failed |= !m_ok;
+    }
     for (auto& definition : m_program->definitions) {
         m_ok = true;
         declareFunctions(definition.get());
@@ -1101,6 +1132,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_ok = false;
             return;
         }
+        if (classNameClash("Global variable", node.nameToken)) return;
         m_globalTable[node.nameToken.value] = SymbolEntry{
             node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position};
     } else {

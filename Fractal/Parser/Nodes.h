@@ -565,8 +565,8 @@ namespace Fractal {
 
 	class ClassDefinition : public Definition {
 	public:
-		ClassDefinition(const std::string& className, MemberList definitions)
-			: className{ className }, definitions{ std::move(definitions) } {}
+		ClassDefinition(const Token& nameToken, MemberList definitions)
+			: className{ nameToken.value }, nameToken{ nameToken }, definitions{ std::move(definitions) } {}
 		STMT_ACCEPT()
 		void print(uint8_t indent = 0) const override {
 			std::cout << "=>  " << "Class '" << className << "': {\n";
@@ -578,6 +578,7 @@ namespace Fractal {
 		}
 	public:
 		std::string className;
+		Token nameToken;
 		MemberList definitions;
 	};
 

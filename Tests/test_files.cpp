@@ -249,6 +249,30 @@ TEST_CASE("files: a name defined in two files points at both") {
     CHECK(fileOf((*d)["notes"][0]) == "app.frc");
 }
 
+TEST_CASE("files: a class defined in two files points at both") {
+    auto r = buildProject("errors_duplicate_class", {
+        {"app.frc", "<define>\nclass Point { public let x: i32; }\n<!define>\nreturn 0;\n"},
+        {"shapes.frc", "<define>\nclass Point { public let y: i32; }\n<!define>\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "Class 'Point' is already defined");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "shapes.frc");
+    REQUIRE((*d)["notes"].size() == 1);
+    CHECK(fileOf((*d)["notes"][0]) == "app.frc");
+}
+
+TEST_CASE("files: a file named like a class clashes with it") {
+    auto r = buildProject("errors_file_class", {
+        {"app.frc", "<define>\nclass shape { public let x: i32; }\n<!define>\nreturn 0;\n"},
+        {"shape.frc", "let y = 2;\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "Function 'shape' has the same name as a class");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf((*d)["notes"][0]) == "app.frc");
+}
+
 TEST_CASE("files: a program without code to run") {
     auto r = buildProject("errors_no_main", {
         {"app.frc", "<define>\nfn f(): i32 { return 1; }\n<!define>\n"},

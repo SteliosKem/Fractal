@@ -334,6 +334,54 @@ TEST_CASE("analyzer: top-level code and fn main cannot both exist") {
     CHECK_EQ(error.notes[0].position.line, (uint32_t)1);
 }
 
+TEST_CASE("analyzer: a class defined twice is an error pointing at the first") {
+    auto r = analyze("<define>\nclass A { public let x: i32; }\nclass A { public let y: i32; }\n<!define>\nreturn 0;",
+                     "dup_class");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message == "Class 'A' is already defined");
+    CHECK_EQ(error.position.line, (uint32_t)3);
+    REQUIRE(error.notes.size() == 1);
+    CHECK_EQ(error.notes[0].position.line, (uint32_t)2);
+}
+
+TEST_CASE("analyzer: a function cannot share its name with a class, in either order") {
+    for (const char *src : {
+             "<define>\nclass A { public let x: i32; }\nfn A(): i32 { return 1; }\n<!define>\nreturn 0;",
+             "<define>\nfn A(): i32 { return 1; }\nclass A { public let x: i32; }\n<!define>\nreturn 0;"}) {
+        auto r = analyze(src, "class_fn_clash");
+        CHECK(!r->analyzeOk);
+        REQUIRE(r->eh.errorCount() == 1);
+        const auto &error = r->eh.errors()[0];
+        CHECK(error.message == "Function 'A' has the same name as a class");
+        REQUIRE(error.notes.size() == 1);
+        CHECK(error.notes[0].message == "Class 'A' is defined here");
+    }
+}
+
+TEST_CASE("analyzer: an external function cannot share its name with a class") {
+    auto r = analyze("<define>\nclass puts { public let x: i32; }\n<!define>\n"
+                     "<external>\nfn puts(s: str): i32;\n<!external>\nreturn 0;",
+                     "class_external_clash");
+    CHECK(!r->analyzeOk);
+    CHECK(r->eh.errors()[0].message == "Function 'puts' has the same name as a class");
+}
+
+TEST_CASE("analyzer: a global variable cannot share its name with a class") {
+    auto r = analyze("<define>\nconst A: i32 = 1;\nclass A { public let x: i32; }\n<!define>\nreturn 0;",
+                     "class_global_clash");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    CHECK(r->eh.errors()[0].message == "Global variable 'A' has the same name as a class");
+}
+
+TEST_CASE("analyzer: distinct class names are accepted") {
+    auto r = analyze("<define>\nclass A { public let x: i32; }\nclass B { public let x: (A); }\n<!define>\nreturn 0;",
+                     "distinct_classes");
+    CHECK(r->analyzeOk);
+}
+
 TEST_CASE("analyzer: the main file cannot have expects") {
     auto r = analyze("expects(a: i32); return a;", "main_expects");
     CHECK(!r->analyzeOk);

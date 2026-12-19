@@ -1055,3 +1055,30 @@ Markers now name it: `; line 12 lib/math.frc`.
 now expect the file name; every marker of a single file names that file; a
 three-file project (one in a subfolder) marks each function with its own
 file and lines (`lib/math.frc`, `square.frc`, `app.frc`).
+
+---
+
+# Duplicate class names
+
+Class names were never checked: two `class A` definitions, or `class A` next
+to `fn A`, compiled without a word. Struct layouts would have made that a
+real ambiguity, so it is now an error.
+
+- **Two classes with the same name**, in one file or across files:
+  "Class 'A' is already defined", with a note pointing at the first one.
+- **A class and a function or global variable with the same name**, in
+  either order: "Function 'A' has the same name as a class" (or "Global
+  variable …"), with a note pointing at the class. This covers `@external`
+  functions and file functions, so a file `shape.frc` can't coexist with
+  `class shape`. Local variables and parameters may still reuse a class name.
+- **How:** `ClassDefinition` keeps its name token (`nameToken`), so errors
+  point at the name. `m_userDefinedTypes` is now a map from class name to
+  where it is defined. `declareTypes` reports duplicates; it runs before
+  functions and globals are declared, so those check against classes
+  themselves via `classNameClash()`. The `declareTypes` loop now takes part
+  in error recovery like the other passes.
+
+**Tests: 255 → 262**: five analyzer tests (duplicate class, function/class
+in both orders, external function, global variable, distinct names still
+accepted) and two project tests (a class defined in two files, a file named
+like a class).
