@@ -342,7 +342,7 @@ let n: i32 = square(7);     // 49
 | `i64`         | 64-bit signed integer            | full           |
 | `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
 | `f32` / `f64` | floating-point                   | parsed         |
-| `bool`        | boolean                          | parsed (treated as i32) |
+| `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
@@ -506,12 +506,14 @@ expr;
 
 | Category       | Operators                                   | Status |
 | -------------- | ------------------------------------------- | ------ |
-| Arithmetic     | `+`  `-`  `*`  `/`                          | full (integers) |
+| Arithmetic     | `+`  `-`  `*`  `/`  `%`                     | full (integers); `%` has the sign of the left side, like C |
+| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign; a shift has its left side's type |
 | Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
-| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `i32` 0/1 |
-| Logical        | `and`  `or`  `!`                            | full; any non-zero value is true |
+| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `bool` |
+| Logical        | `and`  `or`  `!`                            | full; short-circuit; result is `bool`; any non-zero number or pointer is true |
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
+| Compound assignment | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | full; the target is evaluated once; `p += n` moves a pointer |
 | Array size     | `a.size`                                    | full; `i64`, read-only |
 | Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
@@ -519,12 +521,18 @@ expr;
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
-| Literals       | `42`  `"string"`                            | full; integers beyond 32 bits are `i64` |
+| Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
 | Literals       | `3.14`  `'c'`                               | parsed |
 | Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
 
-Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
-`true` / `false`.
+**Booleans:** `true`, `false`, comparisons and `and` / `or` / `!` are
+`bool`. Like C, a bool is 0 or 1 when used as a number (`true + 1` is 2; two
+bools keep `==` `!=` `&` `|` `^` as bools), and a number or pointer converts
+to `bool` wherever one is expected (`let b: bool = n;` is `n != 0`). Conditions
+take a bool, a number or a pointer.
+
+Constant expressions (global initializers, field initial values) can use
+every operator on literals: `const FLAGS: i32 = 1 << 4 | 3;`.
 
 ### Semantic rules
 
@@ -568,8 +576,10 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
 - After a syntax error the parser skips to the next statement and continues,
   so one compile reports several independent errors.
 
-Operator precedence (highest first): member access → unary → `* /` → `+ -` →
-relational → equality → `and` → `or` → assignment.
+Operator precedence (highest first): member access → unary → `* / %` →
+`+ -` → `<< >>` → `&` → `^` → `|` → relational → equality → `and` → `or` →
+assignment. Unlike C, the bitwise operators bind tighter than comparisons:
+`x & 1 == 0` is `(x & 1) == 0`.
 
 ---
 

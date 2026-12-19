@@ -1529,3 +1529,90 @@ reference to the class, so editors can find and rename them with the rest.
 - **Tests: 313 → 315** (`Tests/test_symbols.cpp`): class names in field,
   pointer, array, parameter, return and local types; the unknown-type
   position.
+
+---
+
+# Booleans, `%`, bitwise operators, shifts, compound assignment
+
+## Booleans
+
+- `bool` is now its own type (it used to be another name for `i32`), with
+  the literals `true` and `false`. Comparisons, `and`, `or`, `!` and
+  object `==` produce `bool` (they used to produce `i32`).
+- Like C, a bool is 0 or 1 as a number: `true + 1` is 2, `(a < b) + w` is
+  an `i64`. Two bools keep `==` `!=` `&` `|` `^` as bools. A number or
+  pointer converts to `bool` wherever one is expected (`let b: bool = n;`
+  means `n != 0`, folded for constants), and bools convert to integers
+  (`return a < b;` in an `i32` function still works). Conditions take a
+  bool, a number or a pointer.
+- A bool is 4 bytes, like `i32`.
+
+## `%`, `&`, `|`, `^`, `<<`, `>>`
+
+- On integers, with the usual widening. `%` has the sign of its left side
+  (C's rule). `>>` is arithmetic (keeps the sign). A shift's result has its
+  left side's type, and the count is converted to it.
+- **Precedence** (highest first): `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`,
+  comparisons, `== !=`, `and`, `or`. Unlike C, the bitwise operators bind
+  tighter than comparisons, so `x & 1 == 0` means `(x & 1) == 0`.
+- **Constants:** global initializers and field initial values can now use
+  every operator on literals (`const FLAGS: i32 = 1 << 4 | 3;`). Division by
+  zero is not a constant. Constant casts to `i32` now wrap like the code
+  would, and casts to `bool` normalize to 0 / 1.
+
+## Compound assignment
+
+`+= -= *= /= %= &= |= ^= <<= >>=`. The target is evaluated once:
+`a[f()] += 1` calls `f` once. Pointers move with `p += n` / `p -= n`. The
+result must fit the target ("Cannot use '-=' on '(i32)': the result is
+'i64'"). `const` targets, `.size` and method-call results can't be assigned.
+
+**How:** the analyzer rewrites `x op= y` as `x = <current> op y`, where
+`<current>` is a new `CompoundValue` node standing for x's current value.
+The right side is then checked by the normal binary-operator rules,
+including pointer scaling and conversions. The IR builder evaluates the
+target once:
+- a variable or a local's stack slot is updated in place;
+- anything else is loaded from its address, combined, and stored back.
+
+The bounds-check pass reads `CompoundValue` as its target, so loops
+counting with `i += 1` still lose their checks.
+
+## Back end
+
+- **New IR operations:** `Mod`, `BitAnd`, `BitOr`, `BitXor`, `ShiftLeft`,
+  `ShiftRight`.
+- `%` uses `idiv` like `/` and takes the remainder from `rdx`.
+- `and`/`or`/`xor` are validated like `add` (32-bit immediates, one memory
+  operand).
+- **Shifts:** a constant count is an immediate. A variable count must be in
+  `cl`, but `rcx` may hold an allocated value, so the shift is done in `r10`
+  while `rcx` is parked in `r11` (both are scratch registers), then
+  restored.
+- **Lexer:** new tokens `|`, `<<`, `>>`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+  `<` and `>` are lexed in one place, covering all four forms of each.
+
+## Tests: 315 → 331
+
+- **Lexer (2):** the new tokens, including `<<<`; `true` and `false`.
+- **Parser (4):** bitwise above comparisons; the full precedence chain;
+  `%` with `*`; `true` and compound-assignment nodes.
+- **Analyzer (5):**
+  - bool results;
+  - bools as numbers and conversions;
+  - types of the bitwise operators and `%`, with errors on pointers and
+    strings;
+  - compound assignment (allowed forms, plus six errors);
+  - constant folding of globals (division by zero isn't a constant).
+- **IR (4):**
+  - a compound assignment to a variable is updated in place;
+  - through an address, the address is computed once;
+  - an integer becomes a bool by comparing it with zero;
+  - loops counting with `i += 1` lose their bounds checks.
+- **End to end (1):** `Tests/programs/operators.frc`, with and without
+  register allocation. It includes a variable shift count with live values
+  in `rcx`, and `popcount` written with `&=` and `>>=`.
+
+All existing tests pass unchanged. Comparisons now produce `bool`, but the
+programs that used them as numbers keep working through the bool-to-integer
+conversion.

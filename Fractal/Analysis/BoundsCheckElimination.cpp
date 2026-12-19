@@ -17,9 +17,14 @@ namespace {
 
 // -- Expression helpers -------------------------------------------------------
 
+// Also sees through a compound assignment's CompoundValue to its target, so
+// `i += 1` reads like `i = i + 1`.
 Expression* stripCasts(Expression* e) {
-    while (auto* cast = dynamic_cast<CastExpression*>(e)) e = cast->expr.get();
-    return e;
+    while (true) {
+        if (auto* cast = dynamic_cast<CastExpression*>(e)) e = cast->expr.get();
+        else if (auto* current = dynamic_cast<CompoundValue*>(e)) e = current->target;
+        else return e;
+    }
 }
 
 // An integer constant, including a negated one (`-1` parses as -(1)).

@@ -372,3 +372,60 @@ TEST_CASE("parser: a name before a block is not an object literal") {
     CHECK(!r.ok);
     CHECK(r.errors[0].message.find("object") == std::string::npos);
 }
+
+// -- Operators ----------------------------------------------------------------
+
+namespace {
+// The binary operation at the top of `let x = <expr>;`.
+Fractal::BinaryOperation *topBinary(ParseResult &r) {
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    return let ? dynamic_cast<Fractal::BinaryOperation *>(let->initializer.get()) : nullptr;
+}
+} // namespace
+
+TEST_CASE("parser: bitwise operators bind tighter than comparisons") {
+    auto r = parse("let x = a & 1 == 0;", "prec_and_eq");
+    REQUIRE(r.ok);
+    auto *top = topBinary(r);
+    REQUIRE(top != nullptr);
+    CHECK_EQ((int)top->operatorToken.type, (int)Fractal::EQUAL_EQUAL); // (a & 1) == 0
+}
+
+TEST_CASE("parser: precedence of | ^ & << + *") {
+    // a | b ^ c & d << e + f * g  ==  a | (b ^ (c & (d << (e + (f * g)))))
+    auto r = parse("let x = a | b ^ c & d << e + f * g;", "prec_chain");
+    REQUIRE(r.ok);
+    auto *op = topBinary(r);
+    const Fractal::TokenType order[] = {Fractal::PIPE, Fractal::CAP, Fractal::AMPERSAND,
+                                        Fractal::LESS_LESS, Fractal::PLUS, Fractal::STAR};
+    for (auto expected : order) {
+        REQUIRE(op != nullptr);
+        CHECK_EQ((int)op->operatorToken.type, (int)expected);
+        op = dynamic_cast<Fractal::BinaryOperation *>(op->right.get());
+    }
+}
+
+TEST_CASE("parser: % binds like * and /") {
+    auto r = parse("let x = a + b % c;", "prec_mod");
+    REQUIRE(r.ok);
+    auto *top = topBinary(r);
+    REQUIRE(top != nullptr);
+    CHECK_EQ((int)top->operatorToken.type, (int)Fractal::PLUS);
+}
+
+TEST_CASE("parser: true, false and compound assignment") {
+    auto r = parse("let b = true; x <<= 2; a[i] %= 3;", "bool_compound");
+    REQUIRE(r.ok);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *literal = dynamic_cast<Fractal::IntegerLiteral *>(let->initializer.get());
+    REQUIRE(literal != nullptr);
+    CHECK(literal->isBoolean);
+    CHECK_EQ(literal->value, (int64_t)1);
+    auto *statement = dynamic_cast<Fractal::ExpressionStatement *>(r.program.statements[1].get());
+    REQUIRE(statement != nullptr);
+    auto *assign = dynamic_cast<Fractal::Assignment *>(statement->expression.get());
+    REQUIRE(assign != nullptr);
+    CHECK(assign->isCompound());
+    CHECK_EQ((int)assign->operatorToken.type, (int)Fractal::LESS_LESS_EQUAL);
+}

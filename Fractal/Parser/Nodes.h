@@ -73,6 +73,19 @@ namespace Fractal {
 		int64_t value;
 		Size size{Size::DWord};
 		Position position;
+		bool isBoolean{ false }; // `true` / `false`
+	};
+
+	// The current value of a compound assignment's target: `x += 1` is
+	// analyzed as `x = <current value of x> + 1`, so the target is evaluated
+	// once. `target` is the assignment's left side (not owned).
+	class CompoundValue : public Expression {
+	public:
+		explicit CompoundValue(Expression* target) : target{ target } {}
+		EXPR_ACCEPT()
+		void print() const override { std::cout << "<current>"; }
+	public:
+		Expression* target;
 	};
 
 	class NullPointer : public Expression {
@@ -243,6 +256,9 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+		// `x op= y` (operatorToken is `op=`): after analysis, `right` computes
+		// the new value from a CompoundValue standing for the old one.
+		bool isCompound() const { return operatorToken.type != EQUAL; }
 	};
 
 	class MemberAccess : public Expression {

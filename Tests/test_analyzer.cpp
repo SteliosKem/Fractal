@@ -2,6 +2,7 @@
 // Unit tests for Fractal::SemanticAnalyzer. Each test lexes + parses a small
 // source and runs semantic analysis, then asserts on the error/warning state.
 
+#include <map>
 #include "test_framework.h"
 
 #include "Analysis/SemanticAnalyzer.h"
@@ -1007,4 +1008,91 @@ TEST_CASE("analyzer: objects compare with == and != only, same class only") {
     CHECK(firstError(*analyze(classes + "return a < b;", "object_less")) == "Cannot use '<' between 'V' and 'V'");
     CHECK(firstError(*analyze(classes + "return a == w;", "object_other_class")) == "Cannot use '==' between 'V' and 'W'");
     CHECK(firstError(*analyze(classes + "return a + b;", "object_plus")) == "Cannot use '+' between 'V' and 'V'");
+}
+
+// -- Booleans, bitwise operators, %, compound assignment ---------------------
+
+namespace {
+// The type of `let x = <expr>;`, the first statement of the main file.
+std::string typeOf(const std::string &expr, const std::string &name) {
+    auto r = analyze("let a: i32 = 1; let w: i64 = 2; let p: (i32) = &a; let x = " + expr + "; return 0;", name);
+    if (!r->analyzeOk) return "error: " + firstError(*r);
+    for (const auto &definition : r->program.definitions)
+        if (auto *main = dynamic_cast<Fractal::FunctionDefinition *>(definition.get())) {
+            auto *body = dynamic_cast<Fractal::CompoundStatement *>(main->functionBody.get());
+            if (!body) continue;
+            for (auto &statement : body->statements)
+                if (auto *let = dynamic_cast<Fractal::VariableDefinition *>(statement.get());
+                    let && let->nameToken.value.rfind("x", 0) == 0)
+                    return let->variableType->typeName();
+        }
+    return "?";
+}
+} // namespace
+
+TEST_CASE("analyzer: comparisons and logic produce bool") {
+    CHECK(typeOf("true", "bool_literal") == "bool");
+    CHECK(typeOf("a < 2", "bool_compare") == "bool");
+    CHECK(typeOf("p == &null", "bool_pointer_compare") == "bool");
+    CHECK(typeOf("a < 2 and w > 1", "bool_and") == "bool");
+    CHECK(typeOf("!a", "bool_not") == "bool");
+    CHECK(typeOf("true & false", "bool_and_bits") == "bool");
+    CHECK(typeOf("true != (a > 0)", "bool_equal") == "bool");
+}
+
+TEST_CASE("analyzer: bools are 0 and 1 as integers") {
+    CHECK(typeOf("true + 1", "bool_plus") == "i32");
+    CHECK(typeOf("(a < 2) + w", "bool_plus_i64") == "i64");
+    CHECK(typeOf("-true", "bool_negate") == "i32");
+    CHECK(typeOf("true < false", "bool_less") == "bool");
+    CHECK(typeOf("true & 1", "bool_and_int") == "i32");
+    // Integers and pointers convert to bool (true when not zero).
+    CHECK(analyze("let b: bool = 5; let c: bool = &null; let n: i64 = b; return b;", "bool_convert")->analyzeOk);
+    CHECK(analyze("<define>\nfn f(b: bool): i32 { if b => return 1; return 0; }\n<!define>\nreturn f(3 > 2) + f(7);",
+                  "bool_param")->analyzeOk);
+}
+
+TEST_CASE("analyzer: bitwise operators, shifts and % work on integers") {
+    CHECK(typeOf("a & w", "bits_widen") == "i64");
+    CHECK(typeOf("a | 3", "bits_or") == "i32");
+    CHECK(typeOf("w % a", "mod_widen") == "i64");
+    CHECK(typeOf("a << w", "shift_left_type") == "i32"); // the left side's type
+    CHECK(typeOf("w >> a", "shift_right_type") == "i64");
+    CHECK(typeOf("p % 2", "mod_pointer").rfind("error: ", 0) == 0);
+    CHECK(typeOf("p & 1", "and_pointer").rfind("error: ", 0) == 0);
+    CHECK(typeOf("\"s\" | 1", "or_string") == "error: Cannot use '|' between 'str' and 'i32'");
+}
+
+TEST_CASE("analyzer: compound assignment") {
+    CHECK(analyze("let a: i32 = 1; a += 2; a <<= 1; a %= 3; let w: i64 = 9; a += w; let p: (i32) = &a; p += 1; p -= 1;"
+                  " let b = true; b &= a > 0; b |= false; return a;", "compound_ok")->analyzeOk);
+    CHECK(firstError(*analyze("let p: (i32) = &null; p *= 2; return 0;", "compound_pointer_mul"))
+          .find("Invalid pointer arithmetic") != std::string::npos);
+    CHECK(firstError(*analyze("let s: str = \"s\"; s += 1; return 0;", "compound_string"))
+          == "Cannot use '+' between 'str' and 'i32'");
+    CHECK(firstError(*analyze("<define>\nconst K: i32 = 1;\n<!define>\nK += 1; return 0;", "compound_const"))
+          == "Cannot assign to constant 'K'");
+    CHECK(firstError(*analyze("let a: [i32, 2]; a.size += 1; return 0;", "compound_size"))
+          == "An array's size cannot be assigned");
+    CHECK(firstError(*analyze("<define>\nclass V { public x: i32; }\n<!define>\nlet v: V; v += 1; return 0;",
+                              "compound_object"))
+          == "Cannot use '+' between 'V' and 'i32'");
+    CHECK(firstError(*analyze("let p: (i32) = &null; let q: (i32) = &null; p -= q; return 0;", "compound_pointer_diff"))
+          == "Cannot use '-=' on '(i32)': the result is 'i64'");
+}
+
+TEST_CASE("analyzer: global constants fold operators") {
+    auto r = analyze("<define>\nconst A: i32 = 1 << 4 | 3;\nconst B: bool = (6 & 4) != 0;\nconst C: i64 = -17 % 5;\n"
+                     "const D: bool = 2;\n<!define>\nreturn 0;", "fold_globals");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)19);
+    CHECK_EQ(values["B"], (int64_t)1);
+    CHECK_EQ(values["C"], (int64_t)-2);
+    CHECK_EQ(values["D"], (int64_t)1); // normalized to true
+    CHECK(firstError(*analyze("<define>\nconst Z: i32 = 1 / 0;\n<!define>\nreturn 0;", "fold_div_zero"))
+          .find("must be initialized with an integer constant") != std::string::npos);
 }

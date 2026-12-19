@@ -63,6 +63,12 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::Sub:           return dst() + v(in.a) + " - " + v(in.b);
     case Op::Mul:           return dst() + v(in.a) + " * " + v(in.b);
     case Op::Div:           return dst() + v(in.a) + " / " + v(in.b);
+    case Op::Mod:           return dst() + v(in.a) + " % " + v(in.b);
+    case Op::BitAnd:        return dst() + v(in.a) + " & " + v(in.b);
+    case Op::BitOr:         return dst() + v(in.a) + " | " + v(in.b);
+    case Op::BitXor:        return dst() + v(in.a) + " ^ " + v(in.b);
+    case Op::ShiftLeft:     return dst() + v(in.a) + " << " + v(in.b);
+    case Op::ShiftRight:    return dst() + v(in.a) + " >> " + v(in.b);
     case Op::Compare:       return dst() + v(in.a) + " " + condName(in.cond) + " " + v(in.b);
     case Op::Jump:          return "goto " + in.label;
     case Op::JumpIfZero:    return "if " + v(in.a) + " == 0 goto " + in.label;

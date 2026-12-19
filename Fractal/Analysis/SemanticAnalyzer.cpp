@@ -48,6 +48,7 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<NullPointer*>(e)) return n->position;
     if (auto* n = dynamic_cast<ArrayList*>(e)) return n->position;
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) return n->classToken.position;
+    if (auto* n = dynamic_cast<CompoundValue*>(e)) return exprPosition(n->target);
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
@@ -61,15 +62,53 @@ static Position exprPosition(Expression* e) {
 }
 
 // Folds the constant expressions allowed as global initializers: integer
-// literals, `&null`, unary minus / bitwise not, and analyzer-inserted casts.
+// and bool literals, `&null`, unary and binary operators on constants (no
+// division by zero), and analyzer-inserted casts.
 static bool evalConstant(Expression* e, int64_t& out) {
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
     if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
-    if (auto* n = dynamic_cast<CastExpression*>(e)) return evalConstant(n->expr.get(), out);
+    if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (!evalConstant(n->expr.get(), out)) return false;
+        if (isBoolType(n->target)) out = out != 0;
+        else if (typeSize(n->target) == Size::DWord && !isPointerType(n->target)) out = (int32_t)out;
+        return true;
+    }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
         if (!evalConstant(n->expression.get(), out)) return false;
         if (n->operatorToken.type == MINUS) { out = -out; return true; }
         if (n->operatorToken.type == TILDE) { out = ~out; return true; }
+        if (n->operatorToken.type == BANG) { out = out == 0; return true; }
+        return false;
+    }
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
+        int64_t a = 0, b = 0;
+        if (n->leftScale != 1 || n->rightScale != 1 || n->resultDivisor != 1) return false; // pointers
+        if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
+        bool wide = typeSize(n->expressionType) == Size::QWord;
+        int bits = wide ? 64 : 32;
+        switch (n->operatorToken.type) {
+        case PLUS: out = (int64_t)((uint64_t)a + (uint64_t)b); break;
+        case MINUS: out = (int64_t)((uint64_t)a - (uint64_t)b); break;
+        case STAR: out = (int64_t)((uint64_t)a * (uint64_t)b); break;
+        case SLASH: if (b == 0) return false; out = a / b; break;
+        case PERCENT: if (b == 0) return false; out = a % b; break;
+        case AMPERSAND: out = a & b; break;
+        case PIPE: out = a | b; break;
+        case CAP: out = a ^ b; break;
+        case LESS_LESS: out = (int64_t)((uint64_t)a << (b & (bits - 1))); break;
+        case GREATER_GREATER: out = a >> (b & (bits - 1)); break;
+        case LESS: out = a < b; break;
+        case LESS_EQUAL: out = a <= b; break;
+        case GREATER: out = a > b; break;
+        case GREATER_EQUAL: out = a >= b; break;
+        case EQUAL_EQUAL: out = a == b; break;
+        case BANG_EQUAL: out = a != b; break;
+        case AND: out = a && b; break;
+        case OR: out = a || b; break;
+        default: return false;
+        }
+        if (!wide) out = (int32_t)out;
+        return true;
     }
     return false;
 }
@@ -647,6 +686,10 @@ void SemanticAnalyzer::analyzeDef(DefinitionPtr& d) {
 // -- Expressions: leaves -----------------------------------------------------
 
 void SemanticAnalyzer::visit(IntegerLiteral& node) {
+    if (node.isBoolean) {
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
     // Literals that do not fit in 32 bits are typed i64.
     bool fits32 = node.value >= INT32_MIN && node.value <= INT32_MAX;
     node.expressionType = fundamental(fits32 ? BasicType::I32 : BasicType::I64);
@@ -751,27 +794,47 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     // `and` / `or` test each side for truthiness independently.
     if (op == AND || op == OR) {
         if (!isScalarType(l) || !isScalarType(r)) return fail();
-        node.expressionType = fundamental(BasicType::I32);
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
-    if (isPointerType(l) || isPointerType(r)) {
+    // Two bools: `== != & | ^` keep them bools. Anything else works on their
+    // values as integers (0 and 1), like C.
+    if (isBoolType(l) && isBoolType(r)
+        && (op == EQUAL_EQUAL || op == BANG_EQUAL || op == AMPERSAND || op == PIPE || op == CAP)) {
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
+    if (isBoolType(l)) cast(&node.left, fundamental(BasicType::I32));
+    if (isBoolType(r)) cast(&node.right, fundamental(BasicType::I32));
+    const TypePtr& lt = node.left->expressionType;
+    const TypePtr& rt = node.right->expressionType;
+
+    if (isPointerType(lt) || isPointerType(rt)) {
         analyzePointerOperation(node);
         return;
     }
 
     // Objects compare field by field with `==` / `!=`.
-    if (isStructType(l) || isStructType(r)) {
-        if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(l, r)) return fail();
-        node.expressionType = fundamental(BasicType::I32);
+    if (isStructType(lt) || isStructType(rt)) {
+        if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(lt, rt)) return fail();
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
     // Everything else operates on numbers only.
-    if (!(bool)isNumType(l) || !(bool)isNumType(r) || !handleTypeConversion(&node.left, &node.right))
-        return fail();
+    if (!(bool)isNumType(lt) || !(bool)isNumType(rt)) return fail();
 
-    node.expressionType = isComparison(op) ? fundamental(BasicType::I32)
+    // A shift has the type of its left side; the count converts to it.
+    if (op == LESS_LESS || op == GREATER_GREATER) {
+        TypePtr type = lt;
+        if (!sameType(rt, type)) cast(&node.right, type);
+        node.expressionType = type;
+        return;
+    }
+
+    if (!handleTypeConversion(&node.left, &node.right)) return fail();
+    node.expressionType = isComparison(op) ? fundamental(BasicType::Bool)
                                            : node.left->expressionType;
 }
 
@@ -794,7 +857,7 @@ void SemanticAnalyzer::analyzePointerOperation(BinaryOperation& node) {
     if (isComparison(op)) {
         if (!lp || !rp || !getCommonPointerType(l, r))
             return fail("Cannot compare '" + l->typeName() + "' with '" + r->typeName() + "'");
-        node.expressionType = fundamental(BasicType::I32);
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
@@ -827,11 +890,13 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
     analyze(node.expression);
     if (!m_ok) return;
 
+    if (node.operatorToken.type != BANG && isBoolType(node.expression->expressionType))
+        cast(&node.expression, fundamental(BasicType::I32)); // `-b`, `~b`: as an integer
     const TypePtr& t = node.expression->expressionType;
     if (node.operatorToken.type == BANG) {
-        // Logical not: any number or pointer, result is 0 or 1.
+        // Logical not: a bool, number or pointer; the result is a bool.
         if (isScalarType(t)) {
-            node.expressionType = fundamental(BasicType::I32);
+            node.expressionType = fundamental(BasicType::Bool);
             return;
         }
     } else if ((bool)isNumType(t)) {
@@ -1000,6 +1065,10 @@ void SemanticAnalyzer::visit(Assignment& node) {
 
     analyze(node.left);
     if (!m_ok) return;
+    if (node.isCompound()) {
+        analyzeCompoundAssignment(node);
+        return;
+    }
     // `a = [1, 2, 3]`: an array literal assigned to a whole array.
     if (auto* literal = dynamic_cast<ArrayList*>(node.right.get())) {
         if (!isArrayType(node.left->expressionType)) {
@@ -1200,6 +1269,65 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
             symbols->refer(given.name.position, symbols->find("f:" + layout.name + "." + name));
     }
     node.expressionType = std::make_shared<UserDefinedType>(layout.name, &layout);
+}
+
+// The binary operator of a compound assignment: `+=` -> `+`.
+static TokenType compoundOperator(TokenType t) {
+    switch (t) {
+    case PLUS_EQUAL: return PLUS;
+    case MINUS_EQUAL: return MINUS;
+    case STAR_EQUAL: return STAR;
+    case SLASH_EQUAL: return SLASH;
+    case PERCENT_EQUAL: return PERCENT;
+    case AMPERSAND_EQUAL: return AMPERSAND;
+    case PIPE_EQUAL: return PIPE;
+    case CAP_EQUAL: return CAP;
+    case LESS_LESS_EQUAL: return LESS_LESS;
+    case GREATER_GREATER_EQUAL: return GREATER_GREATER;
+    default: return NO_TYPE;
+    }
+}
+
+// `x op= y` is `x = x op y` with `x` evaluated once: the right side becomes
+// the binary operation on a CompoundValue (x's current value), checked like
+// any other, then converted back to x's type. `node.left` is analyzed.
+void SemanticAnalyzer::analyzeCompoundAssignment(Assignment& node) {
+    if (dynamic_cast<Call*>(node.left.get())) {
+        m_errorHandler->reportError(
+            {"Cannot assign to the result of a method call", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+    if (auto* member = dynamic_cast<MemberAccess*>(node.left.get());
+        member && isArrayType(member->left->expressionType)) {
+        m_errorHandler->reportError(
+            {"An array's size cannot be assigned", node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    const TypePtr target = node.left->expressionType;
+    std::string symbol = node.operatorToken.value.substr(0, node.operatorToken.value.size() - 1);
+    Token op{compoundOperator(node.operatorToken.type), symbol, node.operatorToken.position};
+
+    auto current = std::make_unique<CompoundValue>(node.left.get());
+    current->expressionType = target;
+    ExpressionPtr value = std::make_unique<BinaryOperation>(std::move(current), op, std::move(node.right));
+    analyze(value);
+    if (!m_ok) return;
+    if (!tryCast(&value, target)) {
+        m_errorHandler->reportError({"Cannot use '" + node.operatorToken.value + "' on '"
+                                         + target->typeName() + "': the result is '"
+                                         + value->expressionType->typeName() + "'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    node.right = std::move(value);
+    node.expressionType = target;
+}
+
+void SemanticAnalyzer::visit(CompoundValue& node) {
+    (void)node; // its type was set when it was made
 }
 
 void SemanticAnalyzer::visit(MemberAccess& node) {
@@ -1916,6 +2044,17 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // bool <-> integers, like C: a bool is 0 or 1 as an integer; an integer
+    // or pointer is true when it isn't 0.
+    if (isBoolType((*original)->expressionType) && (bool)isNumType(target)) {
+        cast(original, target);
+        return true;
+    }
+    if (isBoolType(target) && ((bool)isNumType((*original)->expressionType)
+                               || isPointerType((*original)->expressionType))) {
+        cast(original, target);
+        return true;
+    }
     Size x = isNumType((*original)->expressionType);
     if((bool)x) {
         Size y = isNumType(target);

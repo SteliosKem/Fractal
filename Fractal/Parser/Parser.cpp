@@ -11,12 +11,19 @@ uint8_t tokenBindingPower(const Token& token) {
         case DOT:
         case LEFT_BRACKET:
         case ARROW:           return 110;
-        case AT:
-        case AMPERSAND:       return 100;
+        // Unary `@` and `&` parse their operand at 100 (see the nud); as
+        // binary operators the bitwise ones bind tighter than comparisons
+        // (unlike C), so `x & 1 == 0` is `(x & 1) == 0`.
         case STAR:
-        case SLASH:           return 80;
+        case SLASH:
+        case PERCENT:         return 80;
         case PLUS:
         case MINUS:           return 70;
+        case LESS_LESS:
+        case GREATER_GREATER: return 66;
+        case AMPERSAND:       return 65;
+        case CAP:             return 64;
+        case PIPE:            return 63;
         case GREATER:
         case LESS:
         case GREATER_EQUAL:
@@ -25,7 +32,17 @@ uint8_t tokenBindingPower(const Token& token) {
         case BANG_EQUAL:      return 50;
         case AND:             return 40;
         case OR:              return 30;
-        case EQUAL:           return 20;
+        case EQUAL:
+        case PLUS_EQUAL:
+        case MINUS_EQUAL:
+        case STAR_EQUAL:
+        case SLASH_EQUAL:
+        case PERCENT_EQUAL:
+        case AMPERSAND_EQUAL:
+        case PIPE_EQUAL:
+        case CAP_EQUAL:
+        case LESS_LESS_EQUAL:
+        case GREATER_GREATER_EQUAL: return 20;
         default:              return 0;
     }
 }
@@ -188,6 +205,12 @@ ExpressionPtr Parser::nud(const Token& token) {
         case STRING_LITERAL:
         case CHARACTER_LITERAL:
             return expressionLiteral(token);
+        case TRUE:
+        case FALSE: {
+            auto literal = std::make_unique<IntegerLiteral>(token.type == TRUE ? 1 : 0, token.position);
+            literal->isBoolean = true;
+            return literal;
+        }
         case MINUS:
         case BANG:
         case TILDE:
@@ -356,11 +379,27 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
         case LESS_EQUAL:
         case OR:
         case AND:
-        case SLASH: {
+        case SLASH:
+        case PERCENT:
+        case AMPERSAND:
+        case PIPE:
+        case CAP:
+        case LESS_LESS:
+        case GREATER_GREATER: {
             BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr right = parseExpression(bindingPower);
             return std::make_unique<BinaryOperation>(std::move(left), token, std::move(right));
         }
+        case PLUS_EQUAL:
+        case MINUS_EQUAL:
+        case STAR_EQUAL:
+        case SLASH_EQUAL:
+        case PERCENT_EQUAL:
+        case AMPERSAND_EQUAL:
+        case PIPE_EQUAL:
+        case CAP_EQUAL:
+        case LESS_LESS_EQUAL:
+        case GREATER_GREATER_EQUAL:
         case EQUAL: {
             BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr right = parseExpression(bindingPower);

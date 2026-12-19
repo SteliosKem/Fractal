@@ -603,3 +603,44 @@ TEST_CASE("ir: C struct arguments follow System V") {
     }
     CHECK(found);
 }
+
+// -- Operators ----------------------------------------------------------------
+
+TEST_CASE("ir: compound assignment to a variable updates it in place") {
+    auto program = buildIR("fn f(a: i32): i32 { let x: i32 = a; x += 3; x <<= a; return x; }", "ir_compound_var");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::Load), size_t{0});
+    CHECK_EQ(countOps(*f, Op::Store), size_t{0});
+    CHECK_EQ(countOps(*f, Op::ShiftLeft), size_t{1});
+}
+
+TEST_CASE("ir: compound assignment through an address computes it once") {
+    auto program = buildIR("fn f(p: (i64), i: i64) { p[i] %= 7; }", "ir_compound_address");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::Load), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Store), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Mul), size_t{1}); // i * 8, once
+    CHECK_EQ(countOps(*f, Op::Mod), size_t{1});
+}
+
+TEST_CASE("ir: an integer becomes a bool by comparing with zero") {
+    auto program = buildIR("fn f(n: i64): bool { return n; }", "ir_int_to_bool");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool found = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Compare && in.cond == Fractal::IR::Cond::NotEqual && in.b.isConstant()
+            && in.b.constant == 0)
+            found = true;
+    CHECK(found);
+}
+
+TEST_CASE("ir: bounds checks are removed for loops counting with +=") {
+    auto program = buildIR("fn f(a: [i32]): i32 { let t: i32 = 0; let i: i64 = 0;"
+                           " while i < a.size => { t += a[i]; i += 1; } return t; }", "ir_compound_bce");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    for (const auto &in : f->body) CHECK(!(in.op == Op::Call && in.label == "__fractal_bounds_error"));
+}

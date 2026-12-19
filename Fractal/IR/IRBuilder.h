@@ -60,6 +60,7 @@ public:
     void visit(NullPointer& node) override;
     void visit(ArrayList& node) override;
     void visit(ObjectLiteral& node) override;
+    void visit(CompoundValue& node) override;
     void visit(BinaryOperation& node) override;
     void visit(UnaryOperation& node) override;
     void visit(Identifier& node) override;
@@ -149,6 +150,7 @@ private:
     void compareObjects(const Place& a, const Place& b, TypePtr type, const std::string& notEqual);
     // A call of a C function taking or returning objects (System V / Win64).
     void externalCall(Call& node);
+    void compoundAssignment(Assignment& node);
 
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores
@@ -189,6 +191,9 @@ private:
     // Where the next call returning an object should build it (a stack
     // object or an address), instead of a temporary; consumed by visit(Call).
     IR::Value m_resultTarget;
+    // The target's current value while a compound assignment's new value is
+    // computed (see visit(CompoundValue)).
+    IR::Value m_compoundValue;
     std::vector<LoopLabels> m_loops;
     uint64_t m_labelIndex{ 0 };
 

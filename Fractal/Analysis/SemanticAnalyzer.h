@@ -47,6 +47,7 @@ namespace Fractal {
         void visit(NullPointer& node) override;
         void visit(ArrayList& node) override;
         void visit(ObjectLiteral& node) override;
+        void visit(CompoundValue& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
         void visit(Identifier& node) override;
@@ -109,6 +110,7 @@ namespace Fractal {
         bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
+        void analyzeCompoundAssignment(Assignment& node);
         void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
         bool isImplicitMember(const Token& name);
         void replaceWithThisMember(ExpressionPtr member, const Position& at);

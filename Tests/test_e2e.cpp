@@ -375,3 +375,9 @@ TEST_CASE("e2e: object literals, object equality and array copies") {
     CHECK_EQ(compileAndRun("object_literals"), 42);
     CHECK_EQ(compileAndRun("object_literals", false), 42);
 }
+
+TEST_CASE("e2e: booleans, %, bitwise operators, shifts and compound assignment") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("operators"), 42);
+    CHECK_EQ(compileAndRun("operators", false), 42);
+}

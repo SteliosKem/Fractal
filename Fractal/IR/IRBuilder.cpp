@@ -49,6 +49,7 @@ static bool mayWrite(Expression* e) {
             if (mayWrite(field.value.get())) return true;
         return false;
     }
+    if (dynamic_cast<CompoundValue*>(e)) return false;
     return false;
 }
 
@@ -548,6 +549,13 @@ void IRBuilder::visit(BinaryOperation& node) {
     }
     case PLUS: case MINUS: case STAR: case SLASH:
         break;
+    case PERCENT: case AMPERSAND: case PIPE: case CAP: case LESS_LESS: case GREATER_GREATER: {
+        Op irOp = op == PERCENT ? Op::Mod : op == AMPERSAND ? Op::BitAnd : op == PIPE ? Op::BitOr
+                : op == CAP ? Op::BitXor : op == LESS_LESS ? Op::ShiftLeft : Op::ShiftRight;
+        m_result = newTemp(sizeOf(node));
+        emit(make(irOp, m_result, left, right));
+        return;
+    }
     default:
         notImplemented("binary '" + node.operatorToken.value + "'", node.operatorToken.position);
         return;
@@ -579,7 +587,43 @@ void IRBuilder::visit(BinaryOperation& node) {
     m_result = result;
 }
 
+void IRBuilder::visit(CompoundValue& node) {
+    (void)node;
+    m_result = m_compoundValue;
+}
+
+// `x op= y`: the target is located once, its current value read, the new
+// value (the analyzer's `current op y`) computed and written back.
+void IRBuilder::compoundAssignment(Assignment& node) {
+    Value saved = m_compoundValue;
+    Expression* target = node.left.get();
+    Value location; // the variable or stack slot itself, when there is one
+    if (auto* id = dynamic_cast<Identifier*>(target)) location = generate(id);
+    else location = directElement(target);
+
+    if (location) {
+        m_compoundValue = location;
+        Value value = generate(node.right.get());
+        if (value) emit(make(Op::Copy, location, value));
+        m_result = location;
+    } else {
+        Value addr = address(target);
+        if (!addr) return;
+        Value current = newTemp(typeSize(target->expressionType));
+        emit(make(Op::Load, current, addr));
+        m_compoundValue = current;
+        Value value = generate(node.right.get());
+        if (value) emit(make(Op::Store, {}, addr, value));
+        m_result = value;
+    }
+    m_compoundValue = saved;
+}
+
 void IRBuilder::visit(Assignment& node) {
+    if (node.isCompound()) {
+        compoundAssignment(node);
+        return;
+    }
     // `a = b` for objects and arrays copies b's bytes; the value is a's
     // address.
     if (isAggregateType(node.left->expressionType)) {
@@ -813,6 +857,20 @@ void IRBuilder::visit(CastExpression& node) {
 
     Value inner = generate(node.expr.get());
     if (!inner) return;
+
+    // To bool: true when not zero (a bool is always 0 or 1).
+    if (isBoolType(node.target) && !isBoolType(node.expr->expressionType)) {
+        if (inner.isConstant()) {
+            m_result = Value::makeConstant(inner.constant != 0, Size::DWord);
+            return;
+        }
+        Instruction test = make(Op::Compare, newTemp(Size::DWord), inner,
+                                Value::makeConstant(0, inner.size));
+        test.cond = Cond::NotEqual;
+        m_result = test.dst;
+        emit(std::move(test));
+        return;
+    }
     Size target = typeSize(node.target);
 
     // Casting a constant is folded at compile time.

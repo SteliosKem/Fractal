@@ -183,7 +183,9 @@ RegisterAllocation allocateRegisters(const IR::Function& f,
         }
         // `mov dst, a; op dst, b` would destroy b if they shared a register.
         bool binary = in.op == Op::Add || in.op == Op::Sub || in.op == Op::Mul
-                   || in.op == Op::Div || in.op == Op::Compare;
+                   || in.op == Op::Div || in.op == Op::Mod || in.op == Op::Compare
+                   || in.op == Op::BitAnd || in.op == Op::BitOr || in.op == Op::BitXor
+                   || in.op == Op::ShiftLeft || in.op == Op::ShiftRight;
         if (binary && in.b.isTemp()) edge((uint32_t)d, in.b.id);
     }
     // Temps whose value must survive a call (live after it, other than the

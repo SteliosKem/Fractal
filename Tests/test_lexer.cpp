@@ -247,3 +247,27 @@ TEST_CASE("lexer: missing source file names the path") {
     REQUIRE_EQ(eh.errorCount(), size_t{1});
     CHECK(eh.errors()[0].message.find("/definitely/not/here.frc") != std::string::npos);
 }
+
+TEST_CASE("lexer: bitwise, shift and compound operators") {
+    bool err;
+    auto tokens = lex("& | ^ % << >> < > &= |= ^= %= <<= >>= <<<", err, "bitwise");
+    CHECK(!err);
+    const Fractal::TokenType expected[] = {
+        Fractal::AMPERSAND, Fractal::PIPE, Fractal::CAP, Fractal::PERCENT,
+        Fractal::LESS_LESS, Fractal::GREATER_GREATER, Fractal::LESS, Fractal::GREATER,
+        Fractal::AMPERSAND_EQUAL, Fractal::PIPE_EQUAL, Fractal::CAP_EQUAL, Fractal::PERCENT_EQUAL,
+        Fractal::LESS_LESS_EQUAL, Fractal::GREATER_GREATER_EQUAL,
+        Fractal::LESS_LESS, Fractal::LESS};
+    REQUIRE(tokens.size() >= 16);
+    for (size_t i = 0; i < 16; i++) CHECK_EQ((int)tokens[i].type, (int)expected[i]);
+    CHECK(tokens[12].value == "<<=");
+    CHECK_EQ(tokens[12].position.endIndex - tokens[12].position.startIndex, 3u);
+}
+
+TEST_CASE("lexer: true and false are keywords") {
+    bool err;
+    auto tokens = lex("true false", err, "bool_keywords");
+    CHECK(!err);
+    CHECK_EQ((int)tokens[0].type, (int)Fractal::TRUE);
+    CHECK_EQ((int)tokens[1].type, (int)Fractal::FALSE);
+}

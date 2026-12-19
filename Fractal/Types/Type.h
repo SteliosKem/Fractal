@@ -28,6 +28,7 @@ namespace Fractal {
 		User,
 		String,
 		Character,
+		Bool,
 	};
 
 	enum class TypeInfo {
@@ -57,6 +58,7 @@ namespace Fractal {
 		case BasicType::F64: return "f64";
 		case BasicType::String: return "str";
 		case BasicType::Character: return "char";
+		case BasicType::Bool: return "bool";
 		default:
 			return "";
 		}
@@ -106,6 +108,7 @@ namespace Fractal {
 			std::make_shared<FundamentalType>(BasicType::User),
 			std::make_shared<FundamentalType>(BasicType::String),
 			std::make_shared<FundamentalType>(BasicType::Character),
+			std::make_shared<FundamentalType>(BasicType::Bool),
 		};
 		return cache[(size_t)type];
 	}
@@ -278,9 +281,13 @@ namespace Fractal {
 			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
 	}
 
-	// A value usable as a condition: any integer or any pointer.
+	inline bool isBoolType(TypePtr type) {
+		return isFundamental(type, BasicType::Bool);
+	}
+
+	// A value usable as a condition: a bool, any integer or any pointer.
 	inline bool isScalarType(TypePtr type) {
-		return type && ((bool)isNumType(type) || isPointerType(type));
+		return type && ((bool)isNumType(type) || isPointerType(type) || isBoolType(type));
 	}
 
 	inline bool isArrayType(TypePtr type) {

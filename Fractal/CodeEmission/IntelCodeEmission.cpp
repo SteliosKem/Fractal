@@ -156,6 +156,18 @@ namespace Fractal {
         case InstructionType::Cdq:
             emitCdq(instruction);
             return;
+        case InstructionType::Bitwise: {
+            auto* bitwise = static_cast<const BitwiseInstruction*>(instruction);
+            writeILine(bitwise->mnemonic + " " + getOperandStr(bitwise->destination) + ", "
+                       + getOperandStr(bitwise->other));
+            return;
+        }
+        case InstructionType::Shift: {
+            auto* shift = static_cast<const ShiftInstruction*>(instruction);
+            writeILine(shift->mnemonic + " " + getOperandStr(shift->destination) + ", "
+                       + getOperandStr(shift->count));
+            return;
+        }
         case InstructionType::Divide:
             emitIdiv(instruction);
             return;

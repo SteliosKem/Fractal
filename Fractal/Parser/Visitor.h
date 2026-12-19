@@ -31,6 +31,7 @@ class CharacterLiteral;
 class NullPointer;
 class ArrayList;
 class ObjectLiteral;
+class CompoundValue;
 class BinaryOperation;
 class UnaryOperation;
 class Identifier;
@@ -70,6 +71,7 @@ public:
     virtual void visit(NullPointer &) = 0;
     virtual void visit(ArrayList &) = 0;
     virtual void visit(ObjectLiteral &) = 0;
+    virtual void visit(CompoundValue &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
     virtual void visit(Identifier &) = 0;
