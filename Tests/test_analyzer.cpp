@@ -790,20 +790,19 @@ TEST_CASE("analyzer: bad fields are reported") {
     CHECK(firstError(*unknown) == "Unknown type 'Nope'");
     auto open = analyze("<define>\nclass A { public xs: [i32]; }\n<!define>\nreturn 0;", "field_open_array");
     CHECK(firstError(*open).find("needs a size") != std::string::npos);
-    auto method = analyze("<define>\nclass A { public f(): i32 { return 1; } }\n<!define>\nreturn 0;", "method");
-    CHECK(firstError(*method).find("Methods are not supported yet") != std::string::npos);
 }
 
 TEST_CASE("analyzer: field access types and errors") {
     const std::string classes = "<define>\nclass P { public x: i32; public y: i64; private id: i32; }\n<!define>\n";
     CHECK(analyze(classes + "let p: P; p.x = 1; let q: (P) = &p; let y: i64 = q->y; return p.x;", "field_ok")->analyzeOk);
     CHECK(firstError(*analyze(classes + "let p: P; return p.z;", "field_missing")) == "Class 'P' has no field 'z'");
-    CHECK(firstError(*analyze(classes + "let p: P; return p.id;", "field_private")) == "Field 'id' of class 'P' is private");
+    CHECK(firstError(*analyze(classes + "let p: P; return p.id;", "field_private"))
+          == "Field 'id' of class 'P' is private; only its methods can use it");
     CHECK(firstError(*analyze(classes + "let p: P; let q: (P) = &p; return q.x;", "dot_on_pointer"))
           .find("use '->'") != std::string::npos);
     CHECK(firstError(*analyze(classes + "let p: P; return p->x;", "arrow_on_object"))
           .find("use '.'") != std::string::npos);
-    CHECK(firstError(*analyze(classes + "let n: i32 = 1; return n.x;", "field_of_int")) == "Type 'i32' has no fields");
+    CHECK(firstError(*analyze(classes + "let n: i32 = 1; return n.x;", "field_of_int")) == "Type 'i32' has no members");
     CHECK(analyze(classes + "let p: P; let px: (i32) = &p.x; @px = 2; return p.x;", "field_address")->analyzeOk);
 }
 
@@ -827,4 +826,89 @@ TEST_CASE("analyzer: the address of an array's .size cannot be taken") {
     auto r = analyze("let a: [i32, 2]; let p = &a.size; return 0;", "address_of_size");
     CHECK(!r->analyzeOk);
     CHECK(firstError(*r).find("'.size'") != std::string::npos);
+}
+
+// -- Classes: methods -------------------------------------------------------
+
+namespace {
+const std::string counter =
+    "<define>\n"
+    "class C {\n"
+    "    private n: i64;\n"
+    "    public add(k: i64): i64 { this->n = this->n + k; return this->bump(); }\n"
+    "    private bump(): i64 { return this->n; }\n"
+    "    public same(o: (C)): i32 { return this->n == o->n; }\n"
+    "}\n"
+    "<!define>\n";
+} // namespace
+
+TEST_CASE("analyzer: methods are functions Class.method with a hidden this") {
+    auto r = analyze(counter + "let c: C; let p: (C) = &c; c.add(1); return p->add(2);", "method_ok");
+    REQUIRE(r->analyzeOk);
+    const auto *layout = layoutOf(*r, "C");
+    REQUIRE(layout != nullptr);
+    REQUIRE(layout->methods.size() == 3);
+    CHECK(layout->methods[0].symbol == "C.add");
+    CHECK(layout->methods[1].isPrivate);
+    for (const auto &definition : r->program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get())) {
+            auto *add = dynamic_cast<Fractal::FunctionDefinition *>(cls->definitions[1].first.get());
+            REQUIRE(add != nullptr);
+            CHECK(add->nameToken.value == "C.add");
+            CHECK(add->methodName == "add");
+            REQUIRE(add->parameterList.size() == 2); // this, k
+            CHECK(add->parameterList[0]->type->typeName() == "(C)");
+        }
+}
+
+TEST_CASE("analyzer: private members are usable only from the class's methods") {
+    CHECK(analyze(counter + "let c: C; return c.add(1);", "private_inside")->analyzeOk);
+    CHECK(firstError(*analyze(counter + "let c: C; return c.bump();", "private_method"))
+          == "Method 'bump' of class 'C' is private; only its methods can call it");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.n;", "private_field_outside"))
+          .find("is private") != std::string::npos);
+}
+
+TEST_CASE("analyzer: method call errors name the method, not its function") {
+    CHECK(firstError(*analyze(counter + "let c: C; return c.add(1, 2);", "method_arity"))
+          == "'C.add' expects 1 argument, but got 2");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.add(\"s\");", "method_arg_type"))
+          == "Argument 1 of 'C.add' must be 'i64', got 'str'");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.nope();", "method_missing"))
+          == "Class 'C' has no method 'nope'");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.n();", "field_called"))
+          .find("is a field of class 'C', not a method") != std::string::npos);
+    CHECK(firstError(*analyze(counter + "let c: C; let p: (C) = &c; return p.add(1);", "method_dot_pointer"))
+          .find("use '->'") != std::string::npos);
+    CHECK(firstError(*analyze(counter + "let c: C; c.add(1) = 2; return 0;", "assign_method_call"))
+          == "Cannot assign to the result of a method call");
+}
+
+TEST_CASE("analyzer: this inside and outside methods") {
+    CHECK(firstError(*analyze("return this->x;", "this_outside")) == "'this' can only be used inside a method");
+    auto reassign = analyze("<define>\nclass A { public f() { this = &null; } }\n<!define>\nreturn 0;", "this_const");
+    CHECK(firstError(*reassign) == "Cannot assign to constant 'this'");
+    auto bare = analyze("<define>\nclass A { public x: i32; public f(): i32 { return x; } }\n<!define>\nreturn 0;",
+                        "bare_field");
+    CHECK(firstError(*bare) == "Undefined name 'x'; use 'this->x' for the field");
+    auto noReturn = analyze("<define>\nclass A { public f(): i32 { } }\n<!define>\nreturn 0;", "method_no_return");
+    CHECK(firstError(*noReturn) == "Method 'f' of class 'A' does not return a value on every path");
+}
+
+TEST_CASE("analyzer: members share one namespace per class") {
+    auto r = analyze("<define>\nclass A { public x: i32; public x(): i32 { return 1; } }\n<!define>\nreturn 0;",
+                     "member_clash");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    CHECK(firstError(*r) == "'x' is already defined in class 'A'");
+    auto twice = analyze("<define>\nclass A { public f() { } public f() { } }\n<!define>\nreturn 0;", "method_twice");
+    REQUIRE(twice->eh.errorCount() == 1);
+}
+
+TEST_CASE("analyzer: a method may share its name with a function or another class's method") {
+    auto r = analyze("<define>\nfn get(): i32 { return 1; }\n"
+                     "class A { public get(): i32 { return 2; } }\nclass B { public get(): i32 { return 3; } }\n"
+                     "<!define>\nlet a: A; let b: B; return get() + a.get() + b.get();",
+                     "method_names");
+    CHECK(r->analyzeOk);
 }

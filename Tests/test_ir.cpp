@@ -490,3 +490,21 @@ TEST_CASE("ir: a chain of fields through a pointer is one addition") {
         if (in.op == Op::Add && in.b.isConstant() && in.b.constant == 16) offset16 = true;
     CHECK(offset16);
 }
+
+TEST_CASE("ir: a method call passes the object's address first") {
+    auto program = buildIR("class P { public x: i32; public get(): i32 { return this->x; } } "
+                           "fn f(): i32 { let p: P; p.x = 4; return p.get(); }", "ir_method_call");
+    const auto *get = findFunction(program, "P.get");
+    REQUIRE(get != nullptr);
+    CHECK_EQ(get->params.size(), size_t{1});
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool found = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Call && in.label == "P.get") {
+            found = true;
+            CHECK_EQ(in.args.size(), size_t{1});
+        }
+    CHECK(found);
+    CHECK_EQ(countOps(*f, Op::AddressOf), size_t{1});
+}

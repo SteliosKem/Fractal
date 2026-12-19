@@ -1172,10 +1172,95 @@ fine.
 
 ## Next steps
 
-1. **Methods:** `public len(): i32 { ... }` as a function with a hidden
-   `this: (Point)` parameter, called as `p.len()` / `q->len()`, with access
-   to private fields.
+1. ~~**Methods**~~ (done, see below).
 2. **Copies:** whole-object copy and assignment, done as 8-byte moves.
 3. **Objects by value** across calls (the System V and Win64 rules for small
    structs in registers, a hidden return pointer for large ones).
 4. **Field initial values** and object literals.
+
+---
+
+# Classes: methods
+
+```frc
+class Counter {
+    private count: i64;
+    public step: i64;
+    public reset() { this->count = 0; }
+    public add(n: i64): i64 {
+        this->count = this->count + n * this->step;
+        return this->count;
+    }
+}
+
+let c: Counter;
+c.reset();
+c.add(5);          // Counter.add(&c, 5)
+let p: (Counter) = &c;
+p->add(1);         // Counter.add(p, 1)
+```
+
+## Rules
+
+- Inside a method, `this` is a pointer `(Class)` to the object the method
+  was called on; members are reached with `this->x` and `this->f()`. A bare
+  field name is an error with a hint ("Undefined name 'x'; use 'this->x'
+  for the field"). `this` can't be reassigned, and is an error outside
+  methods.
+- `private` fields and methods are usable only from the class's own
+  methods (any object of that class, e.g. a parameter `o: (C)`).
+- `obj.f()` on an object, `ptr->f()` through a pointer, as with fields;
+  calls work on nested objects (`pair.a.get()`) and array elements
+  (`cs[i].reset()`), and across files.
+- Fields and methods share one namespace per class. A method may share its
+  name with a function or another class's method.
+- Errors name the method as `Class.method` and don't count `this`: "'C.add'
+  expects 1 argument, but got 2", "Argument 1 of 'C.add' must be 'i64'",
+  "Class 'C' has no method 'nope'", "'n' is a field of class 'C', not a
+  method", "Method 'f' of class 'A' does not return a value on every path",
+  "Cannot assign to the result of a method call".
+
+## How
+
+- **A method is a function.** In pass 1 the analyzer renames each method
+  to `Class.method` (a name no source function can have, since `.` can't
+  appear in one) and adds the hidden first parameter `this: (Class)`
+  (`FunctionDefinition::methodOf` / `methodName` remember the original).
+  From then on it is declared, analyzed and compiled like any function; the
+  IR builder emits each class's methods.
+- **A method call is a call.** `obj.f(a)` / `ptr->f(a)` is analyzed as a
+  member access whose right side is a call; the analyzer then replaces the
+  member-access node with the call `Class.f(&obj, a)` / `Class.f(ptr, a)`.
+  A visit can now replace its own node: it leaves the new node in
+  `m_replacement` and `analyze(ExpressionPtr&)` swaps it in. The IR builder
+  and code generator see ordinary calls and needed no changes.
+- **Layouts list methods** (`StructLayout::methods`: name, function name,
+  private), so member lookups and private checks use the same data as
+  fields. `m_currentClass` is the class whose method is being analyzed.
+- **Parser:** `this` is an expression; class members record their line,
+  so methods get a line marker after their label like functions do.
+
+## Tests: 277 → 288
+
+- **Analyzer (6):** method functions and the hidden `this`; private
+  members inside vs outside; call errors (arity, argument type, missing
+  method, calling a field, `.` on a pointer, assigning to a call); `this`
+  rules and the bare-field hint; one namespace for fields and methods;
+  methods sharing names with functions and other classes' methods.
+- **Parser (1), IR (1), lines (1):** `this` parses; a call passes the
+  object's address first; a method's label has its line marker.
+- **End to end (1):** `Tests/programs/methods.frc`: methods on objects,
+  through pointers, on nested objects and array elements, private members,
+  a method calling another, recursion through `this->next->sum()`; with and
+  without register allocation.
+- **Projects (1):** a method defined in one file, called from a second
+  file and through a pointer from a third.
+
+## Next steps
+
+1. **Copies:** whole-object copy and assignment.
+2. **Objects by value** across calls and as return values.
+3. **Field initial values** and object literals (or constructors).
+4. **Implicit `this`:** allowing `x` for `this->x` inside methods, if
+   wanted; it is explicit for now so a local can never silently shadow a
+   field.

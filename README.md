@@ -15,8 +15,8 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-win` — Windows x86_64
 - `x86_64-intel-mac` — macOS x86_64
 
-Several language features are parsed but not yet fully lowered (class
-methods, floating-point arithmetic). See [Language Reference](#language-reference)
+Several language features are parsed but not yet fully lowered (e.g.
+floating-point arithmetic). See [Language Reference](#language-reference)
 for the current support matrix.
 
 ---
@@ -315,7 +315,7 @@ let n: i32 = square(7);     // 49
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
 | `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
-| user-defined  | classes                          | fields compile (locals, globals, arrays of objects, pointers); methods not yet |
+| user-defined  | classes                          | fields and methods (locals, globals, arrays of objects, pointers) |
 
 ### Definitions
 
@@ -335,7 +335,7 @@ class Point {
     public  x: i32;
     public  y: i32;
     private id: i32;
-    public  len(): i32 { return 0; }   // parsed; methods don't compile yet
+    public  len(): i32 { return this->x + this->y; }
 }
 
 // Decorators
@@ -365,15 +365,49 @@ let list: [Body, 4];          // arrays of objects: list[i].pos.y
 - Fields: `public name: type;` or `private name: type;`. Any type except
   `null` and `[T]`; a class can contain another class, but not itself
   (use a pointer: `next: (Body)`).
-- `.` reaches a field of an object, `->` a field through a pointer. Fields
-  can be read, assigned, and have their address taken (`&b.pos.x`).
-  `private` fields can't be accessed yet (they will be from methods).
+- `.` reaches a member of an object, `->` a member through a pointer.
+  Fields can be read, assigned, and have their address taken (`&b.pos.x`).
+- `private` members can be used only inside the class's own methods.
 - Global objects start zeroed; local objects start undefined, like other
   locals.
 - Not yet: copying or assigning whole objects, objects as parameters or
   return values (pass a pointer `(Body)`; arrays of objects `[Body]` work),
-  field initial values, and methods (parsed, rejected by the analyzer).
+  and field initial values.
 - Classes from every file of a project are visible everywhere.
+
+#### Methods
+
+```frc
+class Counter {
+    private count: i64;
+    public step: i64;
+
+    public reset() { this->count = 0; }
+    public add(n: i64): i64 {
+        this->count = this->count + n * this->step;
+        return this->count;
+    }
+    public get(): i64 { return this->count; }
+}
+
+let c: Counter;               // fields start undefined, like other locals
+c.reset();
+c.step = 2;
+c.add(5);                     // on an object
+let p: (Counter) = &c;
+p->add(1);                    // through a pointer
+```
+
+- A method is `public name(params): type { ... }` (or `private`). Inside
+  it, `this` is a pointer to the object it was called on: fields and other
+  methods are reached with `this->x` / `this->f()`. `this` can't be
+  reassigned.
+- A method is compiled as an ordinary function named `Class.method` with
+  `this` as a hidden first parameter: `c.add(5)` is `Counter.add(&c, 5)`,
+  `p->add(1)` is `Counter.add(p, 1)`. The name shows up in `-v` output and
+  the assembly (`_Counter.add` on macOS); no source function can have it.
+- Fields and methods share one namespace per class. A method may have the
+  same name as a function or another class's method.
 
 ### Statements
 
@@ -404,7 +438,7 @@ expr;
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
 | Array size     | `a.size`                                    | full; `i64`, read-only |
-| Member access  | `obj.field`  `ptr->field`                   | full for public fields (read, assign, `&`); `a.size` on arrays |
+| Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
 | Null pointer   | `&null`                                     | full; converts to any pointer type |
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |

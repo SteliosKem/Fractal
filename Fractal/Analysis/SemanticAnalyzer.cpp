@@ -5,6 +5,7 @@
 // static_pointer_cast) and reports errors through m_ok rather than returning
 // bool down a deep call chain.
 
+#include <set>
 #include "SemanticAnalyzer.h"
 #include "Parser/Nodes.h"
 
@@ -203,6 +204,24 @@ void SemanticAnalyzer::declareTypes(Definition* d) {
         c->layout = StructLayout{};
         c->layout.name = c->className;
         m_userDefinedTypes[c->className] = c;
+
+        // A method becomes the function "Class.method" (a name no source
+        // function can have) with a hidden first parameter `this: (Class)`.
+        for (auto& [definition, access] : c->definitions) {
+            auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+            if (!method || !method->methodOf.empty()) continue;
+            method->methodOf = c->className;
+            method->methodName = method->nameToken.value;
+            method->nameToken.value = c->className + "." + method->methodName;
+            Token thisToken = method->nameToken;
+            thisToken.value = "this";
+            method->parameterList.insert(
+                method->parameterList.begin(),
+                std::make_unique<Parameter>(
+                    thisToken,
+                    std::make_shared<PointerType>(std::make_shared<UserDefinedType>(c->className)),
+                    nullptr));
+        }
     } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
         declareTypes(dec->definition.get());
     }
@@ -228,11 +247,20 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
     std::vector<std::pair<std::string, Position>> seen;
     for (auto& [definition, access] : cls.definitions) {
         if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get())) {
-            m_errorHandler->reportError(
-                {"Methods are not supported yet; write a function that takes a '("
-                     + cls.className + ")' pointer instead",
-                 method->nameToken.position});
-            m_ok = false;
+            const std::string& name = method->methodName;
+            auto first = std::find_if(seen.begin(), seen.end(),
+                                      [&](const auto& s) { return s.first == name; });
+            if (first != seen.end()) {
+                m_errorHandler->reportError(
+                    {"'" + name + "' is already defined in class '" + cls.className + "'",
+                     method->nameToken.position,
+                     {{"'" + name + "' was first defined here", first->second}}});
+                m_ok = false;
+                continue;
+            }
+            seen.emplace_back(name, method->nameToken.position);
+            layout.methods.push_back(
+                {name, method->nameToken.value, access == ClassDecoration::Private});
             continue;
         }
         auto* field = dynamic_cast<VariableDefinition*>(definition.get());
@@ -307,6 +335,18 @@ bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& name
 void SemanticAnalyzer::declareFunctions(Definition* d) {
     if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
         declareFunctions(dec->definition.get());
+        return;
+    }
+    // Methods are declared like functions under their "Class.method" name.
+    // A duplicate was already reported by computeLayout(): only the first
+    // one with a name is declared.
+    if (auto* cls = dynamic_cast<ClassDefinition*>(d)) {
+        std::set<std::string> declared;
+        for (auto& [definition, access] : cls->definitions) {
+            auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+            if (method && declared.insert(method->methodName).second)
+                declareFunctions(method);
+        }
         return;
     }
     auto* f = dynamic_cast<FunctionDefinition*>(d);
@@ -449,6 +489,9 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
 void SemanticAnalyzer::analyze(ExpressionPtr& e) {
     if (!m_ok || !e) return;
     e->accept(*this);
+    // A visit may replace its node (a method call `p.f()` becomes the call
+    // `Class.f(&p)`); it does so as its last step, so it is picked up here.
+    if (m_replacement) e = std::move(m_replacement);
 }
 
 void SemanticAnalyzer::analyze(StatementPtr& s) {
@@ -667,22 +710,31 @@ void SemanticAnalyzer::visit(Identifier& node) {
     }
 
     if (!findNameGlobal(node.idToken)) {
-        m_errorHandler->reportError(
-            {"Undefined name '" + node.idToken.value + "'", node.idToken.position});
+        std::string message = "Undefined name '" + node.idToken.value + "'";
+        if (node.idToken.value == "this")
+            message = "'this' can only be used inside a method";
+        else if (m_currentClass && m_currentClass->find(node.idToken.value))
+            message += "; use 'this->" + node.idToken.value + "' for the field";
+        m_errorHandler->reportError({message, node.idToken.position});
         m_ok = false;
         return;
     }
     node.expressionType = m_globalTable[node.idToken.value].type;
 }
 
+// `hidden` leading arguments (a method's `this`) were added by the compiler:
+// they are left out of counts and argument numbers, and `name` is what the
+// messages call the callee (its source name).
 bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList,
-                                            Call& call) {
+                                            Call& call, size_t hidden, const std::string& name) {
     ArgumentList& argList = call.argumentList;
+    const std::string& callee = name.empty() ? call.funcToken.value : name;
     if (paramList.size() != argList.size()) {
+        size_t expected = paramList.size() - hidden;
         m_errorHandler->reportError(
-            {"'" + call.funcToken.value + "' expects " + std::to_string(paramList.size())
-                 + (paramList.size() == 1 ? " argument" : " arguments") + ", but got "
-                 + std::to_string(argList.size()),
+            {"'" + callee + "' expects " + std::to_string(expected)
+                 + (expected == 1 ? " argument" : " arguments") + ", but got "
+                 + std::to_string(argList.size() - hidden),
              call.funcToken.position});
         return false;
     }
@@ -691,7 +743,7 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
         Position argPos = exprPosition(argList[i]->expression.get());
         if (!tryCast(&argList[i]->expression, paramList[i])) {
             m_errorHandler->reportError(
-                {"Argument " + std::to_string(i + 1) + " of '" + call.funcToken.value
+                {"Argument " + std::to_string(i + 1 - hidden) + " of '" + callee
                      + "' must be '" + paramList[i]->typeName() + "', got '"
                      + argList[i]->expression->expressionType->typeName() + "'",
                  argPos});
@@ -769,6 +821,14 @@ void SemanticAnalyzer::visit(Assignment& node) {
     analyze(node.right);
     if (!m_ok) return;
 
+    // `p.f() = v`: the member access was a method call.
+    if (dynamic_cast<Call*>(node.left.get())) {
+        m_errorHandler->reportError(
+            {"Cannot assign to the result of a method call", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+
     // `a.size` is analyzed like any member access; it is read-only.
     if (auto* member = dynamic_cast<MemberAccess*>(node.left.get())) {
         if (isArrayType(member->left->expressionType)) {
@@ -805,6 +865,63 @@ void SemanticAnalyzer::visit(Assignment& node) {
     }
 
     node.expressionType = node.left->expressionType;
+}
+
+// `obj.f(args)` / `ptr->f(args)`: a call of the method's function with the
+// object's address as the hidden first argument. `node.left` is already
+// analyzed; the MemberAccess is replaced by the Call (see analyze()).
+void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout& layout) {
+    auto* call = static_cast<Call*>(node.right.get());
+    const std::string name = call->funcToken.value;
+    const StructMethod* method = layout.findMethod(name);
+    if (!method) {
+        std::string message = layout.find(name)
+            ? "'" + name + "' is a field of class '" + layout.name + "', not a method"
+            : "Class '" + layout.name + "' has no method '" + name + "'";
+        m_errorHandler->reportError({message, call->funcToken.position});
+        m_ok = false;
+        return;
+    }
+    if (method->isPrivate && m_currentClass != &layout) {
+        m_errorHandler->reportError({"Method '" + name + "' of class '" + layout.name
+                                         + "' is private; only its methods can call it",
+                                     call->funcToken.position});
+        m_ok = false;
+        return;
+    }
+    auto symbol = m_globalTable.find(method->symbol);
+    if (symbol == m_globalTable.end()) { // its declaration failed (already reported)
+        m_ok = false;
+        return;
+    }
+    auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
+
+    for (auto& arg : call->argumentList) {
+        analyze(arg->expression);
+        if (!m_ok) return;
+    }
+
+    // The receiver: the object's address, or the pointer itself.
+    ExpressionPtr receiver;
+    if (node.operatorToken.type == ARROW) {
+        receiver = std::move(node.left);
+    } else {
+        TypePtr objectType = node.left->expressionType;
+        Position at = exprPosition(node.left.get());
+        receiver = std::make_unique<AddressOfExpression>(std::move(node.left), at);
+        receiver->expressionType = std::make_shared<PointerType>(objectType);
+    }
+    call->argumentList.insert(call->argumentList.begin(),
+                              std::make_unique<Argument>("", std::move(receiver)));
+
+    call->funcToken.value = method->symbol;
+    call->calleeType = funcType;
+    call->expressionType = funcType->returnType;
+    if (!compareArgsToParams(funcType->parameterTypes, *call, 1, layout.name + "." + name)) {
+        m_ok = false;
+        return;
+    }
+    m_replacement = std::move(node.right);
 }
 
 void SemanticAnalyzer::visit(MemberAccess& node) {
@@ -850,13 +967,18 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         std::string message;
         if (!arrow && isPointerType(leftType)
             && structLayout(std::static_pointer_cast<const PointerType>(leftType)->pointingType))
-            message = "'" + leftType->typeName() + "' is a pointer; use '->' to reach its fields";
+            message = "'" + leftType->typeName() + "' is a pointer; use '->' to reach its members";
         else if (arrow && isStructType(leftType))
-            message = "'" + leftType->typeName() + "' is not a pointer; use '.' to reach its fields";
+            message = "'" + leftType->typeName() + "' is not a pointer; use '.' to reach its members";
         else
-            message = "Type '" + leftType->typeName() + "' has no fields";
+            message = "Type '" + leftType->typeName() + "' has no members";
         m_errorHandler->reportError({message, node.operatorToken.position});
         m_ok = false;
+        return;
+    }
+
+    if (dynamic_cast<Call*>(node.right.get())) {
+        analyzeMethodCall(node, *layout);
         return;
     }
 
@@ -875,9 +997,9 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         m_ok = false;
         return;
     }
-    if (field->isPrivate) {
+    if (field->isPrivate && m_currentClass != layout) {
         m_errorHandler->reportError({"Field '" + field->name + "' of class '" + layout->name
-                                         + "' is private",
+                                         + "' is private; only its methods can use it",
                                      member->idToken.position});
         m_ok = false;
         return;
@@ -1164,9 +1286,18 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
 
     m_currentFunction =
         std::static_pointer_cast<const FunctionType>(m_globalTable[node.nameToken.value].type);
-    m_currentFunctionLabel = node.topLevelOf.empty()
+    m_currentFunctionLabel = !node.methodOf.empty()
+        ? "Method '" + node.methodName + "' of class '" + node.methodOf + "'"
+        : node.topLevelOf.empty()
         ? "Function '" + node.nameToken.value + "'"
         : "The code of '" + node.topLevelOf.filename().string() + "'";
+    // In a method: `this` can't be reassigned, and private members of its
+    // class are accessible.
+    m_currentClass = nullptr;
+    if (!node.methodOf.empty()) {
+        topScope()["this"].isConst = true;
+        m_currentClass = &m_userDefinedTypes[node.methodOf]->layout;
+    }
     m_inFileCode = !node.topLevelOf.empty();
     m_inTopLevelMain = m_inFileCode && node.nameToken.value == "main";
     analyze(node.functionBody);
@@ -1182,6 +1313,7 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
     }
 
     m_currentFunction = nullptr;
+    m_currentClass = nullptr;
     m_inTopLevelMain = m_inFileCode = false;
     popScope();
 }
@@ -1338,9 +1470,19 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
 }
 
 void SemanticAnalyzer::visit(ClassDefinition& node) {
-    // The class name was registered by declareTypes() in pass 1; class
-    // bodies are not analyzed yet.
-    (void)node;
+    // The class and its layout were handled in pass 1; here its methods'
+    // bodies are checked, each on its own like a function.
+    bool failed = false;
+    for (auto& [definition, access] : node.definitions) {
+        if (!dynamic_cast<FunctionDefinition*>(definition.get())) continue;
+        m_ok = true;
+        m_localStack.clear();
+        m_loopStack.clear();
+        m_currentFunction = nullptr;
+        analyzeDef(definition);
+        failed |= !m_ok;
+    }
+    m_ok = !failed;
 }
 
 void SemanticAnalyzer::visit(DecoratedDefinition& node) {

@@ -119,11 +119,20 @@ namespace Fractal {
 		bool isPrivate = false;
 	};
 
+	// A method is compiled as the function `symbol` ("Class.method"), whose
+	// first parameter is the hidden `this` pointer.
+	struct StructMethod {
+		std::string name;
+		std::string symbol;
+		bool isPrivate = false;
+	};
+
 	struct StructLayout {
 		enum class State { Pending, InProgress, Done };
 
 		std::string name;
 		std::vector<StructField> fields;
+		std::vector<StructMethod> methods;
 		int64_t size = 0;
 		int64_t alignment = 1;
 		State state = State::Pending;
@@ -131,6 +140,11 @@ namespace Fractal {
 		const StructField* find(const std::string& fieldName) const {
 			for (const auto& field : fields)
 				if (field.name == fieldName) return &field;
+			return nullptr;
+		}
+		const StructMethod* findMethod(const std::string& methodName) const {
+			for (const auto& method : methods)
+				if (method.name == methodName) return &method;
 			return nullptr;
 		}
 	};

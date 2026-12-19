@@ -341,3 +341,8 @@ TEST_CASE("parser: fields cannot have initial values") {
     CHECK(!r.ok);
     CHECK(r.errors[0].message.find("initial values") != std::string::npos);
 }
+
+TEST_CASE("parser: this is an expression") {
+    auto r = parse("<define> class P { public x: i32; public f(): i32 { return this->x; } } <!define>", "this_expr");
+    CHECK(r.ok);
+}

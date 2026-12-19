@@ -529,6 +529,11 @@ namespace Fractal {
 		// Set when the function was made from the top-level code of this file
 		// (see combineFiles): `main` for the main file, the file's name otherwise.
 		std::filesystem::path topLevelOf{};
+		// For a class method: the class's name, and the method's own name.
+		// The analyzer renames nameToken to "Class.method" and adds the hidden
+		// `this` parameter.
+		std::string methodOf{};
+		std::string methodName{};
 	};
 
 	class VariableDefinition : public Definition {

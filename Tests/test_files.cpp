@@ -283,6 +283,17 @@ TEST_CASE("files: a class defined in one file is used in another") {
     CHECK_EQ(r.exitCode, 25);
 }
 
+TEST_CASE("files: a method defined in one file is called from another") {
+    auto r = buildProject("method_across_files", {
+        {"app.frc", "let v: Vec;\nv.x = 3;\nv.y = 4;\nreturn v.norm2() + scaled(&v);\n"},
+        {"vec.frc", "<define>\nclass Vec {\n    public x: i32;\n    public y: i32;\n"
+                    "    public norm2(): i32 { return this->x * this->x + this->y * this->y; }\n}\n<!define>\n"},
+        {"scaled.frc", "expects(v: (Vec)): i32;\nreturn 2 * v->norm2();\n"},
+    });
+    REQUIRE(r.ok);
+    CHECK_EQ(r.exitCode, 75);
+}
+
 TEST_CASE("files: a program without code to run") {
     auto r = buildProject("errors_no_main", {
         {"app.frc", "<define>\nfn f(): i32 { return 1; }\n<!define>\n"},

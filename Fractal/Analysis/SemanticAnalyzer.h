@@ -101,7 +101,9 @@ namespace Fractal {
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);
         int32_t findNameLocal(const Token& nameToken);
-        bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call);
+        bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
+                                 size_t hidden = 0, const std::string& name = "");
+        void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
 
         void pushScope();
         void popScope();
@@ -123,6 +125,11 @@ namespace Fractal {
         std::shared_ptr<const FunctionType> m_currentFunction{ nullptr };
         // "Function 'f'", or "The code of 'util.frc'" for a file's top-level code.
         std::string m_currentFunctionLabel{};
+        // The class whose method is being analyzed (its private members are
+        // accessible), or null.
+        const StructLayout* m_currentClass{ nullptr };
+        // Set by a visit that replaces its node; see analyze(ExpressionPtr&).
+        ExpressionPtr m_replacement{};
         // The main file's top-level code: `return;` and falling off the end exit with 0.
         bool m_inTopLevelMain{ false };
         // Any file's top-level code (its return type comes from `expects`).

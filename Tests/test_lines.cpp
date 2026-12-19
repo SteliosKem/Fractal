@@ -218,3 +218,18 @@ TEST_CASE("lines: markers name each file relative to the source folder") {
         CHECK(file == "lib/math.frc" || file == "square.frc" || file == "app.frc");
     fs::remove_all(src.parent_path(), ec);
 }
+
+TEST_CASE("lines: a method is marked with the line it is defined on") {
+    Compiled c = compile("<define>\n"                                   // 1
+                         "class P {\n"                                  // 2
+                         "    public x: i32;\n"                         // 3
+                         "    public get(): i32 {\n"                    // 4
+                         "        return this->x;\n"                    // 5
+                         "    }\n"                                      // 6
+                         "}\n"                                          // 7
+                         "<!define>\n");
+    const auto* get = find(c.program, "P.get");
+    REQUIRE(get != nullptr);
+    CHECK_EQ(get->line, 4u);
+    CHECK(c.assembly.find("_P.get:\n    ; line 4 fractal_lines_test.frc\n") != std::string::npos);
+}

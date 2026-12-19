@@ -272,7 +272,10 @@ void IRBuilder::storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t o
 }
 
 void IRBuilder::visit(ClassDefinition& node) {
-    (void)node; // class bodies are not lowered yet
+    // Methods are functions named "Class.method" (see the SemanticAnalyzer);
+    // fields need no code.
+    for (auto& [definition, access] : node.definitions)
+        if (dynamic_cast<FunctionDefinition*>(definition.get())) definition->accept(*this);
 }
 
 void IRBuilder::visit(DecoratedDefinition& node) {

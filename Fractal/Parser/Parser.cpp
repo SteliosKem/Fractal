@@ -196,6 +196,8 @@ ExpressionPtr Parser::nud(const Token& token) {
             return expressionGroup(token);
         case IDENTIFIER:
             return expressionIdentifier(token);
+        case THIS: // inside a method: the hidden pointer parameter
+            return std::make_unique<Identifier>(token);
         case LEFT_BRACKET:
             return expressionArray(token);
         case AT:
@@ -719,9 +721,11 @@ DefinitionPtr Parser::definitionClass() {
     while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
         if (match(PUBLIC) || match(PRIVATE)) {
             ClassDecoration access = match(PUBLIC) ? ClassDecoration::Public : ClassDecoration::Private;
+            const uint32_t line = currentToken().position.line;
             advance();
             DefinitionPtr def = classMember();
             if (def == nullptr) break;
+            if (def->line == 0) def->line = line; // for line markers
             classMembers.push_back({ std::move(def), access });
         } else {
             reportError({ "Class members must start with 'public' or 'private', found "

@@ -331,3 +331,9 @@ TEST_CASE("e2e: class objects, fields and pointers to them") {
     CHECK_EQ(compileAndRun("classes"), 42);
     CHECK_EQ(compileAndRun("classes", false), 42);
 }
+
+TEST_CASE("e2e: methods on objects, pointers, nested objects and array elements") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("methods"), 42);
+    CHECK_EQ(compileAndRun("methods", false), 42);
+}
