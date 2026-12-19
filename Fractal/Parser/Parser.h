@@ -30,8 +30,10 @@ namespace Fractal {
 		const Token& peek(uint32_t depth = 1) const;
 		// The token before the current one (the last token consumed).
 		const Token& previous() const;
-		// True at a `<!define>` marker.
-		bool atDefineEnd() const;
+		// True at a `<!define>` or `<!external>` marker.
+		bool atSectionEnd() const;
+		// True at `<define>` / `<external>`; sets `external` to which.
+		bool atSectionStart(bool& external) const;
 
 		// Return if current token is of the given type
 		bool match(TokenType type);
@@ -69,6 +71,7 @@ namespace Fractal {
 		// -- STATEMENTS --
 
 		StatementPtr parseStatement();
+		StatementPtr parseStatementAt();
 		StatementPtr statementNull();
 		StatementPtr statementReturn();
 		StatementPtr statementExpression();
@@ -81,8 +84,14 @@ namespace Fractal {
 
 		// -- DEFINITIONS --
 
-		void handleDefinitions();
+		// A `<define>` or `<external>` section; every definition in an
+		// `<external>` one is a declaration marked @external.
+		void handleDefinitions(bool external);
+		DefinitionPtr markExternal(DefinitionPtr definition);
+		// Parses `expects(...)[: type];` (the current token is 'expects').
+		std::unique_ptr<ExpectsClause> parseExpects();
 		DefinitionPtr parseDefinition();
+		DefinitionPtr parseDefinitionAt();
 		DefinitionPtr parseDecoratedDefinition();
 		DefinitionPtr definitionFunction();
 		DefinitionPtr definitionVariable(bool isGlobal = true);

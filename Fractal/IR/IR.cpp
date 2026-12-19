@@ -89,8 +89,16 @@ std::string toString(const Program& program) {
         for (size_t i = 0; i < f.params.size(); i++)
             out += (i ? ", " : "") + valueName(f, f.params[i]) + ":" + sizeName(f.params[i].size);
         out += "):\n";
-        for (const auto& in : f.body)
+        // `; line N` wherever the source line changes (the header is the
+        // function's own line).
+        uint32_t line = f.line;
+        for (const auto& in : f.body) {
+            if (in.line && in.line != line) {
+                line = in.line;
+                out += "    ; line " + std::to_string(line) + "\n";
+            }
             out += (in.op == Op::Label ? "" : "    ") + instructionString(f, in) + "\n";
+        }
         out += "\n";
     }
     return out;

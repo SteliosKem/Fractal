@@ -7,6 +7,7 @@
 #include "Analysis/SemanticAnalyzer.h"
 #include "Error/Error.h"
 #include "Lexer/Lexer.h"
+#include "Parser/CombineFiles.h"
 #include "Parser/Parser.h"
 #include "Utilities.h"
 
@@ -47,7 +48,16 @@ std::shared_ptr<AnalyzeResult> analyze(const std::string &source,
         return r;
     }
 
-    r->program = std::move(parser.program());
+    // As in the compiler: the file's top-level code becomes `main`.
+    std::vector<Fractal::ProgramFile> files;
+    files.push_back(std::move(parser.program()));
+    files.back().sourcePath = path;
+    if (!Fractal::combineFiles(files, 0, r->program, &r->eh)) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        r->analyzeOk = false;
+        return r;
+    }
     Fractal::SemanticAnalyzer sema(&r->eh);
     r->analyzeOk = sema.analyze(&r->program);
 
@@ -113,11 +123,12 @@ TEST_CASE("analyzer: continue outside loop reports an error") {
     CHECK(r->eh.hasErrors());
 }
 
-TEST_CASE("analyzer: return outside function reports an error") {
+// Top-level code is the body of `main`, so `return` there sets the exit code.
+TEST_CASE("analyzer: return in top-level code returns from main") {
     auto r = analyze("return 1;", "ret_out");
     CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
-    CHECK(r->eh.hasErrors());
+    CHECK(r->analyzeOk);
+    CHECK(!r->eh.hasErrors());
 }
 
 TEST_CASE("analyzer: while inside function with break is OK") {
@@ -294,11 +305,39 @@ TEST_CASE("analyzer: external variable cannot have an initializer") {
     CHECK(!r->analyzeOk);
 }
 
-TEST_CASE("analyzer: statements outside <define> produce a warning") {
-    auto r = analyze("let x: i32 = 1;", "toplevel_warn");
+TEST_CASE("analyzer: top-level code becomes main") {
+    auto r = analyze("let x: i32 = 1; return x;", "toplevel_main");
     CHECK(r->parseOk);
     CHECK(r->analyzeOk);
-    CHECK(r->eh.warningCount() > 0);
+    CHECK_EQ(r->eh.warningCount(), (size_t)0);
+    REQUIRE(r->program.definitions.size() == 1);
+    CHECK(r->program.definitions[0]->getName() == "main");
+}
+
+TEST_CASE("analyzer: top-level main may use return; and fall off its end") {
+    auto r = analyze("let x: i32 = 1; if x == 1 => return; x = 2;", "toplevel_bare");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: top-level main must return an integer") {
+    auto r = analyze("return \"s\";", "toplevel_str");
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: top-level code and fn main cannot both exist") {
+    auto r = analyze("<define> fn main(): i32 { return 0; } <!define> return 1;", "two_mains");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message.find("'main' is already the top-level code") != std::string::npos);
+    REQUIRE(error.notes.size() == 1);
+    CHECK_EQ(error.notes[0].position.line, (uint32_t)1);
+}
+
+TEST_CASE("analyzer: the main file cannot have expects") {
+    auto r = analyze("expects(a: i32); return a;", "main_expects");
+    CHECK(!r->analyzeOk);
+    CHECK(r->eh.errors()[0].message.find("cannot have 'expects'") != std::string::npos);
 }
 
 // -- Diagnostics: locations and recovery -----------------------------------

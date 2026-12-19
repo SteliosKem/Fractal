@@ -173,9 +173,10 @@ TEST_CASE("diagnostics: duplicate names carry a note at the first definition") {
 }
 
 TEST_CASE("diagnostics: diagnostics are sorted by position") {
+    // b's parameter shadows the global g: a warning between the two errors.
     auto r = buildJson(
-        "<define>\nfn a(): i32 { return q; }\nfn b(): i32 { return r; }\n"
-        "fn main(): i32 { return 0; }\n<!define>\nlet z = 1;\n",
+        "<define>\nlet g: i32 = 1;\nfn a(): i32 { return q; }\nfn b(g: i32): i32 { return r; }\n"
+        "<!define>\nreturn 0;\n",
         "sorted");
     size_t last = 0;
     for (const auto &d : r.doc["diagnostics"]) {

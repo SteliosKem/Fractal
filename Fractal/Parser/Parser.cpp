@@ -64,11 +64,11 @@ void Parser::synchronize() {
         if (match(SEMICOLON)) { advance(); break; }
         if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
             || match(CLASS) || match(RETURN) || match(IF) || match(WHILE)
-            || match(LOOP) || match(AT))
+            || match(LOOP) || match(AT) || match(EXPECTS))
             break;
-        // `<define>` / `<!define>` delimit the definition block.
-        if (match(LESS) && (peek().value == "define"
-                            || (peek().type == BANG && peek(2).value == "define")))
+        // `<define>` / `<external>` and their `<!...>` ends delimit sections.
+        bool external;
+        if (atSectionStart(external) || atSectionEnd())
             break;
         advance();
     }
@@ -84,7 +84,7 @@ static std::string describe(const Token& token) {
 void Parser::consume(TokenType type, const std::string& errorMessage) {
     // Name the define markers as a whole rather than as their first '<'.
     auto found = [&]() {
-        if (atDefineEnd()) return std::string("'<!define>'");
+        if (atSectionEnd()) return "'<!" + peek(2).value + ">'";
         return describe(currentToken());
     };
     if (currentToken().type == type) {
@@ -106,8 +106,18 @@ const Token& Parser::previous() const {
     return m_tokenList[m_currentIndex > 0 ? m_currentIndex - 1 : 0];
 }
 
-bool Parser::atDefineEnd() const {
-    return currentToken().type == LESS && peek().type == BANG && peek(2).value == "define";
+static bool isSectionName(const Token& token) {
+    return token.value == "define" || token.value == "external";
+}
+
+bool Parser::atSectionEnd() const {
+    return currentToken().type == LESS && peek().type == BANG && isSectionName(peek(2))
+        && peek(3).type == GREATER;
+}
+
+bool Parser::atSectionStart(bool& external) const {
+    external = peek().value == "external";
+    return currentToken().type == LESS && isSectionName(peek()) && peek(2).type == GREATER;
 }
 const Token& Parser::currentToken() const { return *m_currentToken; }
 
@@ -354,7 +364,15 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
 #define CONSUME_SEMICOLON() consume(SEMICOLON, "Expected ';'")
 #define CONSUME_DOUBLE_ARROW() consume(DOUBLE_ARROW, "Expected '=>'")
 
+// Records the line each statement starts on (for line markers in the output).
 StatementPtr Parser::parseStatement() {
+    const uint32_t line = currentToken().position.line;
+    StatementPtr statement = parseStatementAt();
+    if (statement && statement->line == 0) statement->line = line;
+    return statement;
+}
+
+StatementPtr Parser::parseStatementAt() {
     switch (currentToken().type) {
         case SEMICOLON:   return statementNull();
         case LEFT_BRACE:  return statementCompound();
@@ -364,6 +382,15 @@ StatementPtr Parser::parseStatement() {
         case WHILE:       return statementWhile();
         case BREAK:       return statementBreak();
         case CONTINUE:    return statementContinue();
+        case EXPECTS: {
+            // Consume the whole clause, then reject it.
+            Token token = currentToken();
+            parseExpects();
+            reportError({ "'expects' can only be used in a file's top-level code, "
+                          "outside <define> and outside any block",
+                          token.position });
+            return std::make_unique<NullStatement>();
+        }
         case LET:
         case CONST:
             // Local variable definition
@@ -415,7 +442,7 @@ StatementPtr Parser::statementCompound() {
 
     // Stop at `<!define>` too: a missing '}' should be reported there, not
     // as a confusing "expected an expression" on the define marker.
-    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atDefineEnd()) {
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atSectionEnd()) {
         statements.push_back(parseStatement());
         if (m_panicMode) synchronize();
     }
@@ -467,26 +494,90 @@ StatementPtr Parser::statementContinue() {
 
 // -- DEFINITIONS ------------------------------------------------------------
 
-void Parser::handleDefinitions() {
-    // Skip '<define>'
+void Parser::handleDefinitions(bool external) {
+    const std::string name = external ? "external" : "define";
+    // Skip '<define>' / '<external>'
     advance(); advance(); advance();
 
     DefinitionPtr ptr;
     while ((ptr = parseDefinition()) != nullptr) {
-        pushDefinition(std::move(ptr));
+        if (external) ptr = markExternal(std::move(ptr));
+        if (ptr) pushDefinition(std::move(ptr));
         if (m_panicMode) synchronize();
     }
 
-    if (!(currentToken().type == LESS && peek().type == BANG
-          && peek(2).value == "define" && peek(3).type == GREATER)) {
+    if (!atSectionEnd() || peek(2).value != name) {
         reportError(
-            { "Expected end of definition set '<!define>'", currentToken().position });
+            { "Expected end of definition set '<!" + name + ">'", currentToken().position });
     } else {
         advance(); advance(); advance(); advance();
     }
 }
 
+DefinitionPtr Parser::markExternal(DefinitionPtr definition) {
+    Definition* inner = definition.get();
+    if (auto* decorated = dynamic_cast<DecoratedDefinition*>(inner)) {
+        if (decorated->decorator != Decorator::External) {
+            Position position = previous().position;
+            if (auto* f = dynamic_cast<FunctionDefinition*>(decorated->definition.get()))
+                position = f->nameToken.position;
+            reportError({ "Only external declarations can be inside <external>", position });
+            return nullptr;
+        }
+        inner = decorated->definition.get();
+    }
+    if (auto* f = dynamic_cast<FunctionDefinition*>(inner)) {
+        if (!dynamic_cast<NullStatement*>(f->functionBody.get())) {
+            reportError({ "Functions inside <external> are declarations: end '"
+                              + f->nameToken.value + "' with ';' instead of a body",
+                          f->nameToken.position });
+            return nullptr;
+        }
+    } else if (auto* c = dynamic_cast<ClassDefinition*>(inner)) {
+        reportError({ "Classes cannot be external; define class '" + c->className
+                          + "' inside <define>",
+                      previous().position });
+        return nullptr;
+    }
+    if (inner != definition.get()) return definition;  // already @external
+    return std::make_unique<DecoratedDefinition>(Decorator::External, std::move(definition));
+}
+
+// expects(name: type, ...)[: returnType];
+std::unique_ptr<ExpectsClause> Parser::parseExpects() {
+    Token keyword = currentToken();
+    advance();
+    auto clause = std::make_unique<ExpectsClause>();
+    clause->keyword = keyword;
+    clause->returnType = std::make_shared<FundamentalType>(BasicType::Null);
+
+    consume(LEFT_PARENTHESIS, "Expected '(' after 'expects'");
+    while (!m_panicMode && !match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
+        Token* paramToken = m_currentToken;
+        consume(IDENTIFIER, "Expected a parameter name");
+        consume(COLON, "Expected ':' after parameter name to specify the parameter type");
+        if (m_panicMode) break;
+        clause->parameters.push_back(std::make_unique<Parameter>(*paramToken, parseType(), nullptr));
+        if (match(COMMA)) advance();
+        else if (!match(RIGHT_PARENTHESIS)) break;
+    }
+    consume(RIGHT_PARENTHESIS, "Expected ')' after the expected parameters");
+    if (match(COLON)) {
+        advance();
+        clause->returnType = parseType();
+    }
+    CONSUME_SEMICOLON();
+    return clause;
+}
+
 DefinitionPtr Parser::parseDefinition() {
+    const uint32_t line = currentToken().position.line;
+    DefinitionPtr definition = parseDefinitionAt();
+    if (definition && definition->line == 0) definition->line = line;
+    return definition;
+}
+
+DefinitionPtr Parser::parseDefinitionAt() {
     switch (currentToken().type) {
         case AT:       return parseDecoratedDefinition();
         case FUNCTION: return definitionFunction();
@@ -624,11 +715,31 @@ bool Parser::parse(const TokenList& tokens) {
     m_panicMode = false;
     advance();
     while (currentToken().type != SPECIAL_EOF) {
-        if (currentToken().type == LESS && peek().value == "define" && peek(2).type == GREATER) {
-            handleDefinitions();
+        bool external;
+        if (atSectionStart(external)) {
+            handleDefinitions(external);
             if (m_panicMode) synchronize();
             continue;
         }
+        if (match(EXPECTS)) {
+            Position at = currentToken().position;
+            auto clause = parseExpects();
+            if (m_panicMode) {
+                synchronize();
+            } else if (m_programFile.expects) {
+                reportError({ "A file can only have one 'expects'", at });
+            } else if (!m_programFile.statements.empty()) {
+                reportError({ "'expects' must come before the rest of the file's top-level code",
+                              at });
+            } else {
+                m_programFile.expects = std::move(clause);
+                if (m_programFile.codePosition.sourceFilePath.empty())
+                    m_programFile.codePosition = at;
+            }
+            continue;
+        }
+        if (m_programFile.codePosition.sourceFilePath.empty())
+            m_programFile.codePosition = currentToken().position;
         pushStatement(parseStatement());
         if (m_panicMode) synchronize();
     }

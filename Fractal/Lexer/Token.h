@@ -92,6 +92,7 @@ enum TokenType {
   INTERNAL,
   MATCH,
   CONST,
+  EXPECTS,
   KEY_I8,
   KEY_I16,
   KEY_I32,
@@ -173,6 +174,7 @@ const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"null", KEY_NULL},
     {"str", KEY_STR},
     {"match", MATCH},
+    {"expects", EXPECTS},
     {"const", CONST},
 };
 

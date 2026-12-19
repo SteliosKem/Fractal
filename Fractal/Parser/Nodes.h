@@ -36,6 +36,10 @@ namespace Fractal {
 		virtual ~Statement() = default;
 		virtual void accept(StatementVisitor& v) = 0;
 		virtual void print(uint8_t indent = 0) const {}
+		// 1-based source line the statement (or definition) starts on; 0 if
+		// unknown. Set by the parser; carried into the IR and the assembly as
+		// line markers.
+		uint32_t line{ 0 };
 	};
 
 	// Derives from Statement in order to be able to create variables in local scope
@@ -520,6 +524,9 @@ namespace Fractal {
 		TypePtr returnType;
 		ParameterList parameterList;
 		StatementPtr functionBody;
+		// Set when the function was made from the top-level code of this file
+		// (see combineFiles): `main` for the main file, the file's name otherwise.
+		std::filesystem::path topLevelOf{};
 	};
 
 	class VariableDefinition : public Definition {
@@ -589,11 +596,25 @@ namespace Fractal {
 		DefinitionPtr definition;
 	};
 
+	// `expects(a: i32, b: (i32)): i32;` at the top of a file: the parameters
+	// and return type of the function made from the file's top-level code.
+	struct ExpectsClause {
+		Token keyword;
+		ParameterList parameters;
+		TypePtr returnType;
+	};
+
 	struct ProgramFile {
 		DefinitionList definitions;
 
-		// Statements that are run when 'filename'() function is called from another file.
-		// In the case of the main project file, those statements act as the innards of the main() function that is called at execution
+		// The code outside <define> / <external>. In the main file it becomes
+		// `main`; in any other file a function named after the file, called
+		// from other files (see combineFiles).
 		StatementList statements;
+
+		// Where the top-level code starts (for errors about the whole of it).
+		Position codePosition{};
+		std::unique_ptr<ExpectsClause> expects{};
+		std::filesystem::path sourcePath{};
 	};
 }

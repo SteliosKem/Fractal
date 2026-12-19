@@ -226,6 +226,10 @@ namespace Fractal {
             : RegisterAllocation{};
 
         auto funcInstr = std::make_unique<FunctionDefInstruction>(function.name, InstructionList{});
+        funcInstr->line = function.line;
+        // The prologue and parameter moves belong to the definition's line
+        // (the emitter writes its marker after the label).
+        m_lastLine = function.line;
         m_currentList = &funcInstr->instructions;
 
         // Save the callee-saved registers this function will overwrite.
@@ -317,6 +321,12 @@ namespace Fractal {
     size_t CodeGenerator::lowerAt(size_t i) {
         const auto& body = m_function->body;
         const IR::Instruction& in = body[i];
+
+        // A marker wherever the source line changes.
+        if (in.line && in.line != m_lastLine) {
+            emit(std::make_unique<SourceLineInstruction>(in.line));
+            m_lastLine = in.line;
+        }
 
         // Compare-and-branch: `t = a < b; if t == 0 goto L` where t is not
         // used afterwards becomes `cmp a, b; jge L` (no 0/1 value at all).

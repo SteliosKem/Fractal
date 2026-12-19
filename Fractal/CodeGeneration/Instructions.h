@@ -31,7 +31,11 @@ namespace Fractal {
 		Label,
 		Call,
 		Push,
-		Pop
+		Pop,
+
+		// Not an instruction: marks where the code for a source line starts
+		// (emitted as a `; line N` comment).
+		SourceLine
 	};
 
 	enum class OperandType {
@@ -164,6 +168,15 @@ namespace Fractal {
 	using InstructionPtr = std::unique_ptr<Instruction>;
 	using InstructionList = std::vector<InstructionPtr>;
 
+	// `; line N`: the following instructions come from source line N.
+	class SourceLineInstruction : public Instruction {
+	public:
+		explicit SourceLineInstruction(uint32_t line) : line{ line } {}
+		INSTR_TYPE(SourceLine)
+		virtual void print() const override { std::cout << "; line " << line; }
+		uint32_t line;
+	};
+
 	class FunctionDefInstruction : public Instruction {
 	public:
 		FunctionDefInstruction(const std::string& name, InstructionList instructions)
@@ -181,6 +194,7 @@ namespace Fractal {
 		std::string name;
 		InstructionList instructions;
 		uint64_t stackAlloc{ 0 };
+		uint32_t line{ 0 };   // source line of the definition (0: generated)
 	};
 
 	class MoveInstruction : public Instruction {

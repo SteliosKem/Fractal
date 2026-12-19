@@ -118,7 +118,12 @@ namespace Fractal {
         ProgramFile* m_program{ nullptr };
         SymbolTable m_globalTable{};
         std::shared_ptr<const FunctionType> m_currentFunction{ nullptr };
-        std::string m_currentFunctionName{};
+        // "Function 'f'", or "The code of 'util.frc'" for a file's top-level code.
+        std::string m_currentFunctionLabel{};
+        // The main file's top-level code: `return;` and falling off the end exit with 0.
+        bool m_inTopLevelMain{ false };
+        // Any file's top-level code (its return type comes from `expects`).
+        bool m_inFileCode{ false };
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};

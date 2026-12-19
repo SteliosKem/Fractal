@@ -62,7 +62,16 @@ static Instruction jump(Op op, const std::string& label, Value a = {}) {
 }
 
 void IRBuilder::emit(Instruction instruction) {
+    instruction.line = m_line;
     if (m_function) m_function->body.push_back(std::move(instruction));
+}
+
+void IRBuilder::visitStatement(Statement* statement) {
+    if (!statement) return;
+    const uint32_t outer = m_line;
+    if (statement->line) m_line = statement->line;
+    statement->accept(*this);
+    m_line = outer;
 }
 
 Value IRBuilder::newTemp(Size size, const std::string& name) {
@@ -146,6 +155,8 @@ void IRBuilder::visit(FunctionDefinition& node) {
     m_program.functions.push_back({});
     m_function = &m_program.functions.back();
     m_function->name = node.nameToken.value;
+    m_function->line = node.line;
+    m_line = node.line;
     m_locals.clear();
     m_arrayParameters.clear();
     m_loops.clear();
@@ -175,13 +186,14 @@ void IRBuilder::visit(FunctionDefinition& node) {
         eliminateBoundsChecks(node, globals);
     }
 
-    if (node.functionBody) node.functionBody->accept(*this);
+    visitStatement(node.functionBody.get());
 
     // Falling off the end returns 0 (only reachable for functions without a
     // return type; the analyzer requires a return everywhere else).
     if (m_function->body.empty() || m_function->body.back().op != Op::Return)
         emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
     m_function = nullptr;
+    m_line = 0;
 }
 
 void IRBuilder::visit(VariableDefinition& node) {
@@ -261,7 +273,7 @@ void IRBuilder::visit(NullStatement& node) { (void)node; }
 
 void IRBuilder::visit(CompoundStatement& node) {
     for (auto& s : node.statements)
-        if (s) s->accept(*this);
+        visitStatement(s.get());
 }
 
 void IRBuilder::visit(ExpressionStatement& node) {
@@ -284,11 +296,11 @@ void IRBuilder::visit(IfStatement& node) {
 
     emit(jump(Op::JumpIfZero, node.elseBody ? elseLabel : endLabel,
               generate(node.condition.get())));
-    if (node.ifBody) node.ifBody->accept(*this);
+    visitStatement(node.ifBody.get());
     if (node.elseBody) {
         emit(jump(Op::Jump, endLabel));
         emit(jump(Op::Label, elseLabel));
-        node.elseBody->accept(*this);
+        visitStatement(node.elseBody.get());
     }
     emit(jump(Op::Label, endLabel));
 }
@@ -299,7 +311,7 @@ void IRBuilder::visit(LoopStatement& node) {
     m_loops.push_back({start, exit});
 
     emit(jump(Op::Label, start));
-    if (node.loopBody) node.loopBody->accept(*this);
+    visitStatement(node.loopBody.get());
     emit(jump(Op::Jump, start));
     emit(jump(Op::Label, exit));
 
@@ -313,7 +325,7 @@ void IRBuilder::visit(WhileStatement& node) {
 
     emit(jump(Op::Label, start));
     emit(jump(Op::JumpIfZero, exit, generate(node.condition.get())));
-    if (node.loopBody) node.loopBody->accept(*this);
+    visitStatement(node.loopBody.get());
     emit(jump(Op::Jump, start));
     emit(jump(Op::Label, exit));
 
@@ -581,6 +593,7 @@ void IRBuilder::addBoundsErrorHandler() {
     m_program.functions.push_back({});
     m_function = &m_program.functions.back();
     m_function->name = BoundsErrorHandler;
+    m_line = 0; // generated: no source line
     m_locals.clear();
     m_arrayParameters.clear();
 

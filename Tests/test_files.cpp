@@ -1,0 +1,266 @@
+// test_files.cpp
+// Programs made of several files: each test writes a project (build_config
+// plus sources), builds it with buildProject and JSON diagnostics, and runs
+// the result or inspects the reported errors.
+
+#include "test_framework.h"
+
+#include "Sequence/Sequence.h"
+#include "Utilities.h"
+#include "json.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <sstream>
+
+namespace {
+
+namespace fs = std::filesystem;
+using nlohmann::json;
+
+struct ProjectBuild {
+    bool ok;
+    json doc;
+    fs::path dir;
+    int exitCode{ -2 };  // -2: not run
+};
+
+bool toolsAvailable() {
+    static const bool available = std::system("which nasm > /dev/null 2>&1") == 0
+                               && std::system("which gcc > /dev/null 2>&1") == 0;
+    return available;
+}
+
+// Writes a project named "app" whose sources are `files` (paths relative to
+// src/; "app.frc" is the main file), builds it, and runs it if it built.
+ProjectBuild buildProject(const std::string &name, const std::map<std::string, std::string> &files) {
+    fs::path dir = fs::temp_directory_path() / ("fractal_files_" + name);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src");
+    Fractal::writeFile(
+        R"({"Name": "app", "SourcePath": "src", "BuildPath": "build", "Architecture": ")"
+            + Fractal::defaultArchitecture() + "\"}",
+        dir / "build_config.json");
+    for (const auto &[path, source] : files) {
+        fs::create_directories((dir / "src" / path).parent_path());
+        Fractal::writeFile(source, dir / "src" / path);
+    }
+
+    Fractal::BuildOptions options;
+    options.jsonDiagnostics = true;
+    std::ostringstream captured;
+    std::streambuf *saved = std::cout.rdbuf(captured.rdbuf());
+    bool ok = Fractal::buildProject(dir, options);
+    std::cout.rdbuf(saved);
+
+    ProjectBuild result{ ok, json::parse(captured.str()), dir };
+    if (ok) {
+        int raw = std::system(("\"" + result.doc["output"].get<std::string>() + "\"").c_str());
+#if defined(_WIN32) || defined(_WIN64)
+        result.exitCode = raw;
+#else
+        result.exitCode = (raw & 0x7f) != 0 ? -1 : (raw >> 8) & 0xff;
+#endif
+    } else {
+        for (const auto &d : result.doc["diagnostics"])
+            std::cerr << "    " << d["message"].get<std::string>() << "\n";
+    }
+    return result;
+}
+
+// The first diagnostic whose message contains `text`, or null.
+const json *findDiagnostic(const json &doc, const std::string &text) {
+    for (const auto &d : doc["diagnostics"])
+        if (d["message"].get<std::string>().find(text) != std::string::npos) return &d;
+    return nullptr;
+}
+
+std::string fileOf(const json &diagnostic) {
+    return fs::path(diagnostic["file"].get<std::string>()).filename().string();
+}
+
+} // namespace
+
+// -- Running programs -------------------------------------------------------
+
+TEST_CASE("files: the main file's top-level code is main") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("main_code", {{"app.frc", "let x: i32 = 40;\nreturn x + 2;\n"}});
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 42);
+}
+
+TEST_CASE("files: falling off the end or `return;` exits with 0") {
+    if (!toolsAvailable()) return;
+    auto end = buildProject("main_end", {{"app.frc", "let x: i32 = 1;\nx = x + 1;\n"}});
+    CHECK_EQ(end.exitCode, 0);
+    auto bare = buildProject("main_bare",
+                             {{"app.frc", "let x: i32 = 1;\nif x == 1 => return;\nreturn 5;\n"}});
+    CHECK_EQ(bare.exitCode, 0);
+}
+
+TEST_CASE("files: a file's code is a function named after the file") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("file_function", {
+        {"app.frc", "return square(7) - 9;\n"},
+        {"square.frc", "expects(x: i32): i32;\nreturn x * x;\n"},
+    });
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 40);
+}
+
+TEST_CASE("files: definitions are shared between all files without imports") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("shared", {
+        {"app.frc",
+         "let a: [i32, 4] = [1, 2, 3, 4];\n"
+         "let total: i64 = sum(a);\n"          // file function with an array parameter
+         "bump(&total);\n"                     // file function without a return value
+         "return triple(total) + OFFSET;\n"},  // fn and const from another file
+        {"sum.frc",
+         "expects(values: [i32]): i64;\n"
+         "let s: i64 = 0;\nlet i: i64 = 0;\n"
+         "while i < values.size => { s = s + values[i]; i = i + 1; }\n"
+         "return s;\n"},
+        {"bump.frc", "expects(p: (i64));\nif @p > 100 => return;\n@p = @p + 1;\n"},
+        {"lib/math.frc",  // a definitions-only file in a subfolder
+         "<define>\nconst OFFSET: i64 = 2;\nfn triple(x: i64): i64 { return 3 * x; }\n<!define>\n"},
+    });
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 35);  // 3 * (10 + 1) + 2
+}
+
+TEST_CASE("files: file functions call each other and are called before definition order") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("chain", {
+        {"app.frc", "return outer(3);\n"},
+        {"outer.frc", "expects(n: i32): i32;\nreturn inner(n) + 1;\n"},
+        {"inner.frc", "expects(n: i32): i32;\nif n == 0 => return 0;\nreturn outer(n - 1) * 2;\n"},
+    });
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 15);  // outer(0)=1, outer(1)=3, outer(2)=7, outer(3)=15
+}
+
+TEST_CASE("files: <external> declares C functions for every file") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("external_header", {
+        {"app.frc", "return distance(-5, 4);\n"},
+        {"distance.frc", "expects(a: i32, b: i32): i32;\nreturn abs(a - b);\n"},
+        {"c.frc", "<external>\nfn abs(x: i32): i32;\n<!external>\n"},
+    });
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 9);
+}
+
+TEST_CASE("files: an old-style fn main still works") {
+    if (!toolsAvailable()) return;
+    auto r = buildProject("old_main", {
+        {"app.frc", "<define>\nfn main(): i32 { return helper(); }\n<!define>\n"},
+        {"helper.frc", "expects(): i32;\nreturn 6;\n"},
+    });
+    CHECK(r.ok);
+    CHECK_EQ(r.exitCode, 6);
+}
+
+// -- Errors -------------------------------------------------------------------
+
+TEST_CASE("files: errors in several files are all reported, each in its file") {
+    auto r = buildProject("errors_two_files", {
+        {"app.frc", "return 0\n"},              // parser error
+        {"broken.frc", "let x = 1 $ 2;\n"},     // lexer error
+    });
+    CHECK(!r.ok);
+    const json *parser = findDiagnostic(r.doc, "Expected ';'");
+    const json *lexer = nullptr;
+    for (const auto &d : r.doc["diagnostics"])
+        if (d["stage"] == "lexer") lexer = &d;
+    REQUIRE(parser != nullptr);
+    REQUIRE(lexer != nullptr);
+    CHECK(fileOf(*parser) == "app.frc");
+    CHECK(fileOf(*lexer) == "broken.frc");
+}
+
+TEST_CASE("files: wrong arguments to a file function") {
+    auto r = buildProject("errors_args", {
+        {"app.frc", "return square(\"x\");\n"},
+        {"square.frc", "expects(x: i32): i32;\nreturn x * x;\n"},
+    });
+    CHECK(!r.ok);
+    CHECK(findDiagnostic(r.doc, "Argument 1 of 'square'") != nullptr);
+}
+
+TEST_CASE("files: a file with a return type must return on every path") {
+    auto r = buildProject("errors_paths", {
+        {"app.frc", "return f(1);\n"},
+        {"f.frc", "expects(x: i32): i32;\nif x > 0 => return 1;\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "The code of 'f.frc' does not return a value");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "f.frc");
+    CHECK_EQ((*d)["range"]["start"]["line"].get<int>(), 1);  // at its expects
+}
+
+TEST_CASE("files: a file without a return type cannot return a value") {
+    auto r = buildProject("errors_no_type", {
+        {"app.frc", "g();\n"},
+        {"g.frc", "return 3;\n"},
+    });
+    CHECK(!r.ok);
+    CHECK(findDiagnostic(r.doc, "The code of 'g.frc' has no return type") != nullptr);
+}
+
+TEST_CASE("files: a file name that is not an identifier cannot be called") {
+    auto r = buildProject("errors_name", {
+        {"app.frc", "return 0;\n"},
+        {"my-file.frc", "let x = 1;\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "'my-file' is not a valid function name");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "my-file.frc");
+}
+
+TEST_CASE("files: two files with the same name in different folders") {
+    auto r = buildProject("errors_same_name", {
+        {"app.frc", "return 0;\n"},
+        {"a/util.frc", "let x = 1;\n"},
+        {"b/util.frc", "let y = 2;\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "Function 'util' is already defined");
+    REQUIRE(d != nullptr);
+    REQUIRE((*d)["notes"].size() == 1);
+    CHECK((*d)["notes"][0]["file"] != (*d)["file"]);
+}
+
+TEST_CASE("files: a name defined in two files points at both") {
+    auto r = buildProject("errors_duplicate", {
+        {"app.frc", "<define>\nfn helper(): i32 { return 1; }\n<!define>\nreturn helper();\n"},
+        {"other.frc", "<define>\nfn helper(): i32 { return 2; }\n<!define>\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "Function 'helper' is already defined");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "other.frc");
+    CHECK(fileOf((*d)["notes"][0]) == "app.frc");
+}
+
+TEST_CASE("files: a program without code to run") {
+    auto r = buildProject("errors_no_main", {
+        {"app.frc", "<define>\nfn f(): i32 { return 1; }\n<!define>\n"},
+    });
+    CHECK(!r.ok);
+    const json *d = findDiagnostic(r.doc, "The program has no code to run");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "app.frc");
+}
+
+TEST_CASE("files: the main file must exist") {
+    auto r = buildProject("errors_no_main_file", {{"other.frc", "return 0;\n"}});
+    CHECK(!r.ok);
+    CHECK(findDiagnostic(r.doc, "app.frc does not exist") != nullptr);
+}

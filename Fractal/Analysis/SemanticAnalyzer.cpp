@@ -103,22 +103,6 @@ static bool alwaysReturns(Statement* s) {
     return false;
 }
 
-// Best-effort source position of a statement, for diagnostics.
-static Position statementPosition(Statement* s) {
-    if (auto* n = dynamic_cast<VariableDefinition*>(s)) return n->nameToken.position;
-    if (auto* n = dynamic_cast<FunctionDefinition*>(s)) return n->nameToken.position;
-    if (auto* n = dynamic_cast<ExpressionStatement*>(s)) return n->expressionPos;
-    if (auto* n = dynamic_cast<ReturnStatement*>(s)) return n->token.position;
-    if (auto* n = dynamic_cast<BreakStatement*>(s)) return n->token.position;
-    if (auto* n = dynamic_cast<ContinueStatement*>(s)) return n->token.position;
-    if (auto* n = dynamic_cast<IfStatement*>(s)) return exprPosition(n->condition.get());
-    if (auto* n = dynamic_cast<WhileStatement*>(s)) return exprPosition(n->condition.get());
-    if (auto* n = dynamic_cast<LoopStatement*>(s)) return statementPosition(n->loopBody.get());
-    if (auto* n = dynamic_cast<CompoundStatement*>(s))
-        return n->statements.empty() ? Position{} : statementPosition(n->statements.front().get());
-    return {};
-}
-
 // Size in bytes of the value a pointer of type `pointerType` points at.
 static int64_t pointeeSize(const TypePtr& pointerType) {
     return typeByteSize(std::static_pointer_cast<const PointerType>(pointerType)->pointingType);
@@ -291,12 +275,8 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
         failed |= !m_ok;
     }
 
-    if (!m_program->statements.empty())
-        m_errorHandler->reportWarning(
-            {"Statements outside <define> are checked but not compiled; "
-             "put executable code inside fn main()",
-             statementPosition(m_program->statements.front().get())});
-
+    // Top-level code is normally turned into functions by combineFiles()
+    // first; if it was not, it is still checked.
     pushScope();
     for (auto& statement : m_program->statements) {
         m_ok = true;
@@ -886,9 +866,9 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
 
     // `return;` is only valid where there is nothing to return.
     if (!node.expression) {
-        if (!returnsNothing) {
+        if (!returnsNothing && !m_inTopLevelMain) {
             m_errorHandler->reportError(
-                {"Function '" + m_currentFunctionName + "' must return a value of type '"
+                {m_currentFunctionLabel + " must return a value of type '"
                      + m_currentFunction->returnType->typeName() + "'",
                  node.token.position});
             m_ok = false;
@@ -902,8 +882,9 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
     Position valuePos = exprPosition(node.expression.get());
     if (returnsNothing) {
         m_errorHandler->reportError(
-            {"Function '" + m_currentFunctionName + "' has no return type, so it cannot return "
-             "a value; write `return;` or give it a return type",
+            {m_currentFunctionLabel + " has no return type, so it cannot return a value; "
+             "write `return;` or give it a return type"
+             + std::string(m_inFileCode ? " (in its `expects(...): type`)" : ""),
              valuePos.sourceFilePath.empty() ? node.token.position : valuePos});
         m_ok = false;
         return;
@@ -973,19 +954,25 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
 
     m_currentFunction =
         std::static_pointer_cast<const FunctionType>(m_globalTable[node.nameToken.value].type);
-    m_currentFunctionName = node.nameToken.value;
+    m_currentFunctionLabel = node.topLevelOf.empty()
+        ? "Function '" + node.nameToken.value + "'"
+        : "The code of '" + node.topLevelOf.filename().string() + "'";
+    m_inFileCode = !node.topLevelOf.empty();
+    m_inTopLevelMain = m_inFileCode && node.nameToken.value == "main";
     analyze(node.functionBody);
 
-    // A function with a return type must not fall off its end.
-    if (m_ok && !isFundamental(node.returnType, BasicType::Null)
+    // A function with a return type must not fall off its end (the main
+    // file's code may: it exits with 0).
+    if (m_ok && !m_inTopLevelMain && !isFundamental(node.returnType, BasicType::Null)
         && !alwaysReturns(node.functionBody.get())) {
         m_errorHandler->reportError(
-            {"Function '" + node.nameToken.value + "' does not return a value on every path",
+            {m_currentFunctionLabel + " does not return a value on every path",
              node.nameToken.position});
         m_ok = false;
     }
 
     m_currentFunction = nullptr;
+    m_inTopLevelMain = m_inFileCode = false;
     popScope();
 }
 

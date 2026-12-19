@@ -921,3 +921,113 @@ assembler was checked by hand with a fake `nasm` on `PATH`.
 2. Fix-it suggestions (e.g. a missing `;` with its insertion point).
 3. More notes: e.g. "declared here" for a call with wrong arguments, or the
    function signature for a bad `return`.
+
+---
+
+# Source line markers
+
+Each IR instruction now records the source line of the statement it came
+from (`IR::Instruction::line`, `IR::Function::line`), and both the IR
+listing (`-v`) and the generated assembly show a `; line N` comment wherever
+the line changes. Editors use them to match source lines to instructions
+(Fractal Editor's Compiler Explorer highlights the instructions for the
+line under the cursor).
+
+- **Parser:** every statement and definition records the line it starts on
+  (`Statement::line`), set in `parseStatement()` / `parseDefinition()`.
+- **IRBuilder:** `emit()` stamps the current line; `visitStatement()` sets
+  it for a statement's code and restores the enclosing statement's line
+  afterwards, so a loop's jump back and an `if`'s end label carry the
+  `while` / `if` line. The bounds-check handler has no line.
+- **CodeGenerator:** a `SourceLine` pseudo-instruction is inserted wherever
+  the IR line changes; validation ignores it. The function's own line is
+  written after its label (it covers the prologue and parameter moves).
+- **Emission:** `SourceLine` becomes `    ; line N` (a NASM comment, so the
+  assembled code is unchanged).
+
+**Tests: 222 → 226** (`Tests/test_lines.cpp`): lines on IR instructions
+(including the loop's jump back), the exact marker sequence in the IR
+listing and in the assembly, and no markers in generated code.
+
+# Programs with several files, `expects` and `<external>`
+
+## What changed for programs
+
+- **Top-level code runs.** The code outside `<define>` / `<external>` used to
+  be type-checked and dropped (with a warning). In the main file it is now
+  the program: it is compiled as `main(): i32`, `return n;` sets the exit
+  code, and `return;` or reaching the end exits with 0. Programs with
+  `fn main` in `<define>` and no top-level code still work; having both is an
+  error that points at `fn main`, with a note where the top-level code starts.
+- **Projects compile every file.** `Fractal build` compiles every `.frc` file
+  under `SourcePath` (subfolders included); `<Name>.frc` is the main file.
+  All definitions of all files are visible everywhere, without imports.
+- **A non-main file's code is a function named after the file**
+  (`src/square.frc` → `square`), callable from any file.
+- **`expects(name: type, ...)[: type];`** before a file's code declares that
+  function's parameters (same syntax as `fn`, array parameters included) and
+  return type. No `: type`, or no `expects`, means it returns nothing.
+- **`<external> … <!external>`**: every declaration in it is `@external`.
+  Functions end with `;`; a body, a class or `@internal` there is an error.
+- `expects` is a keyword now.
+- `Fractal create` writes a sample that uses top-level code and `<external>`.
+
+## How
+
+- Parser: `<external>` sections (`handleDefinitions(external)`,
+  `markExternal`); `expects` parsed at the top level into
+  `ProgramFile::expects`, rejected in blocks and functions, after code, or
+  twice; `ProgramFile::codePosition` records where the code starts.
+  Section starts and ends are recognized for both `define` and `external`
+  (`atSectionStart` / `atSectionEnd`), including in error recovery.
+- New `combineFiles` (`Fractal/Parser/CombineFiles.{h,cpp}`) merges the
+  parsed files into one `ProgramFile` and wraps each file's code in a
+  `FunctionDefinition` (marked with `topLevelOf`). It checks: `expects` in
+  the main file, `fn main` plus top-level code, file names that aren't
+  identifiers. Duplicate names across files (including two `util.frc` in
+  different folders) are the analyzer's usual "already defined" error, with
+  the note in the other file.
+- Analyzer: in the main file's code `return;` and falling off the end are
+  allowed; messages about a file's code say "The code of 'f.frc'" instead of
+  naming a function the user never wrote. The "not compiled" warning and its
+  helper are gone.
+- Sequence: lexes and parses each file separately (one broken file doesn't
+  hide another's errors), combines them, and reports "The program has no code
+  to run" when there is no `main`. A missing main file is an error.
+- Codegen and IR are unchanged: the generated functions are ordinary ones.
+
+## Tests
+
+27 new tests. The suite now has 253, which includes the 4 in
+`Tests/test_lines.cpp` from the separate, uncommitted line-marker work.
+- `Tests/test_files.cpp` (16): whole projects built and run — top-level main
+  (exit code, falling off the end, `return;`), a file function with
+  `expects`, definitions shared across files (array parameter, pointer
+  parameter without a return value, `const` and `fn` from a subfolder file),
+  file functions calling each other recursively, `<external>` in its own
+  file, old-style `fn main`; errors in two files reported in their files,
+  wrong arguments, missing return path, returning a value without a type,
+  invalid file name, same file name in two folders, a name defined in two
+  files, no code to run, missing main file.
+- Parser (7): `expects` parameters and return type, placement rules,
+  rejection in blocks and functions; `<external>` marking, explicit
+  `@external`, bodies / `@internal` / classes rejected, mismatched end marker.
+- Analyzer (net +4): the warning test became "top-level code becomes main", plus
+  `return;` / end in main, a non-integer return, `fn main` plus code, and
+  `expects` in the main file. "return outside a function" is now valid.
+- Found while testing: `expects` inside a block reported an error without
+  consuming it, so the block parser looped forever; the clause is now always
+  consumed first.
+
+## Also updated
+
+README ("File structure", new "Programs with several files", sample,
+project configuration, build steps) and the Fractal skill, which now has a
+multi-file example (compiled and run).
+
+## Next steps
+
+1. Several files without a project: `Fractal -f main.frc other.frc`.
+2. Per-file privacy: `@internal` is parsed but not enforced; it could make a
+   definition visible only inside its own file.
+3. Calling a file's code with named or default parameters.

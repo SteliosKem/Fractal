@@ -110,6 +110,9 @@ private:
     void storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t object, int64_t offset);
 
     void emit(IR::Instruction instruction);
+    // Visits a statement with its line as the current line, then restores
+    // the enclosing statement's (so a loop's closing jump keeps its line).
+    void visitStatement(Statement* statement);
     IR::Value newTemp(Size size, const std::string& name = "");
     std::string newLabel(const std::string& prefix);
     IR::Value lookupVariable(const std::string& name);
@@ -125,6 +128,7 @@ private:
 
     IR::Program m_program;
     IR::Function* m_function{ nullptr };
+    uint32_t m_line{ 0 };   // source line stamped on emitted instructions
     std::unordered_map<std::string, IR::Value> m_locals;
     std::unordered_map<std::string, IR::Value> m_globals;
 

@@ -181,6 +181,9 @@ namespace Fractal {
         case InstructionType::Push:
             emitPush(instruction);
             return;
+        case InstructionType::SourceLine:
+            writeILine("; line " + std::to_string(static_cast<const SourceLineInstruction*>(instruction)->line));
+            return;
         default:
             return;
         }
@@ -192,6 +195,8 @@ namespace Fractal {
         const std::string sym = mangle(functionDefinition->name);
         writeLine("global " + sym);
         label(sym);
+        if (functionDefinition->line)
+            writeILine("; line " + std::to_string(functionDefinition->line));
 
         emitFunctionPrologue(functionDefinition->stackAlloc);
 

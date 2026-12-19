@@ -230,3 +230,76 @@ TEST_CASE("parser: `return;` without a value parses") {
     auto r = parse("<define> fn f() { return; } <!define>", "bare_return");
     CHECK(r.ok);
 }
+
+// -- Files: expects and <external> --------------------------------------------
+
+TEST_CASE("parser: expects records parameters and return type") {
+    auto r = parse("expects(a: i32, b: (i64)): i64;\nreturn a;", "expects_ok");
+    CHECK(r.ok);
+    REQUIRE(r.program.expects != nullptr);
+    REQUIRE(r.program.expects->parameters.size() == 2);
+    CHECK(r.program.expects->parameters[0]->nameToken.value == "a");
+    CHECK(r.program.expects->parameters[1]->nameToken.value == "b");
+    CHECK(r.program.expects->returnType->typeName() == "i64");
+    CHECK_EQ(r.program.statements.size(), size_t{1});
+    CHECK_EQ(r.program.codePosition.line, (uint32_t)1);
+}
+
+TEST_CASE("parser: expects without a return type returns nothing") {
+    auto r = parse("expects();", "expects_empty");
+    CHECK(r.ok);
+    REQUIRE(r.program.expects != nullptr);
+    CHECK(r.program.expects->parameters.empty());
+    CHECK(r.program.expects->returnType->typeName() == "null");
+}
+
+TEST_CASE("parser: expects may follow definitions but not code") {
+    auto ok = parse("<define> fn f(): i32 { return 1; } <!define>\nexpects(a: i32);\nreturn;",
+                    "expects_after_define");
+    CHECK(ok.ok);
+    auto late = parse("let x = 1;\nexpects(a: i32);", "expects_late");
+    CHECK(!late.ok);
+    CHECK(late.errors[0].message.find("must come before") != std::string::npos);
+    auto twice = parse("expects(a: i32);\nexpects(b: i32);", "expects_twice");
+    CHECK(!twice.ok);
+    CHECK(twice.errors[0].message.find("only have one 'expects'") != std::string::npos);
+}
+
+TEST_CASE("parser: expects is rejected inside blocks and functions") {
+    auto block = parse("if 1 => { expects(a: i32); }", "expects_block");
+    CHECK(!block.ok);
+    CHECK(block.errors[0].message.find("top-level code") != std::string::npos);
+    auto fn = parse("<define> fn f() { expects(a: i32); } <!define>", "expects_fn");
+    CHECK(!fn.ok);
+}
+
+TEST_CASE("parser: <external> marks every declaration external") {
+    auto r = parse("<external>\nfn puts(s: str): i32;\nfn abs(x: i32): i32;\n<!external>",
+                   "external_ok");
+    CHECK(r.ok);
+    REQUIRE(r.program.definitions.size() == 2);
+    for (auto &definition : r.program.definitions) {
+        auto *decorated = dynamic_cast<Fractal::DecoratedDefinition *>(definition.get());
+        REQUIRE(decorated != nullptr);
+        CHECK(decorated->decorator == Fractal::Decorator::External);
+    }
+}
+
+TEST_CASE("parser: <external> keeps an explicit @external and rejects bodies") {
+    auto explicitDecorator = parse("<external> @external fn abs(x: i32): i32; <!external>",
+                                   "external_explicit");
+    CHECK(explicitDecorator.ok);
+    auto body = parse("<external> fn f(): i32 { return 1; } <!external>", "external_body");
+    CHECK(!body.ok);
+    CHECK(body.errors[0].message.find("instead of a body") != std::string::npos);
+    auto internal = parse("<external> @internal fn f(): i32; <!external>", "external_internal");
+    CHECK(!internal.ok);
+    auto cls = parse("<external> class C { } <!external>", "external_class");
+    CHECK(!cls.ok);
+}
+
+TEST_CASE("parser: sections must be closed by their own marker") {
+    auto r = parse("<external> fn abs(x: i32): i32; <!define>", "external_mismatch");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("'<!external>'") != std::string::npos);
+}

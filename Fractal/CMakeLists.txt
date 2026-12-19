@@ -21,6 +21,8 @@ set(FRACTAL_CORE_SOURCES
     Parser/Nodes.h
     Parser/Parser.h
     Parser/Parser.cpp
+    Parser/CombineFiles.h
+    Parser/CombineFiles.cpp
 
     Analysis/SemanticAnalyzer.h
     Analysis/SemanticAnalyzer.cpp

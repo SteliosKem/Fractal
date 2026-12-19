@@ -115,6 +115,7 @@ struct Instruction {
     std::string label;        // Jump*, Label, Call (function), StringAddress
     std::vector<Value> args;  // Call
     bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
+    uint32_t line{ 0 };       // source line it came from (0: generated, no line)
 };
 
 struct TempInfo {
@@ -125,6 +126,7 @@ struct TempInfo {
 
 struct Function {
     std::string name;
+    uint32_t line{ 0 };                // source line of the definition (0: generated)
     std::vector<Value> params;         // temps, in parameter order
     std::vector<TempInfo> temps;       // indexed by temp id
     std::vector<int64_t> stackObjects; // byte size, indexed by stack object id

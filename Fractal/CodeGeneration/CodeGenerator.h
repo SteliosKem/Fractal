@@ -89,6 +89,7 @@ private:
     // Lowers body[i] (and body[i + 1] when the two fuse); returns how many
     // IR instructions were consumed.
     size_t lowerAt(size_t i);
+    uint32_t m_lastLine{ 0 };   // source line of the last SourceLine marker
     // The register holding an address operand: its own register if the
     // value is already in one, else r10 after loading it there.
     Register addressRegister(const IR::Value& address);

@@ -9,8 +9,10 @@
 #include "CodeEmission/IntelCodeEmission.h"
 #include "CodeGeneration/CodeGenerator.h"
 #include "Lexer/Lexer.h"
+#include "Parser/CombineFiles.h"
 #include "Parser/Parser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -98,16 +100,16 @@ std::string defaultArchitecture() {
 bool createProject(const std::filesystem::path &projectDir, const Project &project) {
     writeFile(json(project).dump(), projectDir / "build_config.json");
 
-    std::string sampleCode = R"(/* Sample Fractal main file.
-This file has the same name as the project. Program execution starts at fn main(). */
+    std::string sampleCode = R"(/* Sample Fractal main file. It has the same name as the project.
+The code outside <define> and <external> is the program: it runs from the top.
+Every other .frc file in this folder is part of the program too; its top-level
+code can be called as a function named after the file. */
 
-<define>
+<external>
+fn puts(text: str): i32;
+<!external>
 
-fn main(): i32 {
-    return 0;
-}
-
-<!define>
+puts("Hello from Fractal!");
 )";
 
     std::filesystem::path srcDir = projectDir / project.srcPath;
@@ -128,40 +130,62 @@ static bool parseArchitecture(const std::string &arch, Platform &platform) {
     return false;
 }
 
-// Runs the compiler pipeline on a single source file and writes <stem>.asm,
-// <stem>.o, and the final native executable into outDir. The stem is the
-// source file's name without extension. Diagnostics go to `errorHandler`;
-// `produced` is set to the executable's path on success.
-static bool compilePipeline(const std::filesystem::path &sourceFile,
+// Runs the compiler pipeline on the program's source files (sources[0] is
+// the main file) and writes <stem>.asm, <stem>.o, and the final native
+// executable into outDir. The stem is the main file's name without
+// extension. Diagnostics go to `errorHandler`; `produced` is set to the
+// executable's path on success.
+static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             const std::filesystem::path &outDir,
                             Platform platform,
                             const BuildOptions &options,
                             ErrorHandler &errorHandler,
                             std::filesystem::path &produced) {
-    Lexer lexer(&errorHandler);
-    Parser parser(&errorHandler);
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation);
     codeGenerator.setBoundsChecks(options.boundsChecks);
     IntelCodeEmission emitter{};
+    const std::filesystem::path &sourceFile = sources.front();
 
-    errorHandler.setStage(Stage::Lexer);
-    if (!lexer.analyze(sourceFile)) return false;
-    if (options.verbose) lexer.print();
+    // Each file is lexed and parsed on its own, so one broken file does not
+    // hide the errors of the others.
+    std::vector<ProgramFile> files;
+    bool parsed = true;
+    for (const auto &source : sources) {
+        Lexer lexer(&errorHandler);
+        errorHandler.setStage(Stage::Lexer);
+        if (!lexer.analyze(source)) { parsed = false; continue; }
+        if (options.verbose) lexer.print();
 
-    errorHandler.setStage(Stage::Parser);
-    if (!parser.parse(lexer.getTokenList())) return false;
-    if (options.verbose) {
-        for (auto &definition : parser.definitions()) definition->print();
-        for (auto &statement : parser.statements()) statement->print();
+        Parser parser(&errorHandler);
+        errorHandler.setStage(Stage::Parser);
+        parsed &= parser.parse(lexer.getTokenList());
+        files.push_back(std::move(parser.program()));
+        files.back().sourcePath = source;
     }
+    if (!parsed || errorHandler.hasErrors()) return false;
 
     errorHandler.setStage(Stage::Analyzer);
-    if (!semanticAnalyzer.analyze(&parser.program())) return false;
+    ProgramFile program;
+    if (!combineFiles(files, 0, program, &errorHandler)) return false;
+    if (!hasMain(program)) {
+        Position start;
+        start.sourceFilePath = sourceFile;
+        start.line = 1;
+        errorHandler.reportError(
+            {"The program has no code to run: write it outside <define> in '"
+                 + sourceFile.filename().string() + "'",
+             start});
+        return false;
+    }
+    if (options.verbose)
+        for (auto &definition : program.definitions) definition->print();
+
+    if (!semanticAnalyzer.analyze(&program)) return false;
 
     errorHandler.setStage(Stage::CodeGen);
-    const auto &instructions = codeGenerator.generate(parser.program(), platform);
+    const auto &instructions = codeGenerator.generate(program, platform);
     // Unsupported features report errors during codegen; never assemble the
     // incomplete output.
     if (errorHandler.hasErrors()) return false;
@@ -274,11 +298,30 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
             return false;
         }
 
-        std::filesystem::path sourceFile =
-            projectDir / project.srcPath / (project.name + ".frc");
+        // Every .frc file under SourcePath is part of the program; the one
+        // named after the project is the main file.
+        std::filesystem::path srcDir = projectDir / project.srcPath;
+        std::filesystem::path mainFile = srcDir / (project.name + ".frc");
+        if (!std::filesystem::exists(mainFile)) {
+            errorHandler.reportError(
+                {"The main file " + mainFile.string() + " does not exist", Position{}});
+            return false;
+        }
+        std::vector<std::filesystem::path> others;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(srcDir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_regular_file() && it->path().extension() == ".frc"
+                && !std::filesystem::equivalent(it->path(), mainFile))
+                others.push_back(it->path());
+        }
+        std::sort(others.begin(), others.end());
+        std::vector<std::filesystem::path> sources{ mainFile };
+        sources.insert(sources.end(), others.begin(), others.end());
+
         std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
 
-        return compilePipeline(sourceFile, outDir, platform, options, errorHandler, produced);
+        return compilePipeline(sources, outDir, platform, options, errorHandler, produced);
     });
 }
 
@@ -299,7 +342,7 @@ bool buildSingleFile(const std::filesystem::path &sourceFile,
             ? sourceFile.parent_path()
             : outDir;
 
-        return compilePipeline(sourceFile, target, platform, options, errorHandler, produced);
+        return compilePipeline({ sourceFile }, target, platform, options, errorHandler, produced);
     });
 }
 

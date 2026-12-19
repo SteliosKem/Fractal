@@ -172,8 +172,10 @@ hello/
 └── build/               # populated on `Fractal build`
 ```
 
-The file `src/<project>.frc` is the **main file** — statements outside the
-`<define>...<!define>` block run at program start, equivalent to a `main()`.
+The file `src/<project>.frc` is the **main file**: its code outside
+`<define>` / `<external>` is the program, run from the top. Every other `.frc`
+file under `src/` (subfolders included) is part of the program too; see
+[Programs with several files](#programs-with-several-files).
 
 ---
 
@@ -193,7 +195,7 @@ The file `src/<project>.frc` is the **main file** — statements outside the
 | Field          | Description                                                 |
 | -------------- | ----------------------------------------------------------- |
 | `Name`         | Project name. The main source file must be `<Name>.frc`.    |
-| `SourcePath`   | Directory holding `.frc` sources, relative to project root. |
+| `SourcePath`   | Directory holding `.frc` sources, relative to project root. Every `.frc` file in it, subfolders included, is compiled. |
 | `BuildPath`    | Output directory for intermediate `.asm`/`.o` and binaries. |
 | `Architecture` | `x86_64-intel-win` or `x86_64-intel-mac`.                   |
 
@@ -204,35 +206,32 @@ The file `src/<project>.frc` is the **main file** — statements outside the
 ### Sample
 
 ```frc
-/* Definitions go inside <define>...<!define>.
-   Program execution starts at fn main(). */
+/* Definitions go inside <define>...<!define>; C functions inside
+   <external>...<!external>. The code outside them runs from the top. */
+
+<external>
+fn printf(fmt: str, value: i32): i32;
+<!external>
 
 <define>
-
-@external
-fn printf(fmt: str, value: i32): i32;
-
 let counter: i32 = 10;      // global; initializer must be an integer constant
-
-fn main(): i32 {
-    let result: i32 = add(2, 3);   // functions may be used before their definition
-
-    let p: (i32) = &result;     // (T) is a pointer to T
-    let v:  i32  = @p;          // @ dereferences a pointer
-
-    if v == 5 => {
-        printf("v = %d\n", v);
-    } else {
-        printf("unexpected %d\n", v);
-    }
-    return 0;
-}
 
 fn add(a: i32, b: i32): i32 {
     return a + b;
 }
-
 <!define>
+
+let result: i32 = add(2, 3);
+
+let p: (i32) = &result;     // (T) is a pointer to T
+let v:  i32  = @p;          // @ dereferences a pointer
+
+if v == 5 => {
+    printf("v = %d\n", v);
+} else {
+    printf("unexpected %d\n", v);
+}
+return 0;                   // the exit code; without it the program exits with 0
 ```
 
 ### Source files
@@ -244,17 +243,62 @@ fn add(a: i32, b: i32): i32 {
 
 ### File structure
 
-Each source file has two sections:
+A source file has up to three parts, in any order and any number of times:
 
 ```
 <define>
     // definitions: fn, let, const, class, decorated definitions
 <!define>
+
+<external>
+    // declarations of C functions and variables; each is @external
+<!external>
+
+// code: statements, run from the top
 ```
 
-Execution starts at `fn main(): i32`. Statements written outside
-`<define>...<!define>` are parsed and type-checked, but not compiled; the
-compiler warns when it finds any.
+- **The main file's code is the program.** It is compiled as `main(): i32`:
+  `return n;` sets the exit code; `return;` or reaching the end exits with 0.
+  A program can instead define `fn main(): i32` in `<define>` and have no
+  top-level code (the older style); having both is an error.
+- **Everything in `<external>` is `@external`**: functions are declared with
+  `;` instead of a body (`fn puts(s: str): i32;`). Writing `@external` there
+  is allowed but redundant; bodies, classes and `@internal` are errors.
+
+### Programs with several files
+
+In a project every `.frc` file under `SourcePath` is compiled into one
+program. No imports are needed: every definition (`<define>` and
+`<external>`) in any file can be used in every other file.
+
+The code of a file other than the main file becomes a function named after
+the file (`src/square.frc` → `square`), which any file can call. Its
+parameters and return type come from an `expects` line before the code:
+
+```frc
+// src/square.frc
+expects(x: i32): i32;
+return x * x;
+```
+
+```frc
+// src/app.frc (the main file)
+let n: i32 = square(7);     // 49
+```
+
+- `expects(name: type, ...)` uses the same parameter syntax as `fn`, including
+  array parameters (`expects(values: [i32]): i64;`). `: type` is the return
+  type; without it the file returns nothing (`return;` leaves early).
+- Without `expects`, a file's code takes no parameters and returns nothing.
+- A file with neither code nor `expects` only contributes its definitions.
+- `expects` must come before the file's code (definitions may come first),
+  once per file, and not in the main file.
+- The file name must be a valid identifier that is not a keyword, and two
+  files with code can't share a name even in different folders.
+- Variables declared in a file's code are local to that call, like in any
+  function; to share state, use globals in `<define>`.
+
+`Fractal -f file.frc` compiles a single file; that file is the main file.
 
 ### Types
 
@@ -436,11 +480,15 @@ debugging). The IR:
 
 ```
 fn sum(t0.p:i64, t1.n:i32):
+    ; line 3
     t2.total:i32 = 0
+    ; line 4
     t3.i:i32 = 0
+    ; line 5
 .While1:
     t4:i32 = t3.i < t1.n
     if t4 == 0 goto .EndWhile2
+    ; line 6
     t5:i64 = sext t3.i
     t6:i64 = t5 * 4
     t7:i64 = t0.p + t6
@@ -453,15 +501,42 @@ fn sum(t0.p:i64, t1.n:i32):
 Temps named after a variable (`t2.total`) are that variable; `stack0[8]` is
 byte 8 of a local array; `@name` is a global.
 
+#### Source line markers
+
+Every IR instruction records the line of the statement it came from. The IR
+listing and the generated assembly show `; line N` wherever the line
+changes, so a tool (or a person) can match instructions to source lines:
+
+```nasm
+_sum:
+    ; line 2          ; the definition: prologue and parameter moves
+    push rbp
+    ...
+    ; line 5
+.While1:
+    cmp rcx, rbx
+    jge .EndWhile2
+    ; line 6
+    ...
+```
+
+A statement's line is where it starts. Code a statement emits after its
+body belongs to the statement again: a `while` loop's jump back and an
+`if`'s end label show the `while` / `if` line. Generated code without a
+source line (the bounds-check error handler) has no markers.
+
 ### Sequence (build system)
 
 `Sequence` (`Fractal/Sequence/`) is the project layer that:
 
-1. Reads `build_config.json`
-2. Drives lexer → parser → analyzer → codegen → emitter
-3. Writes `<BuildPath>/intermediate/<Name>.asm`
-4. Shells out to `nasm -f {elf64|macho64}` then `gcc` to assemble and link
-5. Collects every diagnostic, including failed `nasm`/`gcc` runs (their
+1. Reads `build_config.json` and finds every `.frc` file under `SourcePath`
+2. Lexes and parses each file on its own, then `combineFiles`
+   (`Fractal/Parser/CombineFiles.cpp`) merges them into one program and turns
+   each file's top-level code into a function (`main` for the main file)
+3. Drives analyzer → codegen → emitter on that program
+4. Writes `<BuildPath>/intermediate/<Name>.asm`
+5. Shells out to `nasm -f {elf64|macho64}` then `gcc` to assemble and link
+6. Collects every diagnostic, including failed `nasm`/`gcc` runs (their
    output becomes the error's `detail`), and prints them once at the end as
    text or JSON
 
