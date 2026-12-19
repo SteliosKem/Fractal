@@ -48,6 +48,8 @@ namespace Fractal {
         void visit(ArrayList& node) override;
         void visit(ObjectLiteral& node) override;
         void visit(CompoundValue& node) override;
+        void visit(EnumValue& node) override;
+        void visit(EnumExtract& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
         void visit(Identifier& node) override;
@@ -116,6 +118,10 @@ namespace Fractal {
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
         void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition);
+        void analyzeExtract(MemberAccess& node, const EnumInfo& info);
+        int64_t variantOf(Expression* e, const EnumInfo& info);
+        void computeEnumLayout(EnumDefinition& node);
+        void ensureLayout(const std::string& name);
         void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
         bool isImplicitMember(const Token& name);
         void replaceWithThisMember(ExpressionPtr member, const Position& at);

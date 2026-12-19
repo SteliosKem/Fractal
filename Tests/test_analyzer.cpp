@@ -1231,3 +1231,75 @@ TEST_CASE("analyzer: break in a match arm leaves the enclosing loop") {
     CHECK(firstError(*analyze("let i: i32 = 0; match i { 3 => break; } return 0;", "match_break_outside"))
           .find("break") != std::string::npos);
 }
+
+// -- Enums whose variants carry values ------------------------------------------
+
+TEST_CASE("analyzer: an enum with values is laid out as a tag and the largest value") {
+    auto r = analyze("<define>\nclass P { public x: i64; public y: i64; }\n"
+                     "enum Node { Small(i32), Big(P), Empty }\nenum Tiny { A(i32), B }\n<!define>\nreturn 0;",
+                     "enum_layout");
+    REQUIRE(r->analyzeOk);
+    for (const auto &definition : r->program.definitions) {
+        auto *e = dynamic_cast<Fractal::EnumDefinition *>(definition.get());
+        if (!e) continue;
+        if (e->nameToken.value == "Node") {
+            CHECK(e->info.hasPayloads);
+            CHECK_EQ(e->info.payloadOffset, (int64_t)8); // after the tag, 8-aligned for P
+            CHECK_EQ(e->layout.size, (int64_t)24);
+            CHECK_EQ(e->layout.alignment, (int64_t)8);
+        } else {
+            CHECK_EQ(e->info.payloadOffset, (int64_t)4);
+            CHECK_EQ(e->layout.size, (int64_t)8);
+        }
+    }
+}
+
+TEST_CASE("analyzer: making and reading enum values") {
+    const std::string pre = "<define>\nenum Node { V1(i32), V2(str), Empty }\nenum Color { Red }\n<!define>\n"
+                            "let a = Node.V1(1);\n";
+    CHECK(analyze(pre + "let b: Node = Node.V2(\"s\"); let c = Node.Empty; let n: i32 = a.extract(V1);"
+                        " let s: str = b.extract(Node.V2); a = c; return n;", "enum_value_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "let b = Node.V1; return 0;", "enum_value_missing"))
+          == "'Node.V1' carries a value of type 'i32': write Node.V1(value)");
+    CHECK(firstError(*analyze(pre + "let b = Node.Empty(3); return 0;", "enum_value_extra")) == "'Node.Empty' carries no value");
+    CHECK(firstError(*analyze(pre + "let b = Node.V1(\"s\"); return 0;", "enum_value_type"))
+          == "'Node.V1' carries a value of type 'i32', got 'str'");
+    CHECK(firstError(*analyze(pre + "let x = a.extract(Empty); return 0;", "extract_empty"))
+          == "'Node.Empty' carries no value to extract");
+    CHECK(firstError(*analyze(pre + "let x = a.extract(Red); return 0;", "extract_other"))
+          == "Expected a variant of 'Node' to extract");
+    CHECK(firstError(*analyze(pre + "let x = a.V1; return 0;", "enum_value_field"))
+          == "Read the value of a 'Node' with match and '.extract(Variant)'");
+    CHECK(firstError(*analyze(pre + "let c = Color.Red(1); return 0;", "plain_enum_value"))
+          == "'Color.Red' carries no value");
+    CHECK(firstError(*analyze(pre + "let e = a == a; return 0;", "enum_value_equal"))
+          .find("can't be compared") != std::string::npos);
+}
+
+TEST_CASE("analyzer: match arms name enum values without the enum's name") {
+    const std::string pre = "<define>\nenum Node { V1(i32), V2(str), Empty }\nenum Color { Red, Green }\n<!define>\n"
+                            "let a = Node.V1(1); let c = Color.Red;\n";
+    auto ok = analyze(pre + "match a { V1 => ; Node.V2 => ; Empty => ; }\nmatch c { Red => ; Color.Green => ; }\nreturn 0;",
+                      "match_bare_names");
+    CHECK(ok->analyzeOk);
+    CHECK(ok->eh.warnings().empty());
+    CHECK(firstError(*analyze(pre + "match a { V1 => ; Red => ; } return 0;", "match_wrong_variant"))
+          == "Expected a variant of 'Node'");
+    CHECK(firstError(*analyze(pre + "match a { V1 => ; Node.V1 => ; } return 0;", "match_variant_twice"))
+          == "This value is already matched");
+    auto missing = analyze(pre + "match a { V1 => ; }\nreturn 0;", "match_variant_missing");
+    REQUIRE(missing->eh.warnings().size() == 1);
+    CHECK(missing->eh.warnings()[0].message == "This match doesn't handle Node.V2, Node.Empty; add arms or an 'else'");
+}
+
+TEST_CASE("analyzer: enum value definition errors") {
+    CHECK(firstError(*analyze("<define>\nenum E { A(E) }\n<!define>\nreturn 0;", "enum_self"))
+          == "Enum 'E' cannot contain itself through 'A'; carry a pointer '(E)' instead");
+    CHECK(analyze("<define>\nenum List { Cons((List)), Nil }\n<!define>\nreturn 0;", "enum_pointer_self")->analyzeOk);
+    CHECK(firstError(*analyze("<define>\nclass C { public e: G; }\nenum G { X(C) }\n<!define>\nreturn 0;",
+                              "enum_class_cycle")).find("cannot contain itself") != std::string::npos);
+    CHECK(firstError(*analyze("<define>\nenum F { B([i32]) }\n<!define>\nreturn 0;", "enum_open_array"))
+          == "'F.B' cannot carry a '[i32]'");
+    CHECK(firstError(*analyze("<define>\nenum N { A(i32) }\n<!define>\n<external>\nfn f(n: N);\n<!external>\nreturn 0;",
+                              "enum_external")).find("cannot take an enum with values") != std::string::npos);
+}

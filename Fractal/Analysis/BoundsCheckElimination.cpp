@@ -57,6 +57,11 @@ std::vector<Expression*> children(Expression* e) {
         for (auto& arg : n->argumentList) args.push_back(arg->expression.get());
         return args;
     }
+    if (auto* n = dynamic_cast<EnumValue*>(e)) {
+        if (n->payload) return {n->payload.get()};
+        return {};
+    }
+    if (auto* n = dynamic_cast<EnumExtract*>(e)) return {n->object.get()};
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
         std::vector<Expression*> values;
         for (auto& field : n->fields) values.push_back(field.value.get());

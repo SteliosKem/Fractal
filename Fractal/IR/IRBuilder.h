@@ -46,6 +46,9 @@ public:
     static constexpr const char* BoundsErrorHandler = "__fractal_bounds_error";
     // Exit code of a program stopped by a failed bounds check.
     static constexpr int BoundsErrorExitCode = 101;
+    // Called when `x.extract(V)` finds another variant; exits with this code.
+    static constexpr const char* ExtractErrorHandler = "__fractal_extract_error";
+    static constexpr int ExtractErrorExitCode = 102;
 
     explicit IRBuilder(ErrorHandler* errorHandler, Options options = {})
         : m_errorHandler{ errorHandler }, m_options{ options } {}
@@ -61,6 +64,8 @@ public:
     void visit(ArrayList& node) override;
     void visit(ObjectLiteral& node) override;
     void visit(CompoundValue& node) override;
+    void visit(EnumValue& node) override;
+    void visit(EnumExtract& node) override;
     void visit(BinaryOperation& node) override;
     void visit(UnaryOperation& node) override;
     void visit(Identifier& node) override;
@@ -153,6 +158,12 @@ private:
     // A call of a C function taking or returning objects (System V / Win64).
     void externalCall(Call& node);
     void compoundAssignment(Assignment& node);
+    // An enum whose variants carry values: tag at 0, value at payloadOffset.
+    void buildEnumValue(const Place& place, EnumValue& value);
+    // Checks the tag (exit 102 if it's another variant), then the place of
+    // the carried value.
+    Place extractPlace(EnumExtract& node);
+    void addExtractErrorHandler();
 
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores
@@ -203,6 +214,7 @@ private:
     ErrorHandler* m_errorHandler{ nullptr };
     Options m_options;
     bool m_usesBoundsCheck{ false };
+    bool m_usesExtractCheck{ false };
 };
 
 } // namespace Fractal

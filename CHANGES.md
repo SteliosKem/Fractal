@@ -1781,3 +1781,100 @@ match expr {
 - **End to end (1):** `Tests/programs/match.frc`, which covers match on
   enums, integers, bools and constants, `break` from an arm, and casts.
   Run with and without register allocation.
+
+---
+
+# Enums whose variants carry values, and bare names in `match`
+
+```frc
+enum Node {
+    Number(i32),
+    Text(str),
+    Empty
+}
+
+let a: Node = Node.Text("Hello");
+match a {
+    Text => puts(a.extract(Text));
+    else => ;
+}
+```
+
+## Rules
+
+- **Declaring:** a variant can carry a value of any sized type, written
+  `Variant(T)`: integers, strings, classes, arrays, pointers, other enums.
+  The enum then holds one variant at a time (a tagged union).
+- **Making one:** `Enum.Variant(value)` (the value converts like an
+  argument, and array literals work), or `Enum.Variant` for a variant
+  without a value. Errors: a missing or extra value, the wrong type, an
+  unknown variant.
+- **Reading:** `x.extract(Variant)` (or `extract(Enum.Variant)`) is the
+  value, typed as the variant's. It is checked at run time: if `x` holds
+  another variant, the program prints `file:line:column:
+  extract(Node.Text) on a value that is another variant` to stderr and
+  exits with 102. Extracting a variant without a value, a non-variant, or
+  reading `x.field` are compile errors.
+- **Matching:** `match` compares the variant. Missing variants are warned
+  about, and exhaustive returning matches count as returning, as for other
+  enums.
+- **As a value:** copied, assigned, passed, returned (with Fractal's object
+  convention), stored in arrays, fields and globals (constant
+  initializers), and pointed to. A new one is the first variant carrying
+  zero.
+- **Not allowed:** `==` / `!=` (use `match`), passing one to a C function,
+  and an enum carrying itself directly (through a class too). Carry a
+  pointer instead: `Cons((Cell))`.
+
+## Bare names in `match` arms
+
+In a `match` on any enum, an arm can name a value without the enum's name:
+`Red =>` is `Color.Red =>`. `Color.Red` still works. This is only for
+match arm values (and `extract`'s argument); elsewhere values need the
+enum's name.
+
+## How
+
+- **Layout:** such an enum is laid out like an object, so all of the
+  object machinery (copies, parameters, results, arrays, fields, pointers)
+  applies. It is a 4-byte tag, then room for the largest value, aligned for
+  the strictest one.
+  - Its type is a `UserDefinedType` whose `StructLayout` has `enumInfo`
+    set.
+  - The layout's only fields are a hidden `$tag`, whose initial value is
+    the first variant, and `$value` (zeros). That makes "first variant,
+    carrying zero" the default everywhere initial values apply.
+  - `computeEnumLayout` runs with class layouts and shares their cycle
+    detection (`ensureLayout`).
+- **New nodes:** `EnumValue` (made from `Node.Text(...)`) and `EnumExtract`
+  (made from `x.extract(V)`), both created by the analyzer through
+  `m_replacement`.
+  - In the IR, an `EnumValue` stores the tag and the value; `let` and
+    `return` build it in place.
+  - An `EnumExtract` loads the tag, compares, calls the generated
+    `__fractal_extract_error` handler (never returns) on a mismatch, and is
+    then the value's place.
+- **Matching:** a match on such an enum (`MatchStatement::onTag`) loads
+  the 4-byte tag and compares it.
+- **Arm names:** `variantOf()` resolves `Variant` / `Enum.Variant` for
+  match arms and `extract`, and records `--symbols` references.
+- **Constants:** global initializers fold `Enum.Variant(constant)` into
+  tag and value pieces.
+
+## Tests: 354 → 364
+
+- **Parser (1):** variants with value types.
+- **Analyzer (4):**
+  - layouts (tag, value offset, size, alignment);
+  - making and reading values, with eight errors;
+  - bare names in match arms (both enum kinds, a wrong variant, a variant
+    matched twice, the missing-variant warning);
+  - definition errors (an enum containing itself directly or through a
+    class, `[T]`, C functions).
+- **IR (2):** a value built in place with the checked extract and its
+  handler; a match compares the 4-byte tag.
+- **Symbols (1):** variant references in a construction, a bare match arm
+  and `extract`; `extract`'s type.
+- **End to end (2):** `Tests/programs/enum_values.frc` covers everything
+  above, including a recursive list summed through pointers, with and
+  without register allocation. `extract_wrong.frc` exits with 102.

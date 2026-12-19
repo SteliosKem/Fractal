@@ -873,12 +873,20 @@ DefinitionPtr Parser::definitionEnum() {
             break;
         }
         advance();
+        // `Name(T)`: the variant carries a value of type T.
+        TypePtr payload = nullptr;
+        if (match(LEFT_PARENTHESIS)) {
+            advance();
+            payload = parseType();
+            consume(RIGHT_PARENTHESIS, "Expected ')' after the type '" + name.value + "' carries");
+            if (m_panicMode) { skipToEnd(); break; }
+        }
         ExpressionPtr value = nullptr;
         if (match(EQUAL)) {
             advance();
             value = parseExpression();
         }
-        members.push_back({name, std::move(value)});
+        members.push_back({name, std::move(value), payload});
         if (match(COMMA)) advance();
         else if (!match(RIGHT_BRACE)) {
             reportError({ "Expected ',' or '}' after enum value '" + name.value + "', found "

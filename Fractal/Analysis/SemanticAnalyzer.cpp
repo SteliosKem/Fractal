@@ -50,6 +50,8 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<ArrayList*>(e)) return n->position;
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) return n->classToken.position;
     if (auto* n = dynamic_cast<CompoundValue*>(e)) return exprPosition(n->target);
+    if (auto* n = dynamic_cast<EnumValue*>(e)) return n->position;
+    if (auto* n = dynamic_cast<EnumExtract*>(e)) return n->position;
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
@@ -149,6 +151,13 @@ static bool evalConstantPieces(Expression* e, const TypePtr& type, int64_t base,
                                     });
             }
         }
+        return true;
+    }
+    if (auto* value = dynamic_cast<EnumValue*>(e)) {
+        out.push_back({base, Size::DWord, value->info->values[value->variant].second});
+        if (value->payload)
+            return evalConstantPieces(value->payload.get(), value->info->payloads[value->variant],
+                                      base + value->info->payloadOffset, out);
         return true;
     }
     if (isAggregateType(type)) return false; // e.g. another object: not a constant
@@ -255,7 +264,10 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
         auto cls = m_userDefinedTypes.find(user->name);
         if (cls == m_userDefinedTypes.end()) {
             if (auto e = m_enums.find(user->name); e != m_enums.end()) {
-                type = std::make_shared<EnumType>(user->name, &e->second->info);
+                if (e->second->info.hasPayloads)
+                    type = std::make_shared<UserDefinedType>(user->name, &e->second->layout, user->position);
+                else
+                    type = std::make_shared<EnumType>(user->name, &e->second->info);
                 if (SymbolIndex* symbols = index())
                     symbols->refer(user->position, symbols->find("e:" + user->name));
                 return true;
@@ -470,8 +482,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
             continue;
         }
         if (const StructLayout* inner = structLayout(leafElementType(type))) {
-            ClassDefinition* innerClass = m_userDefinedTypes[inner->name];
-            if (innerClass->layout.state == StructLayout::State::InProgress) {
+            if (inner->state == StructLayout::State::InProgress) {
                 m_errorHandler->reportError(
                     {"Class '" + cls.className + "' cannot contain itself through field '" + name
                          + "'; use a pointer '(" + inner->name + ")' instead",
@@ -479,7 +490,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
                 m_ok = false;
                 continue;
             }
-            computeLayout(*innerClass);
+            ensureLayout(inner->name);
         }
 
         int64_t fieldAlignment = typeAlignment(type);
@@ -575,6 +586,13 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        if (m_declaringExternal && structLayout(param->type) && structLayout(param->type)->enumInfo) {
+            m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
+                                             + f->nameToken.value + "' cannot take an enum with values; C has no such type",
+                                         param->nameToken.position});
+            m_ok = false;
+            return;
+        }
         if (m_declaringExternal && isStructType(param->type) && containsFloat(param->type)) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value
                                              + "' of external function '" + f->nameToken.value
@@ -662,6 +680,10 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
         if (ClassDefinition* cls = asClass(definition.get())) {
             m_ok = true;
             computeLayout(*cls);
+            failed |= !m_ok;
+        } else if (auto* e = dynamic_cast<EnumDefinition*>(definition.get()); e && e->info.hasPayloads) {
+            m_ok = true;
+            computeEnumLayout(*e);
             failed |= !m_ok;
         }
     }
@@ -861,6 +883,13 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     // Objects compare field by field with `==` / `!=`.
     if (isStructType(lt) || isStructType(rt)) {
         if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(lt, rt)) return fail();
+        if (structLayout(lt)->enumInfo) {
+            m_errorHandler->reportError({"Enums whose variants carry values can't be compared with '"
+                                             + node.operatorToken.value + "'; use match",
+                                         node.operatorToken.position});
+            m_ok = false;
+            return;
+        }
         node.expressionType = fundamental(BasicType::Bool);
         return;
     }
@@ -1464,6 +1493,10 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         return;
     }
 
+    if (layout->enumInfo) { // an enum value: only `.extract(Variant)`
+        analyzeExtract(node, *layout->enumInfo);
+        return;
+    }
     if (dynamic_cast<Call*>(node.right.get())) {
         analyzeMethodCall(node, *layout);
         return;
@@ -1665,7 +1698,11 @@ void SemanticAnalyzer::visit(MatchStatement& node) {
     analyze(node.subject);
     if (!m_ok) return;
     const TypePtr type = node.subject->expressionType;
-    if (!(bool)isNumType(type) && !isBoolType(type) && !isEnumType(type)) {
+    // An enum's arms may name its values alone: `Red =>` for `Color.Red =>`.
+    const EnumInfo* info = isEnumType(type) ? std::static_pointer_cast<const EnumType>(type)->info
+                         : structLayout(type) ? structLayout(type)->enumInfo : nullptr;
+    node.onTag = structLayout(type) && info;
+    if (!(bool)isNumType(type) && !isBoolType(type) && !info) {
         m_errorHandler->reportError({"Can only match integers, bools and enums, got '" + type->typeName() + "'",
                                      exprPosition(node.subject.get())});
         m_ok = false;
@@ -1688,19 +1725,29 @@ void SemanticAnalyzer::visit(MatchStatement& node) {
         }
         for (auto& value : arm.values) {
             Position at = exprPosition(value.get());
-            analyze(value);
-            if (!m_ok) return;
-            bool fits = isEnumType(type) ? sameType(value->expressionType, type)
-                                         : !isEnumType(value->expressionType) && tryCast(&value, type);
-            if (!fits) {
-                m_errorHandler->reportError({"Expected a value of type '" + type->typeName() + "', got '"
-                                                 + value->expressionType->typeName() + "'",
-                                             at});
+            int64_t constant = 0;
+            bool named = false; // a variant's name: no further checks needed
+            if (int64_t variant = info ? variantOf(value.get(), *info) : -1; variant >= 0) {
+                constant = info->values[(size_t)variant].second;
+                named = true;
+            } else if (node.onTag) {
+                m_errorHandler->reportError({"Expected a variant of '" + info->name + "'", at});
                 m_ok = false;
                 return;
+            } else {
+                analyze(value);
+                if (!m_ok) return;
+                bool fits = isEnumType(type) ? sameType(value->expressionType, type)
+                                             : !isEnumType(value->expressionType) && tryCast(&value, type);
+                if (!fits) {
+                    m_errorHandler->reportError({"Expected a value of type '" + type->typeName() + "', got '"
+                                                     + value->expressionType->typeName() + "'",
+                                                 at});
+                    m_ok = false;
+                    return;
+                }
             }
-            int64_t constant = 0;
-            if (!evalConstant(value.get(), constant)) {
+            if (!named && !evalConstant(value.get(), constant)) {
                 m_errorHandler->reportError({"Match values must be constants", at});
                 m_ok = false;
                 return;
@@ -1720,8 +1767,7 @@ void SemanticAnalyzer::visit(MatchStatement& node) {
 
     // Values left out: every value of an enum, or both bools.
     node.exhaustive = hasElse;
-    if (!hasElse && isEnumType(type)) {
-        const EnumInfo* info = std::static_pointer_cast<const EnumType>(type)->info;
+    if (!hasElse && info) {
         std::string missing;
         size_t count = 0;
         for (const auto& [name, value] : info->values)
@@ -2166,6 +2212,10 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
     if (typeNameTaken(node.nameToken, "Enum")) return;
     node.info = EnumInfo{};
     node.info.name = name;
+    node.layout = StructLayout{};
+    node.layout.name = name;
+    for (const auto& member : node.members) node.info.hasPayloads |= member.payload != nullptr;
+    if (node.info.hasPayloads) node.layout.enumInfo = &node.info;
     m_enums[name] = &node;
     SymbolDefinition symbol;
     symbol.kind = "enum";
@@ -2220,6 +2270,7 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
             continue;
         }
         node.info.values.emplace_back(valueName, value);
+        node.info.payloads.push_back(member.payload); // resolved by computeEnumLayout()
         next = value + 1;
 
         SymbolDefinition valueSymbol;
@@ -2234,32 +2285,213 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
 }
 
 // `Color.Red` becomes the constant itself (typed Color); see analyze().
+// For an enum whose variants carry values, `Node.Value2(x)` / `Node.Empty`
+// becomes an EnumValue object.
 void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition) {
     const EnumInfo& info = definition.info;
     auto* enumName = static_cast<Identifier*>(node.left.get());
     if (SymbolIndex* symbols = index())
         symbols->refer(enumName->idToken.position, symbols->find("e:" + info.name));
     auto* member = dynamic_cast<Identifier*>(node.right.get());
-    if (node.operatorToken.type != DOT || !member) {
+    auto* call = dynamic_cast<Call*>(node.right.get());
+    if (node.operatorToken.type != DOT || (!member && !call)) {
         m_errorHandler->reportError({"Write an enum's values as '" + info.name + ".Value'",
                                      node.operatorToken.position});
         m_ok = false;
         return;
     }
-    const auto* value = info.find(member->idToken.value);
-    if (!value) {
-        m_errorHandler->reportError({"Enum '" + info.name + "' has no value '" + member->idToken.value + "'",
-                                     member->idToken.position});
+    const Token& nameToken = member ? member->idToken : call->funcToken;
+    int64_t variant = info.indexOf(nameToken.value);
+    if (variant < 0) {
+        m_errorHandler->reportError({"Enum '" + info.name + "' has no value '" + nameToken.value + "'",
+                                     nameToken.position});
         m_ok = false;
         return;
     }
+    const auto& value = info.values[(size_t)variant];
     if (SymbolIndex* symbols = index())
-        symbols->refer(member->idToken.position, symbols->find("e:" + info.name + "." + value->first));
-    auto literal = std::make_unique<IntegerLiteral>(value->second, member->idToken.position);
-    literal->expressionType = std::make_shared<EnumType>(info.name, &info);
-    typeAt(member->idToken.position, literal->expressionType);
-    m_replacement = std::move(literal);
+        symbols->refer(nameToken.position, symbols->find("e:" + info.name + "." + value.first));
+    TypePtr payloadType = info.payloads[(size_t)variant];
+    const std::string written = info.name + "." + value.first;
+
+    if (!info.hasPayloads) {
+        if (call) {
+            m_errorHandler->reportError({"'" + written + "' carries no value", nameToken.position});
+            m_ok = false;
+            return;
+        }
+        auto literal = std::make_unique<IntegerLiteral>(value.second, nameToken.position);
+        literal->expressionType = std::make_shared<EnumType>(info.name, &info);
+        typeAt(nameToken.position, literal->expressionType);
+        m_replacement = std::move(literal);
+        return;
+    }
+
+    // An enum whose variants carry values.
+    ExpressionPtr payload;
+    if (payloadType) {
+        if (!call || call->argumentList.size() != 1) {
+            m_errorHandler->reportError({"'" + written + "' carries a value of type '" + payloadType->typeName()
+                                             + "': write " + written + "(value)",
+                                         nameToken.position});
+            m_ok = false;
+            return;
+        }
+        payload = std::move(call->argumentList[0]->expression);
+        Position at = exprPosition(payload.get());
+        if (auto* literal = dynamic_cast<ArrayList*>(payload.get()); literal && isArrayType(payloadType)) {
+            bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+            m_allowArrayLiteral = m_arrayLiteralHasTarget = true;
+            analyze(payload);
+            m_allowArrayLiteral = saved;
+            m_arrayLiteralHasTarget = savedTarget;
+            if (!m_ok || !checkArrayLiteral(*literal, payloadType, written)) { m_ok = false; return; }
+        } else {
+            analyze(payload);
+            if (!m_ok) return;
+            if (!tryCast(&payload, payloadType)) {
+                m_errorHandler->reportError({"'" + written + "' carries a value of type '" + payloadType->typeName()
+                                                 + "', got '" + payload->expressionType->typeName() + "'",
+                                             at.sourceFilePath.empty() ? nameToken.position : at});
+                m_ok = false;
+                return;
+            }
+        }
+    } else if (call) {
+        m_errorHandler->reportError({"'" + written + "' carries no value", nameToken.position});
+        m_ok = false;
+        return;
+    }
+    auto made = std::make_unique<EnumValue>(&info, (size_t)variant, std::move(payload), nameToken.position);
+    made->expressionType = std::make_shared<UserDefinedType>(info.name, &definition.layout);
+    typeAt(nameToken.position, made->expressionType);
+    m_replacement = std::move(made);
 }
+
+// `x.extract(Variant)` on an enum whose variants carry values: the value,
+// typed as the variant's. (Checked at run time to be that variant.)
+void SemanticAnalyzer::analyzeExtract(MemberAccess& node, const EnumInfo& info) {
+    auto* call = dynamic_cast<Call*>(node.right.get());
+    if (!call || call->funcToken.value != "extract" || node.operatorToken.type != DOT) {
+        m_errorHandler->reportError({"Read the value of a '" + info.name + "' with match and '.extract(Variant)'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    if (call->argumentList.size() != 1) {
+        m_errorHandler->reportError({"'extract' takes the variant to read, like .extract("
+                                         + info.values[0].first + ")",
+                                     call->funcToken.position});
+        m_ok = false;
+        return;
+    }
+    Expression* argument = call->argumentList[0]->expression.get();
+    Position at = exprPosition(argument);
+    int64_t variant = variantOf(argument, info);
+    if (variant < 0) {
+        m_errorHandler->reportError({"Expected a variant of '" + info.name + "' to extract", at});
+        m_ok = false;
+        return;
+    }
+    TypePtr payloadType = info.payloads[(size_t)variant];
+    if (!payloadType) {
+        m_errorHandler->reportError({"'" + info.name + "." + info.values[(size_t)variant].first
+                                         + "' carries no value to extract",
+                                     at});
+        m_ok = false;
+        return;
+    }
+    auto extract = std::make_unique<EnumExtract>(std::move(node.left), &info, (size_t)variant,
+                                                 call->funcToken.position);
+    extract->expressionType = payloadType;
+    typeAt(call->funcToken.position, payloadType);
+    m_replacement = std::move(extract);
+}
+
+// A variant written as `Variant` or `Enum.Variant` (as in match arms and
+// extract), or -1. Records the reference for --symbols.
+int64_t SemanticAnalyzer::variantOf(Expression* e, const EnumInfo& info) {
+    const Token* name = nullptr;
+    if (auto* id = dynamic_cast<Identifier*>(e)) {
+        name = &id->idToken;
+    } else if (auto* access = dynamic_cast<MemberAccess*>(e); access && access->operatorToken.type == DOT) {
+        auto* left = dynamic_cast<Identifier*>(access->left.get());
+        auto* right = dynamic_cast<Identifier*>(access->right.get());
+        if (left && right && left->idToken.value == info.name) {
+            if (SymbolIndex* symbols = index())
+                symbols->refer(left->idToken.position, symbols->find("e:" + info.name));
+            name = &right->idToken;
+        }
+    }
+    if (!name) return -1;
+    int64_t variant = info.indexOf(name->value);
+    if (variant >= 0)
+        if (SymbolIndex* symbols = index())
+            symbols->refer(name->position, symbols->find("e:" + info.name + "." + name->value));
+    return variant;
+}
+
+// Lays out an enum whose variants carry values: a 4-byte tag, then room for
+// the largest value (aligned for the strictest). New objects start as the
+// first variant (the tag field's initial value).
+void SemanticAnalyzer::computeEnumLayout(EnumDefinition& node) {
+    StructLayout& layout = node.layout;
+    if (layout.state != StructLayout::State::Pending) return;
+    layout.state = StructLayout::State::InProgress;
+    EnumInfo& info = node.info;
+    int64_t size = 0, alignment = 4;
+    for (size_t i = 0; i < info.values.size(); i++) {
+        if (!info.payloads[i]) continue;
+        const std::string& valueName = info.values[i].first;
+        Position pos;
+        for (auto& member : node.members)
+            if (member.name.value == valueName) pos = member.name.position;
+        TypePtr type = info.payloads[i];
+        if (!validateType(type, pos)) { m_ok = false; continue; }
+        if (isFundamental(type, BasicType::Null) || (isArrayType(type)
+                && std::static_pointer_cast<const ArrayType>(type)->size == 0)) {
+            m_errorHandler->reportError({"'" + info.name + "." + valueName + "' cannot carry a '"
+                                             + type->typeName() + "'",
+                                         pos});
+            m_ok = false;
+            continue;
+        }
+        if (const StructLayout* inner = structLayout(leafElementType(type))) {
+            if (inner->state == StructLayout::State::InProgress) {
+                m_errorHandler->reportError({"Enum '" + info.name + "' cannot contain itself through '"
+                                                 + valueName + "'; carry a pointer '(" + inner->name + ")' instead",
+                                             pos});
+                m_ok = false;
+                continue;
+            }
+            ensureLayout(inner->name);
+        }
+        info.payloads[i] = type;
+        size = std::max(size, typeByteSize(type));
+        alignment = std::max(alignment, typeAlignment(type));
+    }
+    info.payloadOffset = (4 + alignment - 1) / alignment * alignment;
+    layout.alignment = alignment;
+    layout.size = (info.payloadOffset + size + alignment - 1) / alignment * alignment;
+    // A new value is the first variant with its value all zeros: the tag
+    // and the value area are fields with those initial values (they can't
+    // be named in source: `$` isn't allowed in names).
+    layout.fields = {{"$tag", fundamental(BasicType::I32), 0, false, {info.values[0].second}}};
+    int64_t words = (layout.size - info.payloadOffset) / 4;
+    if (words > 0)
+        layout.fields.push_back({"$value", std::make_shared<ArrayType>(fundamental(BasicType::I32), (size_t)words),
+                                 info.payloadOffset, false, std::vector<int64_t>((size_t)words, 0)});
+    layout.state = StructLayout::State::Done;
+}
+
+// Lays out the class or enum called `name`, if it isn't yet.
+void SemanticAnalyzer::ensureLayout(const std::string& name) {
+    if (auto c = m_userDefinedTypes.find(name); c != m_userDefinedTypes.end()) computeLayout(*c->second);
+    else if (auto e = m_enums.find(name); e != m_enums.end()) computeEnumLayout(*e->second);
+}
+
+void SemanticAnalyzer::visit(EnumValue& node) { (void)node; }   // made analyzed
+void SemanticAnalyzer::visit(EnumExtract& node) { (void)node; } // made analyzed
 
 void SemanticAnalyzer::visit(EnumDefinition& node) {
     (void)node; // declared, with its values, in pass 1

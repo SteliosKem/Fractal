@@ -1,0 +1,95 @@
+<define>
+
+// Enums whose variants carry values: making them, matching (variant names
+// without the enum's name), extracting, copying, passing, returning, arrays,
+// globals, defaults and a recursive list through pointers.
+
+class Point {
+    public x: i64;
+    public y: i64;
+}
+
+enum Node {
+    value1(i32),
+    value2(str),
+    point(Point),
+    nothing
+}
+
+enum List {
+    Cons((Cell)),
+    Nil
+}
+
+class Cell {
+    public head: i64;
+    public tail: List;
+}
+
+enum Color { Red, Green, Blue }
+
+let stored = Node.value1(77);
+
+fn describe(n: Node): i64 {
+    match n {
+        value1 => return n.extract(value1);
+        value2 => return 2000;
+        point => return n.extract(point).x + n.extract(Node.point).y;
+        nothing => return -1;
+    }
+}
+
+fn make(k: i32): Node {
+    if k > 0 => return Node.point(Point { x: k, y: 10 });
+    return Node.nothing;
+}
+
+fn sum(list: List): i64 {
+    match list {
+        Nil => return 0;
+        Cons => {
+            let cell: (Cell) = list.extract(Cons);
+            return cell->head + sum(cell->tail);
+        }
+    }
+}
+
+fn colorCode(c: Color): i32 {
+    match c {
+        Red => return 1;
+        Green, Blue => return 2;
+    }
+}
+
+<!define>
+
+let a: Node = Node.value2("Hello");
+let text: str = "";
+match a {
+    value2 => text = a.extract(value2);
+    else => ;
+}
+if describe(a) != 2000 => return 1;
+
+let b = Node.value1(5);
+if describe(b) != 5 or describe(make(3)) != 13 or describe(make(0)) != -1 => return 2;
+if describe(stored) != 77 => return 3;
+
+// A new value is the first variant, carrying zero.
+let d: Node;
+if describe(d) != 0 => return 4;
+
+let copy = b;
+b = Node.value1(9);
+if copy.extract(value1) != 5 or b.extract(value1) != 9 => return 5;
+
+let nodes: [Node, 2] = [Node.nothing, Node.value1(3)];
+if describe(nodes[0]) != -1 or describe(nodes[1]) != 3 => return 6;
+
+let third = Cell { head: 30, tail: List.Nil };
+let second = Cell { head: 20, tail: List.Cons(&third) };
+let first = Cell { head: 10, tail: List.Cons(&second) };
+if sum(List.Cons(&first)) != 60 => return 7;
+
+if colorCode(Color.Red) != 1 or colorCode(Color.Blue) != 2 => return 8;
+return 42;

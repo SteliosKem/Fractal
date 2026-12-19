@@ -18,6 +18,7 @@
 namespace {
 
 using Fractal::IR::Op;
+using Fractal::Size;
 using Fractal::IR::ValueKind;
 
 // Builds the IR for `<define> source <!define>`. Returns an empty program if
@@ -680,4 +681,32 @@ TEST_CASE("ir: an assignment in a match arm keeps the bounds check after it") {
     for (const auto &in : f->body)
         if (in.op == Op::Call && in.label == "__fractal_bounds_error") checked = true;
     CHECK(checked);
+}
+
+TEST_CASE("ir: an enum value is built in place; extract checks the tag") {
+    auto program = buildIR("enum Node { V1(i64), Empty } "
+                           "fn f(k: i64): i64 { let a = Node.V1(k); return a.extract(V1); }", "ir_enum_values");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f->stackObjects.size(), size_t{1}); // `a` itself, no temporary
+    bool checked = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Call && in.label == "__fractal_extract_error") checked = true;
+    CHECK(checked);
+    CHECK(findFunction(program, "__fractal_extract_error") != nullptr);
+}
+
+TEST_CASE("ir: a match on an enum with values compares its tag") {
+    auto program = buildIR("enum Node { V1(i64), V2(i64), Empty } "
+                           "fn f(n: Node): i32 { match n { V1 => return 1; V2 => return 2; Empty => return 3; } }",
+                           "ir_match_tag");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    size_t compares = 0;
+    for (const auto &in : f->body)
+        if (in.op == Op::Compare) {
+            compares++;
+            CHECK(in.a.size == Size::DWord); // the 4-byte tag
+        }
+    CHECK_EQ(compares, size_t{3});
 }

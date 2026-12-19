@@ -393,3 +393,14 @@ TEST_CASE("e2e: match and casts") {
     CHECK_EQ(compileAndRun("match"), 42);
     CHECK_EQ(compileAndRun("match", false), 42);
 }
+
+TEST_CASE("e2e: enums whose variants carry values") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("enum_values"), 42);
+    CHECK_EQ(compileAndRun("enum_values", false), 42);
+}
+
+TEST_CASE("e2e: extracting the wrong variant stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("extract_wrong"), 102);
+}

@@ -181,6 +181,43 @@ namespace Fractal {
 		std::vector<ObjectLiteralField> fields;
 	};
 
+	// `Node.Value2("text")` / `Node.Empty` for an enum whose variants carry
+	// values: an object holding the variant's tag and value. Made by the
+	// SemanticAnalyzer from the `Node.Value2(...)` the parser read.
+	class EnumValue : public Expression {
+	public:
+		EnumValue(const EnumInfo* info, size_t variant, ExpressionPtr payload, const Position& position)
+			: info{ info }, variant{ variant }, payload{ std::move(payload) }, position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << info->name << '.' << info->values[variant].first;
+			if (payload) { std::cout << '('; payload->print(); std::cout << ')'; }
+		}
+	public:
+		const EnumInfo* info;
+		size_t variant;
+		ExpressionPtr payload; // null for a variant without a value
+		Position position;     // the variant's name
+	};
+
+	// `x.extract(Value2)`: the value x carries, checked at run time to be the
+	// Value2 variant. Made by the SemanticAnalyzer.
+	class EnumExtract : public Expression {
+	public:
+		EnumExtract(ExpressionPtr object, const EnumInfo* info, size_t variant, const Position& position)
+			: object{ std::move(object) }, info{ info }, variant{ variant }, position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			object->print();
+			std::cout << ".extract(" << info->values[variant].first << ')';
+		}
+	public:
+		ExpressionPtr object;
+		const EnumInfo* info;
+		size_t variant;
+		Position position; // `extract`
+	};
+
 	class UnaryOperation : public Expression {
 	public:
 		UnaryOperation(const Token& operatorToken, ExpressionPtr expression)
@@ -461,6 +498,9 @@ namespace Fractal {
 		// Every value of the subject's type has an arm (an `else`, every
 		// value of an enum, or both bools). Set by the analyzer.
 		bool exhaustive{ false };
+		// The subject is an enum whose variants carry values: arms compare
+		// its tag. Set by the analyzer.
+		bool onTag{ false };
 	};
 
 	class IfStatement : public Statement {
@@ -661,6 +701,7 @@ namespace Fractal {
 	struct EnumMember {
 		Token name;
 		ExpressionPtr value; // null: one more than the previous value (or 0)
+		TypePtr payload;     // `Name(T)`: the type it carries, or null
 	};
 
 	class EnumDefinition : public Definition {
@@ -680,6 +721,8 @@ namespace Fractal {
 		std::vector<EnumMember> members;
 		// Filled in by the SemanticAnalyzer; enum types point here.
 		EnumInfo info;
+		// For an enum whose variants carry values: its layout as an object.
+		StructLayout layout;
 	};
 
 	enum class ClassDecoration {

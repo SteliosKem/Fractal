@@ -32,6 +32,8 @@ class NullPointer;
 class ArrayList;
 class ObjectLiteral;
 class CompoundValue;
+class EnumValue;
+class EnumExtract;
 class BinaryOperation;
 class UnaryOperation;
 class Identifier;
@@ -74,6 +76,8 @@ public:
     virtual void visit(ArrayList &) = 0;
     virtual void visit(ObjectLiteral &) = 0;
     virtual void visit(CompoundValue &) = 0;
+    virtual void visit(EnumValue &) = 0;
+    virtual void visit(EnumExtract &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
     virtual void visit(Identifier &) = 0;

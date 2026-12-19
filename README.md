@@ -408,6 +408,50 @@ weights[Color.Blue] = 3;
   enum. Enums can't be conditions; write `c == Color.Red`.
 - Enums are defined inside `<define>`, are visible in every file, and share
   their names with classes, functions and globals (a clash is an error).
+- In a `match` on an enum, arms can name values alone: `Red =>` is
+  `Color.Red =>`.
+
+#### Enums whose variants carry values
+
+Like Rust's enums, a variant can carry a value of a given type; the enum
+then holds one variant at a time, with its value (a tagged union):
+
+```frc
+enum Node {
+    Number(i32),
+    Text(str),
+    At(Point),          // any type: classes, arrays, pointers, other enums
+    Empty               // carries nothing
+}
+
+let a: Node = Node.Text("Hello");
+let e = Node.Empty;
+
+match a {
+    Text => puts(a.extract(Text));          // the value, typed str
+    Number => total += a.extract(Number);
+    At => x = a.extract(At).x;
+    Empty => ;
+}
+```
+
+- `Enum.Variant(value)` makes one (the value converts to the variant's type
+  like an argument); a variant without a value is just `Enum.Variant`.
+- `x.extract(Variant)` reads the value. It's checked when the program runs:
+  if `x` holds another variant, the program prints
+  `file:line:column: extract(Node.Text) on a value that is another variant`
+  to stderr and exits with code 102. Read it inside the variant's `match`
+  arm.
+- `match` compares the variant (any constant `= n` given to variants is
+  their tag); arms name variants with or without `Enum.`.
+- Such an enum is a value like an object: it can be copied, assigned,
+  passed, returned, stored in arrays, fields and globals (`let g =
+  Node.Number(5);` must be constant), and pointed to. A new one without an
+  initializer is the first variant carrying zero.
+- It's laid out as a 4-byte tag followed by room for the largest value
+  (aligned for it). A variant can't carry its own enum directly (use a
+  pointer, as in `Cons((Cell))`); `==` doesn't apply (use `match`); C
+  functions can't take one.
 
 ### Classes
 

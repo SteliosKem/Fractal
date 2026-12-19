@@ -235,3 +235,20 @@ TEST_CASE("symbols: enums, their values and references to them") {
     CHECK(referenceAt(s, "app.frc", 5, 19) == "enumerator Red");
     CHECK(typeAt(s, "app.frc", 5, 19) == "Color");
 }
+
+TEST_CASE("symbols: enum values in constructions, extract and match arms") {
+    const char *source =
+        "<define>\n"                                    // 1
+        "enum Node { Leaf(i32), Empty }\n"              // 2
+        "<!define>\n"                                   // 3
+        "let n = Node.Leaf(3);\n"                       // 4
+        "match n { Leaf => return n.extract(Leaf); Empty => return 0; }\n"; // 5
+    bool ok = false;
+    json doc = symbolsOf("enum_values", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    CHECK(referenceAt(s, "app.frc", 4, 14) == "enumerator Leaf");
+    CHECK(referenceAt(s, "app.frc", 5, 11) == "enumerator Leaf");   // a bare name in an arm
+    CHECK(referenceAt(s, "app.frc", 5, 36) == "enumerator Leaf");   // extract(Leaf)
+    CHECK(typeAt(s, "app.frc", 5, 28) == "i32");                    // extract's result
+}

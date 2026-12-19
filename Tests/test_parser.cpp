@@ -517,3 +517,15 @@ TEST_CASE("parser: match errors") {
     REQUIRE(missing.errorCount == 1);
     CHECK(missing.errors[0].message == "Expected a statement after '=>'; write ';' for an arm that does nothing");
 }
+
+TEST_CASE("parser: enum variants can carry a value's type") {
+    auto r = parse("<define> enum Node { Leaf(i32), Text(str), Pair((Node)), Empty } <!define>", "enum_payloads");
+    REQUIRE(r.ok);
+    auto *node = dynamic_cast<Fractal::EnumDefinition *>(r.program.definitions[0].get());
+    REQUIRE(node != nullptr);
+    REQUIRE(node->members.size() == 4);
+    REQUIRE(node->members[0].payload != nullptr);
+    CHECK(node->members[0].payload->typeName() == "i32");
+    CHECK(node->members[2].payload->typeName() == "(Node)");
+    CHECK(node->members[3].payload == nullptr);
+}

@@ -136,10 +136,15 @@ namespace Fractal {
 		bool isPrivate = false;
 	};
 
+	struct EnumInfo;
+
 	struct StructLayout {
 		enum class State { Pending, InProgress, Done };
 
 		std::string name;
+		// Set for an enum whose variants carry values: it is laid out as an
+		// object (a tag field, then room for the largest value).
+		const EnumInfo* enumInfo = nullptr;
 		std::vector<StructField> fields;
 		std::vector<StructMethod> methods;
 		int64_t size = 0;
@@ -183,11 +188,22 @@ namespace Fractal {
 	struct EnumInfo {
 		std::string name;
 		std::vector<std::pair<std::string, int64_t>> values;
+		// Per value: the type it carries (`Name(T)`), or null.
+		std::vector<std::shared_ptr<const Type>> payloads;
+		// Any variant carries a value: the enum is an object (tag + value).
+		bool hasPayloads = false;
+		int64_t payloadOffset = 0; // where the carried value starts
 
 		const std::pair<std::string, int64_t>* find(const std::string& valueName) const {
 			for (const auto& value : values)
 				if (value.first == valueName) return &value;
 			return nullptr;
+		}
+		// The index of a value, or -1.
+		int64_t indexOf(const std::string& valueName) const {
+			for (size_t i = 0; i < values.size(); i++)
+				if (values[i].first == valueName) return (int64_t)i;
+			return -1;
 		}
 	};
 
