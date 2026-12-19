@@ -16,6 +16,7 @@
 #include "Error/Error.h"
 #include "Parser/Nodes.h"
 #include "Parser/Visitor.h"
+#include "Analysis/SymbolIndex.h"
 
 namespace Fractal {
     struct SymbolEntry {
@@ -26,6 +27,8 @@ namespace Fractal {
         bool isArrayParameter{ false };
         // Where the name was defined, for "first defined here" notes.
         Position position{};
+        // Its definition in the symbol index (--symbols), or -1.
+        int32_t symbolId{ -1 };
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;
@@ -109,6 +112,15 @@ namespace Fractal {
         void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
         bool isImplicitMember(const Token& name);
         void replaceWithThisMember(ExpressionPtr member, const Position& at);
+
+        // The symbol index for editors (--symbols), or null.
+        SymbolIndex* index() const { return m_errorHandler ? m_errorHandler->symbols() : nullptr; }
+        // Records a definition; returns its id (-1 without an index).
+        int32_t record(const std::string& key, SymbolDefinition definition);
+        void referTo(const Position& at, int32_t id);
+        void typeAt(const Position& at, const TypePtr& type);
+        // Copies the class layouts into the index once they are known.
+        void recordLayouts();
 
         void pushScope();
         void popScope();

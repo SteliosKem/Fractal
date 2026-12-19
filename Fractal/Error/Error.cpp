@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <set>
 #include "json.hpp"
+#include "Analysis/SymbolIndex.h"
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
 #else
@@ -260,7 +262,44 @@ namespace Fractal {
 				return j;
 			}
 
+			// {"file", "range"} for a symbol's position (no source line: there
+			// are many). Line starts are computed once per file.
+			void addRange(nlohmann::ordered_json& j, const Position& pos) {
+				Lines& lines = linesOf(pos.sourceFilePath);
+				j["file"] = lines.file;
+				size_t start = std::min<size_t>(pos.startIndex, lines.size);
+				size_t end = std::min<size_t>(std::max(pos.endIndex, pos.startIndex), lines.size);
+				auto at = [&](size_t offset) {
+					auto it = std::upper_bound(lines.starts.begin(), lines.starts.end(), offset);
+					size_t line = (size_t)(it - lines.starts.begin());
+					return nlohmann::ordered_json{
+						{"line", line}, {"column", offset - lines.starts[line - 1] + 1}, {"offset", offset}};
+				};
+				j["range"] = { {"start", at(start)}, {"end", at(end)} };
+			}
+
 		private:
+			struct Lines {
+				std::string file;
+				std::vector<size_t> starts;
+				size_t size{ 0 };
+			};
+			Lines& linesOf(const std::filesystem::path& path) {
+				auto it = m_lines.find(path.string());
+				if (it != m_lines.end()) return it->second;
+				Lines lines;
+				std::error_code ec;
+				std::filesystem::path absolute = std::filesystem::absolute(path, ec);
+				lines.file = (ec ? path : absolute).lexically_normal().string();
+				const std::string& text = source(path);
+				lines.size = text.size();
+				lines.starts.push_back(0);
+				for (size_t i = 0; i < text.size(); i++)
+					if (text[i] == '\n') lines.starts.push_back(i + 1);
+				return m_lines.emplace(path.string(), std::move(lines)).first->second;
+			}
+			std::map<std::string, Lines> m_lines;
+
 			// Files are read once each; a file that cannot be read gives "".
 			const std::string& source(const std::filesystem::path& path) {
 				auto it = m_sources.find(path.string());
@@ -272,6 +311,71 @@ namespace Fractal {
 
 			std::map<std::string, std::string> m_sources;
 		};
+	}
+
+	void ErrorHandler::enableSymbols() {
+		if (!m_symbols) m_symbols = std::make_shared<SymbolIndex>();
+	}
+
+	namespace {
+		// The "symbols" object: definitions (by id), references to them, and
+		// the types of names in expressions. Repeats (a node analyzed twice)
+		// are left out.
+		nlohmann::ordered_json symbolsJson(JsonWriter& writer, const SymbolIndex& index) {
+			nlohmann::ordered_json definitions = nlohmann::ordered_json::array();
+			int id = 0;
+			for (const SymbolDefinition& d : index.definitions()) {
+				nlohmann::ordered_json j;
+				j["id"] = id++;
+				j["kind"] = d.kind;
+				j["name"] = d.name;
+				if (!d.type.empty()) j["type"] = d.type;
+				if (!d.signature.empty()) j["signature"] = d.signature;
+				if (!d.container.empty()) j["container"] = d.container;
+				if (d.isPrivate) j["private"] = true;
+				if (d.external) j["external"] = true;
+				if (d.isConst) j["const"] = true;
+				if (d.position.sourceFilePath.empty()) {
+					j["file"] = nullptr;
+					j["range"] = nullptr;
+				} else {
+					writer.addRange(j, d.position);
+				}
+				if (d.hasLayout) {
+					nlohmann::ordered_json fields = nlohmann::ordered_json::array();
+					for (const SymbolField& f : d.fields)
+						fields.push_back({{"name", f.name}, {"type", f.type}, {"offset", f.offset}, {"size", f.size}});
+					j["layout"] = {{"size", d.size}, {"alignment", d.alignment}, {"fields", fields}};
+				}
+				definitions.push_back(j);
+			}
+
+			auto key = [](const Position& p) { return p.sourceFilePath.string() + ":" + std::to_string(p.startIndex); };
+			nlohmann::ordered_json references = nlohmann::ordered_json::array();
+			std::set<std::string> seen;
+			for (const SymbolReference& r : index.references()) {
+				if (!seen.insert(key(r.position)).second) continue;
+				nlohmann::ordered_json j;
+				writer.addRange(j, r.position);
+				j["definition"] = r.definition;
+				references.push_back(j);
+			}
+			// For types the last one wins: a member used by name inside a method
+			// is first seen as `this`, then as the member.
+			std::vector<const ExpressionTypeEntry*> kept;
+			seen.clear();
+			const auto& all = index.types();
+			for (auto it = all.rbegin(); it != all.rend(); ++it)
+				if (seen.insert(key(it->position)).second) kept.push_back(&*it);
+			nlohmann::ordered_json types = nlohmann::ordered_json::array();
+			for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
+				nlohmann::ordered_json j;
+				writer.addRange(j, (*it)->position);
+				j["type"] = (*it)->type;
+				types.push_back(j);
+			}
+			return {{"definitions", definitions}, {"references", references}, {"types", types}};
+		}
 	}
 
 	std::string ErrorHandler::toJson(const std::filesystem::path& output) const {
@@ -301,6 +405,7 @@ namespace Fractal {
 		root["warningCount"] = m_warningList.size();
 		root["output"] = output.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(output.string());
 		root["diagnostics"] = diagnostics;
+		if (m_symbols) root["symbols"] = symbolsJson(writer, *m_symbols);
 		// Invalid UTF-8 (e.g. in a quoted source token) must not throw.
 		return root.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
 	}

@@ -155,6 +155,37 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
 For editors using the Language Server Protocol, subtract 1 from `line` and
 `column` to get LSP's 0-based positions (exact for ASCII source).
 
+#### Symbols for editors (`--symbols`)
+
+With `--symbols` (which implies `--json`) the document also has a `symbols`
+object: what the analyzer learned about every name. It is filled in as far
+as analysis got, so a program with errors still gets the symbols of the
+parts that analyzed. Combine it with `--check` to skip assembling and
+linking.
+
+```json
+"symbols": {
+  "definitions": [
+    {"id": 0, "kind": "class", "name": "Vec", "file": "/p/src/app.frc", "range": {…},
+     "layout": {"size": 16, "alignment": 8,
+                "fields": [{"name": "x", "type": "i32", "offset": 0, "size": 4}, …]}},
+    {"id": 1, "kind": "field", "name": "x", "type": "i32", "container": "Vec", "file": …, "range": …},
+    {"id": 3, "kind": "method", "name": "len", "type": "i64", "signature": "len(): i64", "container": "Vec", …},
+    {"id": 5, "kind": "file", "name": "square", "type": "i32", "signature": "square(n: i32): i32", …}
+  ],
+  "references": [{"file": "/p/src/app.frc", "range": {…}, "definition": 5}, …],
+  "types": [{"file": "/p/src/app.frc", "range": {…}, "type": "(Vec)"}, …]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `definitions` | Every class, field, method, function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields. |
+| `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
+
+Ranges use the same format as diagnostics' ranges.
+
 ### Quick start — your first project
 
 ```sh

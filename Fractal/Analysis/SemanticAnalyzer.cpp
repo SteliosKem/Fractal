@@ -243,6 +243,52 @@ static std::vector<Note> firstDefinedHere(const std::string& name, const SymbolT
 // Runs before declareFunctions() and before globals are declared, so it only
 // sees other classes; functions and globals check against classes themselves
 // (see classNameClash()).
+// -- Symbols for editors (--symbols) ------------------------------------------
+
+int32_t SemanticAnalyzer::record(const std::string& key, SymbolDefinition definition) {
+    SymbolIndex* symbols = index();
+    return symbols ? symbols->define(key, std::move(definition)) : -1;
+}
+
+void SemanticAnalyzer::referTo(const Position& at, int32_t id) {
+    if (SymbolIndex* symbols = index()) symbols->refer(at, id);
+}
+
+void SemanticAnalyzer::typeAt(const Position& at, const TypePtr& type) {
+    if (SymbolIndex* symbols = index(); symbols && type) symbols->typeAt(at, type->typeName());
+}
+
+void SemanticAnalyzer::recordLayouts() {
+    SymbolIndex* symbols = index();
+    if (!symbols) return;
+    for (const auto& [name, cls] : m_userDefinedTypes) {
+        SymbolDefinition* d = symbols->get(symbols->find("c:" + name));
+        if (!d || cls->layout.state != StructLayout::State::Done) continue;
+        d->hasLayout = true;
+        d->size = cls->layout.size;
+        d->alignment = cls->layout.alignment;
+        d->fields.clear();
+        for (const StructField& f : cls->layout.fields)
+            d->fields.push_back({f.name, f.type->typeName(), f.offset, typeByteSize(f.type)});
+    }
+}
+
+// "name(a: i32, b: (P)): i64" (a method's hidden `this` left out).
+static std::string signatureOf(const std::string& name, const ParameterList& parameters,
+                               const TypePtr& returnType) {
+    std::string out = name + "(";
+    bool first = true;
+    for (const auto& p : parameters) {
+        if (p->nameToken.value == "this") continue;
+        if (!first) out += ", ";
+        first = false;
+        out += p->nameToken.value + ": " + (p->type ? p->type->typeName() : "?");
+    }
+    out += ")";
+    if (returnType && !isFundamental(returnType, BasicType::Null)) out += ": " + returnType->typeName();
+    return out;
+}
+
 void SemanticAnalyzer::declareTypes(Definition* d) {
     if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
         auto previous = m_userDefinedTypes.find(c->className);
@@ -259,6 +305,9 @@ void SemanticAnalyzer::declareTypes(Definition* d) {
         c->layout = StructLayout{};
         c->layout.name = c->className;
         m_userDefinedTypes[c->className] = c;
+        SymbolDefinition symbol{"class", c->className};
+        symbol.position = c->nameToken.position;
+        record("c:" + c->className, symbol);
 
         // A method becomes the function "Class.method" (a name no source
         // function can have) with a hidden first parameter `this: (Class)`.
@@ -316,6 +365,11 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
             seen.emplace_back(name, method->nameToken.position);
             layout.methods.push_back(
                 {name, method->nameToken.value, access == ClassDecoration::Private});
+            SymbolDefinition symbol{"method", name};
+            symbol.container = cls.className;
+            symbol.isPrivate = access == ClassDecoration::Private;
+            symbol.position = method->nameToken.position;
+            record("g:" + method->nameToken.value, symbol);
             continue;
         }
         auto* field = dynamic_cast<VariableDefinition*>(definition.get());
@@ -363,6 +417,11 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
         int64_t fieldAlignment = typeAlignment(type);
         offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
         layout.fields.push_back({name, type, offset, access == ClassDecoration::Private, {}});
+        SymbolDefinition symbol{"field", name, type->typeName()};
+        symbol.container = cls.className;
+        symbol.isPrivate = access == ClassDecoration::Private;
+        symbol.position = pos;
+        record("f:" + cls.className + "." + name, symbol);
         offset += typeByteSize(type);
         alignment = std::max(alignment, fieldAlignment);
     }
@@ -450,9 +509,25 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         // caller's array as (pointer, size); see visit(MemberAccess) for .size.
         parameterTypes.push_back(param->type);
     }
-    m_globalTable[f->nameToken.value] = SymbolEntry{
+    SymbolEntry entry{
         f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes),
         false, false, f->nameToken.position};
+    if (SymbolIndex* symbols = index()) {
+        // Methods were recorded with their class; add what is known now.
+        int32_t id = f->methodOf.empty() ? -1 : symbols->find("g:" + f->nameToken.value);
+        if (id < 0) {
+            SymbolDefinition symbol{f->topLevelOf.empty() ? "function" : "file", f->nameToken.value};
+            symbol.position = f->nameToken.position;
+            symbol.external = m_declaringExternal;
+            id = symbols->define("g:" + f->nameToken.value, symbol);
+        }
+        SymbolDefinition* symbol = symbols->get(id);
+        symbol->type = f->returnType ? f->returnType->typeName() : "";
+        symbol->signature = signatureOf(f->methodOf.empty() ? f->nameToken.value : f->methodName,
+                                        f->parameterList, f->returnType);
+        entry.symbolId = id;
+    }
+    m_globalTable[f->nameToken.value] = entry;
     if (m_declaringExternal) m_externalFunctions.insert(f->nameToken.value);
 }
 
@@ -537,6 +612,7 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     }
     popScope();
 
+    recordLayouts();
     m_ok = !failed;
     return m_ok;
 }
@@ -786,8 +862,11 @@ void SemanticAnalyzer::replaceWithThisMember(ExpressionPtr member, const Positio
 void SemanticAnalyzer::visit(Identifier& node) {
     int32_t index = findNameLocal(node.idToken);
     if (index > -1) {
-        node.expressionType = m_localStack[index][node.idToken.value].type;
-        node.idToken.value = m_localStack[index][node.idToken.value].name;
+        const SymbolEntry& entry = m_localStack[index][node.idToken.value];
+        node.expressionType = entry.type;
+        referTo(node.idToken.position, entry.symbolId);
+        typeAt(node.idToken.position, entry.type);
+        node.idToken.value = entry.name;
         return;
     }
     if (isImplicitMember(node.idToken) && m_currentClass->find(node.idToken.value)) {
@@ -803,7 +882,10 @@ void SemanticAnalyzer::visit(Identifier& node) {
         m_ok = false;
         return;
     }
-    node.expressionType = m_globalTable[node.idToken.value].type;
+    const SymbolEntry& entry = m_globalTable[node.idToken.value];
+    node.expressionType = entry.type;
+    referTo(node.idToken.position, entry.symbolId);
+    if (entry.type && entry.type->typeInfo() != TypeInfo::Function) typeAt(node.idToken.position, entry.type);
 }
 
 // `hidden` leading arguments (a method's `this`) were added by the compiler:
@@ -857,6 +939,7 @@ void SemanticAnalyzer::visit(Call& node) {
             return;
         }
         funcType = std::static_pointer_cast<const FunctionType>(symbol.type);
+        referTo(node.funcToken.position, symbol.symbolId);
         node.funcToken.value = symbol.name;
         node.expressionType = funcType->returnType;
     } else if (!findNameGlobal(node.funcToken)) {
@@ -873,8 +956,10 @@ void SemanticAnalyzer::visit(Call& node) {
             return;
         }
         funcType = std::static_pointer_cast<const FunctionType>(symbol.type);
+        referTo(node.funcToken.position, symbol.symbolId);
         node.expressionType = funcType->returnType;
     }
+    typeAt(node.funcToken.position, node.expressionType);
 
     for (auto& arg : node.argumentList) {
         analyze(arg->expression);
@@ -1007,6 +1092,8 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
         return;
     }
     auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
+    referTo(call->funcToken.position, symbol->second.symbolId);
+    typeAt(call->funcToken.position, funcType->returnType);
 
     for (auto& arg : call->argumentList) {
         analyze(arg->expression);
@@ -1045,6 +1132,7 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
         return;
     }
     const StructLayout& layout = cls->second->layout;
+    if (SymbolIndex* symbols = index()) symbols->refer(node.classToken.position, symbols->find("c:" + layout.name));
     std::vector<std::pair<std::string, Position>> seen;
     for (auto& given : node.fields) {
         const std::string& name = given.name.value;
@@ -1104,6 +1192,8 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
         }
         given.offset = field->offset;
         given.type = field->type;
+        if (SymbolIndex* symbols = index())
+            symbols->refer(given.name.position, symbols->find("f:" + layout.name + "." + name));
     }
     node.expressionType = std::make_shared<UserDefinedType>(layout.name, &layout);
 }
@@ -1134,6 +1224,7 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
             return;
         }
         node.expressionType = fundamental(BasicType::I64);
+        typeAt(member->idToken.position, node.expressionType);
         return;
     }
 
@@ -1190,6 +1281,10 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
     }
     node.expressionType = field->type;
     node.fieldOffset = field->offset;
+    if (SymbolIndex* symbols = index()) {
+        symbols->refer(member->idToken.position, symbols->find("f:" + layout->name + "." + field->name));
+        typeAt(member->idToken.position, field->type);
+    }
 }
 
 void SemanticAnalyzer::visit(CastExpression& node) {
@@ -1438,9 +1533,15 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
         }
         seen.emplace_back(parameter->nameToken.value, parameter->nameToken.position);
         std::string newName = createUnique(parameter->nameToken.value);
-        topScope()[parameter->nameToken.value] =
-            SymbolEntry{newName, parameter->type, false, isArrayType(parameter->type),
-                        parameter->nameToken.position};
+        SymbolEntry entry{newName, parameter->type, false, isArrayType(parameter->type),
+                          parameter->nameToken.position};
+        if (parameter->nameToken.value != "this" && index()) {
+            SymbolDefinition symbol{"parameter", parameter->nameToken.value,
+                                    parameter->type ? parameter->type->typeName() : ""};
+            symbol.position = parameter->nameToken.position;
+            entry.symbolId = record("", symbol);
+        }
+        topScope()[parameter->nameToken.value] = entry;
         parameter->nameToken.value = newName;
     }
     return true;
@@ -1503,6 +1604,15 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
 }
 
 void SemanticAnalyzer::visit(VariableDefinition& node) {
+    // Its entry in the symbol index (--symbols), once its type is known.
+    auto recordVariable = [&](const std::string& key) -> int32_t {
+        SymbolDefinition symbol{node.isGlobal ? (node.isConst ? "constant" : "global") : "local",
+                                node.nameToken.value,
+                                node.variableType ? node.variableType->typeName() : ""};
+        symbol.isConst = node.isConst;
+        symbol.position = node.nameToken.position;
+        return record(key, symbol);
+    };
     if (!validateType(node.variableType, node.nameToken.position)) { m_ok = false; return; }
 
     if (node.isConst && !node.initializer) {
@@ -1599,7 +1709,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             && !isFundamental(node.variableType, BasicType::None))
             m_globalTable[node.nameToken.value] = SymbolEntry{
                 node.nameToken.value, node.variableType, node.isConst, false,
-                node.nameToken.position};
+                node.nameToken.position, recordVariable("g:" + node.nameToken.value)};
     };
 
     if (!m_ok) {
@@ -1633,7 +1743,8 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         }
         if (classNameClash("Global variable", node.nameToken)) return;
         m_globalTable[node.nameToken.value] = SymbolEntry{
-            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position};
+            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position,
+            recordVariable("g:" + node.nameToken.value)};
     } else {
         if (findNameLocal(node.nameToken) > -1) {
             m_errorHandler->reportError(
@@ -1644,7 +1755,8 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             return;
         }
         topScope()[node.nameToken.value] = SymbolEntry{
-            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position};
+            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position,
+            recordVariable("")};
     }
 }
 

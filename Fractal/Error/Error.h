@@ -61,9 +61,15 @@ namespace Fractal {
 		Warning
 	};
 
+	class SymbolIndex;
+
 	class ErrorHandler {
 	public:
 		ErrorHandler() = default;
+
+		// Collect symbols for editors (--symbols); see SymbolIndex. Null unless enabled.
+		void enableSymbols();
+		SymbolIndex* symbols() const { return m_symbols.get(); }
 
 		void reportError(const Error& error);
 		void reportWarning(const Error& error);
@@ -83,6 +89,7 @@ namespace Fractal {
 		// Every diagnostic as one JSON document, for editors and tools; see
 		// "Machine-readable diagnostics" in the README for the format.
 		// `output` is the produced executable, or empty if none was produced.
+		// With symbols enabled, it also has a "symbols" object.
 		std::string toJson(const std::filesystem::path& output = {}) const;
 	private:
 		void print(const Error& error, ErrorType type) const;
@@ -90,5 +97,6 @@ namespace Fractal {
 		std::vector<Error> m_errorList{};
 		std::vector<Error> m_warningList{};
 		Stage m_stage{ Stage::Build };
+		std::shared_ptr<SymbolIndex> m_symbols{};
 	};
 }

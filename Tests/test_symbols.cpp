@@ -1,0 +1,178 @@
+// test_symbols.cpp
+// --symbols: the JSON document's "symbols" object (definitions with their
+// types, signatures and class layouts; references to them; the types of
+// names in expressions), for a two-file project checked with --check.
+
+#include "test_framework.h"
+
+#include "Sequence/Sequence.h"
+#include "Utilities.h"
+#include "json.hpp"
+
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <sstream>
+
+namespace {
+
+namespace fs = std::filesystem;
+using nlohmann::json;
+
+json symbolsOf(const std::string &name, const std::map<std::string, std::string> &files, bool &ok) {
+    fs::path dir = fs::temp_directory_path() / ("fractal_symbols_" + name);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "src");
+    Fractal::writeFile(
+        R"({"Name": "app", "SourcePath": "src", "BuildPath": "build", "Architecture": ")"
+            + Fractal::defaultArchitecture() + "\"}",
+        dir / "build_config.json");
+    for (const auto &[path, source] : files) Fractal::writeFile(source, dir / "src" / path);
+
+    Fractal::BuildOptions options;
+    options.jsonDiagnostics = true;
+    options.checkOnly = true;
+    options.symbols = true;
+    std::ostringstream captured;
+    std::streambuf *saved = std::cout.rdbuf(captured.rdbuf());
+    ok = Fractal::buildProject(dir, options);
+    std::cout.rdbuf(saved);
+    return json::parse(captured.str());
+}
+
+const char *APP =
+    "<define>\n"                                   // 1
+    "class Vec {\n"                                // 2
+    "    public x: i32 = 0;\n"                     // 3
+    "    private y: i64 = 0;\n"                    // 4
+    "    public len(): i64 { return x + y; }\n"    // 5
+    "}\n"                                          // 6
+    "const LIMIT: i32 = 10;\n"                     // 7
+    "<!define>\n"                                  // 8
+    "let v = Vec { x: 3 };\n"                      // 9
+    "let p: (Vec) = &v;\n"                         // 10
+    "return square(v.x) + p->len() + LIMIT;\n";    // 11
+const char *SQUARE = "expects(n: i32): i32;\nreturn n * n;\n";
+
+// The definition named `name` (and of `kind`), or null.
+const json *definition(const json &symbols, const std::string &kind, const std::string &name) {
+    for (const auto &d : symbols["definitions"])
+        if (d["kind"] == kind && d["name"] == name) return &d;
+    return nullptr;
+}
+
+// What the name at (file, line, column) refers to, as "kind name", or "".
+std::string referenceAt(const json &symbols, const std::string &file, int line, int column) {
+    for (const auto &r : symbols["references"]) {
+        if (fs::path(r["file"].get<std::string>()).filename() != file) continue;
+        if (r["range"]["start"]["line"] != line || r["range"]["start"]["column"] != column) continue;
+        const json &d = symbols["definitions"][r["definition"].get<int>()];
+        return d["kind"].get<std::string>() + " " + d["name"].get<std::string>();
+    }
+    return "";
+}
+
+std::string typeAt(const json &symbols, const std::string &file, int line, int column) {
+    for (const auto &t : symbols["types"])
+        if (fs::path(t["file"].get<std::string>()).filename() == file
+            && t["range"]["start"]["line"] == line && t["range"]["start"]["column"] == column)
+            return t["type"];
+    return "";
+}
+
+} // namespace
+
+TEST_CASE("symbols: definitions with types, signatures and layouts") {
+    bool ok = false;
+    json doc = symbolsOf("definitions", {{"app.frc", APP}, {"square.frc", SQUARE}}, ok);
+    REQUIRE(ok);
+    REQUIRE(doc.contains("symbols"));
+    const json &s = doc["symbols"];
+
+    const json *vec = definition(s, "class", "Vec");
+    REQUIRE(vec != nullptr);
+    CHECK(fs::path((*vec)["file"].get<std::string>()).filename() == "app.frc");
+    CHECK((*vec)["range"]["start"]["line"] == 2);
+    CHECK((*vec)["layout"]["size"] == 16);
+    CHECK((*vec)["layout"]["alignment"] == 8);
+    CHECK((*vec)["layout"]["fields"][1]["name"] == "y");
+    CHECK((*vec)["layout"]["fields"][1]["offset"] == 8);
+
+    const json *y = definition(s, "field", "y");
+    REQUIRE(y != nullptr);
+    CHECK((*y)["container"] == "Vec");
+    CHECK((*y)["type"] == "i64");
+    CHECK((*y)["private"] == true);
+
+    const json *len = definition(s, "method", "len");
+    REQUIRE(len != nullptr);
+    CHECK((*len)["signature"] == "len(): i64");
+    CHECK((*len)["container"] == "Vec");
+
+    const json *square = definition(s, "file", "square");
+    REQUIRE(square != nullptr);
+    CHECK((*square)["signature"] == "square(n: i32): i32");
+    const json *limit = definition(s, "constant", "LIMIT");
+    REQUIRE(limit != nullptr);
+    CHECK((*limit)["type"] == "i32");
+    const json *v = definition(s, "local", "v");
+    REQUIRE(v != nullptr);
+    CHECK((*v)["type"] == "Vec"); // inferred from the object literal
+    REQUIRE(definition(s, "parameter", "n") != nullptr);
+    CHECK(definition(s, "parameter", "this") == nullptr);
+}
+
+TEST_CASE("symbols: references across files, members and object literals") {
+    bool ok = false;
+    json doc = symbolsOf("references", {{"app.frc", APP}, {"square.frc", SQUARE}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    CHECK(referenceAt(s, "app.frc", 5, 32) == "field x");      // a member by name in a method
+    CHECK(referenceAt(s, "app.frc", 5, 36) == "field y");
+    CHECK(referenceAt(s, "app.frc", 9, 9) == "class Vec");     // the object literal's class
+    CHECK(referenceAt(s, "app.frc", 9, 15) == "field x");      // ... and its field
+    CHECK(referenceAt(s, "app.frc", 11, 8) == "file square");  // another file's code
+    CHECK(referenceAt(s, "app.frc", 11, 15) == "local v");
+    CHECK(referenceAt(s, "app.frc", 11, 17) == "field x");
+    CHECK(referenceAt(s, "app.frc", 11, 25) == "method len");  // through a pointer
+    CHECK(referenceAt(s, "app.frc", 11, 33) == "constant LIMIT");
+    CHECK(referenceAt(s, "square.frc", 2, 8) == "parameter n");
+}
+
+TEST_CASE("symbols: the types of names in expressions") {
+    bool ok = false;
+    json doc = symbolsOf("types", {{"app.frc", APP}, {"square.frc", SQUARE}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    CHECK(typeAt(s, "app.frc", 5, 32) == "i32");   // x inside the method, not `this`
+    CHECK(typeAt(s, "app.frc", 11, 8) == "i32");   // square(...) returns i32
+    CHECK(typeAt(s, "app.frc", 11, 15) == "Vec");
+    CHECK(typeAt(s, "app.frc", 11, 22) == "(Vec)");
+    CHECK(typeAt(s, "app.frc", 11, 25) == "i64");
+}
+
+TEST_CASE("symbols: still reported for the parts that analyze when there are errors") {
+    bool ok = true;
+    json doc = symbolsOf("errors", {{"app.frc", "<define>\nfn f(a: i32): i32 { return a; }\n<!define>\nreturn f(1) + nope;\n"}}, ok);
+    CHECK(!ok);
+    const json &s = doc["symbols"];
+    REQUIRE(definition(s, "function", "f") != nullptr);
+    CHECK(referenceAt(s, "app.frc", 2, 28) == "parameter a");
+}
+
+TEST_CASE("symbols: absent without --symbols") {
+    fs::path dir = fs::temp_directory_path() / "fractal_symbols_absent";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    Fractal::writeFile("return 0;\n", dir / "a.frc");
+    Fractal::BuildOptions options;
+    options.jsonDiagnostics = true;
+    options.checkOnly = true;
+    std::ostringstream captured;
+    std::streambuf *saved = std::cout.rdbuf(captured.rdbuf());
+    Fractal::buildSingleFile(dir / "a.frc", dir / "out", options);
+    std::cout.rdbuf(saved);
+    CHECK(!json::parse(captured.str()).contains("symbols"));
+}

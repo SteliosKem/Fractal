@@ -249,6 +249,7 @@ template <typename Build>
 static bool runBuild(const BuildOptions &options, Build &&build) {
     ErrorHandler errorHandler;
     std::filesystem::path produced;
+    if (options.symbols) errorHandler.enableSymbols();
 
     std::streambuf *savedStdout = nullptr;
     if (options.jsonDiagnostics) savedStdout = std::cout.rdbuf(std::cerr.rdbuf());

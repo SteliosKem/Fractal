@@ -56,6 +56,8 @@ void printUsage() {
         << "  --json                            Same as --diagnostics-format json\n"
         << "  --check                           Only report errors and warnings: write\n"
         << "                                    no files, don't assemble or link\n"
+        << "  --symbols                         Add definitions, references and types\n"
+        << "                                    to the JSON output (implies --json)\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
         << "  -f <file>                         Compile a single .frc file\n"
@@ -83,6 +85,8 @@ int main(int argc, char **argv) {
     options.boundsChecks = !input.cmdOptionExists("--no-bounds-checks");
     options.jsonDiagnostics = input.cmdOptionExists("--json");
     options.checkOnly = input.cmdOptionExists("--check");
+    options.symbols = input.cmdOptionExists("--symbols");
+    if (options.symbols) options.jsonDiagnostics = true;
     if (input.cmdOptionExists("--diagnostics-format")) {
         const std::string format = input.getCmdOption("--diagnostics-format");
         if (format == "json") options.jsonDiagnostics = true;
