@@ -1878,3 +1878,17 @@ enum's name.
 - **End to end (2):** `Tests/programs/enum_values.frc` covers everything
   above, including a recursive list summed through pointers, with and
   without register allocation. `extract_wrong.frc` exits with 102.
+
+---
+
+# Enums in `--symbols`: layouts and what variants carry
+
+- An enum's definition now has a `layout`: 4 bytes for a plain enum; for
+  one whose variants carry values, its size and alignment, a `tag` field
+  (i32 at 0) and a `value` field (where the carried value starts, sized for
+  the largest).
+- A variant's `signature` names what it carries: `At(P) = 1`, `Empty = 2`.
+- Filled in by `recordLayouts()` once enum layouts are computed.
+- **Tests: 364 → 365** (`Tests/test_symbols.cpp`): both layouts, both
+  signatures, references to variants as `Color.Green`, as a bare name in a
+  match arm and in `extract(...)`.

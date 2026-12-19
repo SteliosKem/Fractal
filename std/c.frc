@@ -1,0 +1,90 @@
+/* The C standard library functions Fractal programs can call, declared once
+   so programs don't have to. Part of the standard library: built with --std
+   (or "Std": true in build_config.json). Only the functions a program uses
+   end up in it.
+
+   Types: `int` is i32, `long long` and `size_t` are i64, `char *` is str,
+   `void *` is (null) (any pointer converts to it, and it converts to any
+   pointer or str), `FILE *` is (File) (std.frc). Functions that may return
+   NULL instead of a string return (null): compare it with &null, then use it
+   as a str. `...` takes any number of numbers, bools, enums, pointers and
+   strings, as in C. */
+
+<external>
+
+// -- stdio.h: output ---------------------------------------------------------
+fn printf(format: str, ...): i32;
+fn fprintf(file: (File), format: str, ...): i32;
+fn snprintf(buffer: str, size: i64, format: str, ...): i32;
+fn puts(text: str): i32;
+fn fputs(text: str, file: (File)): i32;
+fn putchar(c: i32): i32;
+fn fputc(c: i32, file: (File)): i32;
+fn fflush(file: (File)): i32;
+fn perror(message: str);
+
+// -- stdio.h: input ----------------------------------------------------------
+fn scanf(format: str, ...): i32;
+fn getchar(): i32;
+fn fgetc(file: (File)): i32;
+fn fgets(buffer: str, size: i32, file: (File)): (null);
+
+// -- stdio.h: files ----------------------------------------------------------
+fn fopen(path: str, mode: str): (File);
+fn fdopen(descriptor: i32, mode: str): (File);
+fn fclose(file: (File)): i32;
+fn feof(file: (File)): i32;
+fn fread(buffer: (null), size: i64, count: i64, file: (File)): i64;
+fn fwrite(data: (null), size: i64, count: i64, file: (File)): i64;
+fn remove(path: str): i32;
+fn rename(from: str, to: str): i32;
+
+// -- stdlib.h ----------------------------------------------------------------
+fn malloc(size: i64): (null);
+fn calloc(count: i64, size: i64): (null);
+fn realloc(memory: (null), size: i64): (null);
+fn free(memory: (null));
+fn exit(code: i32);
+fn abort();
+fn atoi(text: str): i32;
+fn atoll(text: str): i64;
+fn strtoll(text: str, end: (null), base: i32): i64;
+fn abs(n: i32): i32;
+fn llabs(n: i64): i64;
+fn rand(): i32;
+fn srand(seed: i32);
+fn getenv(name: str): (null);
+fn system(command: str): i32;
+
+// -- string.h ----------------------------------------------------------------
+fn strlen(text: str): i64;
+fn strcmp(a: str, b: str): i32;
+fn strncmp(a: str, b: str, count: i64): i32;
+fn strcpy(destination: str, source: str): str;
+fn strncpy(destination: str, source: str, count: i64): str;
+fn strcat(destination: str, source: str): str;
+fn strncat(destination: str, source: str, count: i64): str;
+fn strdup(text: str): str;
+fn strchr(text: str, c: i32): (null);
+fn strrchr(text: str, c: i32): (null);
+fn strstr(text: str, part: str): (null);
+fn memcpy(destination: (null), source: (null), count: i64): (null);
+fn memmove(destination: (null), source: (null), count: i64): (null);
+fn memset(memory: (null), value: i32, count: i64): (null);
+fn memcmp(a: (null), b: (null), count: i64): i32;
+
+// -- ctype.h (characters are i32 codes) --------------------------------------
+fn isalpha(c: i32): i32;
+fn isdigit(c: i32): i32;
+fn isalnum(c: i32): i32;
+fn isspace(c: i32): i32;
+fn isupper(c: i32): i32;
+fn islower(c: i32): i32;
+fn ispunct(c: i32): i32;
+fn toupper(c: i32): i32;
+fn tolower(c: i32): i32;
+
+// -- time.h ------------------------------------------------------------------
+fn time(result: (null)): i64;
+
+<!external>

@@ -2,6 +2,7 @@
 // AST -> three-address IR. See IRBuilder.h for the invariants.
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
+#include <set>
 #include <functional>
 #include "IRBuilder.h"
 #include "Analysis/BoundsCheckElimination.h"
@@ -127,7 +128,8 @@ Value IRBuilder::lookupVariable(const std::string& name) {
 std::string IRBuilder::internString(const std::string& str) {
     auto it = m_program.strings.find(str);
     if (it != m_program.strings.end()) return it->second;
-    std::string label = "Lstr." + std::to_string(m_program.strings.size());
+    // A counter, not the table's size: pruneUnused() may remove entries.
+    std::string label = "Lstr." + std::to_string(m_stringIndex++);
     m_program.strings[str] = label;
     return label;
 }
@@ -170,10 +172,20 @@ IR::Program IRBuilder::build(const ProgramFile& program) {
     m_labelIndex = 0;
     m_usesBoundsCheck = false;
     m_usesExtractCheck = false;
+    m_stringIndex = 0;
     for (auto& definition : program.definitions)
         definition->accept(*this);
-    if (m_usesBoundsCheck) addBoundsErrorHandler();
-    if (m_usesExtractCheck) addExtractErrorHandler();
+    // Unused library code goes first, so a handler only comes along when
+    // code that is kept calls it.
+    pruneUnused();
+    auto called = [&](const std::string& handler) {
+        for (const auto& f : m_program.functions)
+            for (const auto& in : f.body)
+                if (in.op == Op::Call && in.label == handler) return true;
+        return false;
+    };
+    if (m_usesBoundsCheck && called(BoundsErrorHandler)) addBoundsErrorHandler();
+    if (m_usesExtractCheck && called(ExtractErrorHandler)) addExtractErrorHandler();
     return std::move(m_program);
 }
 
@@ -183,6 +195,7 @@ void IRBuilder::visit(FunctionDefinition& node) {
     m_program.functions.push_back({});
     m_function = &m_program.functions.back();
     m_function->name = node.nameToken.value;
+    m_function->library = node.fromLibrary;
     m_function->line = node.line;
     m_function->file = displayPath(node.nameToken.position.sourceFilePath);
     m_line = node.line;
@@ -1424,7 +1437,9 @@ void IRBuilder::externalCall(Call& node) {
     size_t usedRegisters = in.args.size();
     for (size_t i = 0; i < node.argumentList.size(); i++) {
         Expression* argument = node.argumentList[i]->expression.get();
-        TypePtr parameter = type.parameterTypes[i];
+        // Arguments past a variadic function's parameters are plain values.
+        TypePtr parameter = i < type.parameterTypes.size() ? type.parameterTypes[i]
+                                                          : argument->expressionType;
         if (isArrayType(parameter)) { // (address, size), as for any call
             Value pointer = address(argument), size = arraySize(argument);
             if (!pointer || !size) return;
@@ -1583,6 +1598,51 @@ void IRBuilder::addExtractErrorHandler() {
     emit(std::move(stop));
     emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
     m_function = nullptr;
+}
+
+// -- Leaving out unused library code ------------------------------------------
+
+// Standard library functions no program function reaches (through calls) are
+// dropped, and so are C functions nothing calls, so a program pays only for
+// what it uses (and doesn't need C functions it never names to exist).
+void IRBuilder::pruneUnused() {
+    std::unordered_map<std::string, const IR::Function*> byName;
+    for (const auto& f : m_program.functions) byName[f.name] = &f;
+
+    std::set<std::string> reached, used; // functions kept; every symbol named
+    std::vector<const IR::Function*> work;
+    for (const auto& f : m_program.functions)
+        if (!f.library) {
+            reached.insert(f.name);
+            work.push_back(&f);
+        }
+    auto note = [&](const IR::Value& v) {
+        if (v.kind == IR::ValueKind::Global) used.insert(v.symbol);
+    };
+    while (!work.empty()) {
+        const IR::Function* f = work.back();
+        work.pop_back();
+        for (const auto& in : f->body) {
+            if (in.op == Op::StringAddress) used.insert(in.label);
+            note(in.dst); note(in.a); note(in.b);
+            for (const auto& arg : in.args) note(arg);
+            if (in.op != Op::Call) continue;
+            used.insert(in.label);
+            auto callee = byName.find(in.label);
+            if (callee != byName.end() && reached.insert(in.label).second) work.push_back(callee->second);
+        }
+    }
+
+    std::vector<IR::Function> kept;
+    for (auto& f : m_program.functions)
+        if (reached.count(f.name)) kept.push_back(std::move(f));
+    m_program.functions = std::move(kept);
+    std::vector<std::string> externals;
+    for (const auto& name : m_program.externals)
+        if (used.count(name)) externals.push_back(name);
+    m_program.externals = std::move(externals);
+    for (auto it = m_program.strings.begin(); it != m_program.strings.end();)
+        it = used.count(it->second) ? std::next(it) : m_program.strings.erase(it);
 }
 
 } // namespace Fractal

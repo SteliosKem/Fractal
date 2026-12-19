@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <iostream>
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/wait.h>
@@ -79,7 +80,8 @@ void to_json(json &j, const Project &p) {
     j = json{{"Name", p.name},
              {"SourcePath", p.srcPath},
              {"BuildPath", p.outPath},
-             {"Architecture", p.architecture}};
+             {"Architecture", p.architecture},
+             {"Std", p.standardLibrary}};
 }
 
 void from_json(const json &j, Project &p) {
@@ -87,6 +89,7 @@ void from_json(const json &j, Project &p) {
     j.at("SourcePath").get_to(p.srcPath);
     j.at("BuildPath").get_to(p.outPath);
     j.at("Architecture").get_to(p.architecture);
+    p.standardLibrary = j.value("Std", false); // optional
 }
 
 std::string defaultArchitecture() {
@@ -103,13 +106,11 @@ bool createProject(const std::filesystem::path &projectDir, const Project &proje
     std::string sampleCode = R"(/* Sample Fractal main file. It has the same name as the project.
 The code outside <define> and <external> is the program: it runs from the top.
 Every other .frc file in this folder is part of the program too; its top-level
-code can be called as a function named after the file. */
+code can be called as a function named after the file.
+The standard library ("Std": true in build_config.json) provides println,
+printf and the rest of std/std.frc and std/c.frc. */
 
-<external>
-fn puts(text: str): i32;
-<!external>
-
-puts("Hello from Fractal!");
+println("Hello from Fractal!");
 )";
 
     std::filesystem::path srcDir = projectDir / project.srcPath;
@@ -136,13 +137,32 @@ static bool parseArchitecture(const std::string &arch, Platform &platform) {
 // extension. Line markers name files relative to `sourceRoot` (empty: by
 // file name). Diagnostics go to `errorHandler`; `produced` is set to the
 // executable's path on success.
+std::vector<std::filesystem::path> standardLibraryFiles(const BuildOptions &options, std::string &error) {
+    std::filesystem::path dir = options.standardLibraryPath;
+    if (dir.empty()) {
+        if (const char *env = std::getenv("FRACTAL_STD_PATH"); env && *env) dir = env;
+#ifdef FRACTAL_STD_DIR
+        else dir = FRACTAL_STD_DIR;
+#endif
+    }
+    std::vector<std::filesystem::path> files{dir / "c.frc", dir / "std.frc"};
+    for (const auto &file : files)
+        if (!std::filesystem::exists(file)) {
+            error = "The standard library was not found: " + file.string()
+                  + " is missing (set FRACTAL_STD_PATH to its folder)";
+            return {};
+        }
+    return files;
+}
+
 static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             const std::filesystem::path &sourceRoot,
                             const std::filesystem::path &outDir,
                             Platform platform,
                             const BuildOptions &options,
                             ErrorHandler &errorHandler,
-                            std::filesystem::path &produced) {
+                            std::filesystem::path &produced,
+                            const std::vector<std::filesystem::path> &libraries = {}) {
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation);
@@ -155,18 +175,24 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     // hide the errors of the others.
     std::vector<ProgramFile> files;
     bool parsed = true;
-    for (const auto &source : sources) {
+    std::vector<std::filesystem::path> all = sources;
+    all.insert(all.end(), libraries.begin(), libraries.end());
+    for (size_t i = 0; i < all.size(); i++) {
+        const auto &source = all[i];
+        const bool library = i >= sources.size();
         Lexer lexer(&errorHandler);
         errorHandler.setStage(Stage::Lexer);
         if (!lexer.analyze(source)) { parsed = false; continue; }
-        if (options.verbose) lexer.print();
+        if (options.verbose && !library) lexer.print();
 
         Parser parser(&errorHandler);
         errorHandler.setStage(Stage::Parser);
         parsed &= parser.parse(lexer.getTokenList());
         files.push_back(std::move(parser.program()));
         files.back().sourcePath = source;
+        files.back().isLibrary = library;
     }
+    semanticAnalyzer.setLibraryFiles({libraries.begin(), libraries.end()});
     if (!parsed || errorHandler.hasErrors()) return false;
 
     errorHandler.setStage(Stage::Analyzer);
@@ -331,7 +357,17 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
 
         std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
 
-        return compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced);
+        std::vector<std::filesystem::path> libraries;
+        if (options.standardLibrary.value_or(project.standardLibrary)) {
+            std::string error;
+            libraries = standardLibraryFiles(options, error);
+            if (libraries.empty()) {
+                errorHandler.reportError({error, Position{}});
+                return false;
+            }
+        }
+        return compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced,
+                               libraries);
     });
 }
 
@@ -352,7 +388,17 @@ bool buildSingleFile(const std::filesystem::path &sourceFile,
             ? sourceFile.parent_path()
             : outDir;
 
-        return compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced);
+        std::vector<std::filesystem::path> libraries;
+        if (options.standardLibrary.value_or(false)) {
+            std::string error;
+            libraries = standardLibraryFiles(options, error);
+            if (libraries.empty()) {
+                errorHandler.reportError({error, Position{}});
+                return false;
+            }
+        }
+        return compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced,
+                               libraries);
     });
 }
 

@@ -252,3 +252,35 @@ TEST_CASE("symbols: enum values in constructions, extract and match arms") {
     CHECK(referenceAt(s, "app.frc", 5, 36) == "enumerator Leaf");   // extract(Leaf)
     CHECK(typeAt(s, "app.frc", 5, 28) == "i32");                    // extract's result
 }
+
+TEST_CASE("symbols: enums with their layout, and variants with what they carry") {
+    bool ok = false;
+    const char *source =
+        "<define>\n"                                     // 1
+        "class P { public x: i64; }\n"                   // 2
+        "enum Node { Num(i32), At(P), Empty }\n"         // 3
+        "enum Color { Red, Green = 5 }\n"                // 4
+        "<!define>\n"                                    // 5
+        "let n = Node.Num(3);\n"                         // 6
+        "let c = Color.Green;\n"                         // 7
+        "match n { Num => return n.extract(Num); else => return 0; }\n";  // 8
+    json doc = symbolsOf("enums", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    const json *node = definition(s, "enum", "Node");
+    REQUIRE(node != nullptr);
+    CHECK((*node)["layout"]["size"] == 16);
+    CHECK((*node)["layout"]["fields"][1]["offset"] == 8);
+    const json *color = definition(s, "enum", "Color");
+    REQUIRE(color != nullptr);
+    CHECK((*color)["layout"]["size"] == 4);
+    const json *at = definition(s, "enumerator", "At");
+    REQUIRE(at != nullptr);
+    CHECK((*at)["signature"] == "At(P) = 1");
+    const json *green = definition(s, "enumerator", "Green");
+    REQUIRE(green != nullptr);
+    CHECK((*green)["signature"] == "Green = 5");
+    CHECK(referenceAt(s, "app.frc", 7, 15) == "enumerator Green");
+    CHECK(referenceAt(s, "app.frc", 8, 11) == "enumerator Num");   // a bare name in a match arm
+    CHECK(referenceAt(s, "app.frc", 8, 35) == "enumerator Num");   // extract(Num)
+}

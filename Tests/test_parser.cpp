@@ -529,3 +529,17 @@ TEST_CASE("parser: enum variants can carry a value's type") {
     CHECK(node->members[2].payload->typeName() == "(Node)");
     CHECK(node->members[3].payload == nullptr);
 }
+
+TEST_CASE("parser: ... ends a C function's parameters") {
+    auto r = parse("<external> fn printf(format: str, ...): i32; <!external>", "variadic_parse");
+    REQUIRE(r.ok);
+    auto *decorated = dynamic_cast<Fractal::DecoratedDefinition *>(r.program.definitions[0].get());
+    REQUIRE(decorated != nullptr);
+    auto *f = dynamic_cast<Fractal::FunctionDefinition *>(decorated->definition.get());
+    REQUIRE(f != nullptr);
+    CHECK(f->variadic);
+    CHECK_EQ(f->parameterList.size(), size_t{1});
+    auto notLast = parse("<external> fn f(..., a: i32); <!external>", "variadic_not_last");
+    CHECK(!notLast.ok);
+    CHECK(notLast.errors[0].message == "'...' must be the last parameter");
+}

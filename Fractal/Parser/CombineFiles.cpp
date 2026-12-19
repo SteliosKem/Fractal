@@ -36,6 +36,18 @@ bool hasMain(const ProgramFile& program) {
 	return false;
 }
 
+// Marks the functions (and methods) of a library definition, so the code
+// generator can leave out the ones a program doesn't call.
+static void markLibrary(Definition* definition) {
+	if (auto* decorated = dynamic_cast<DecoratedDefinition*>(definition)) {
+		markLibrary(decorated->definition.get());
+	} else if (auto* f = dynamic_cast<FunctionDefinition*>(definition)) {
+		f->fromLibrary = true;
+	} else if (auto* c = dynamic_cast<ClassDefinition*>(definition)) {
+		for (auto& [member, access] : c->definitions) markLibrary(member.get());
+	}
+}
+
 bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile& out,
                   ErrorHandler* errorHandler) {
 	bool ok = true;
@@ -54,11 +66,31 @@ bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile
 			if (auto* f = asFunction(definition.get()); f && f->nameToken.value == "main")
 				definedMain = f;
 
+	// The library's definitions come first, so a program's definition with a
+	// name the library already uses is the one reported (with a note there).
+	for (auto& file : files) {
+		if (!file.isLibrary) continue;
+		if (!file.statements.empty() || file.expects) {
+			Position at = file.codePosition;
+			if (at.sourceFilePath.empty()) at.sourceFilePath = file.sourcePath;
+			errorHandler->reportError({ "Standard library files can only contain definitions", at });
+			ok = false;
+		}
+		for (auto& definition : file.definitions) {
+			markLibrary(definition.get());
+			out.definitions.push_back(std::move(definition));
+		}
+		file.definitions.clear();
+		file.statements.clear();
+	}
+
 	std::vector<DefinitionPtr> fileFunctions;
 	for (size_t index : order) {
 		ProgramFile& file = files[index];
 		const bool isMain = index == mainIndex;
 		const bool hasCode = !file.statements.empty() || file.expects;
+
+		if (file.isLibrary) continue; // added above
 
 		if (isMain && file.expects) {
 			errorHandler->reportError(

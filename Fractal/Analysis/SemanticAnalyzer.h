@@ -36,6 +36,8 @@ namespace Fractal {
     class SemanticAnalyzer : public ExpressionVisitor, public StatementVisitor {
     public:
         SemanticAnalyzer(ErrorHandler* errorHandler) : m_errorHandler{ errorHandler } {}
+        // Files of the standard library, so errors can say a name is taken by it.
+        void setLibraryFiles(std::set<std::filesystem::path> files) { m_libraryFiles = std::move(files); }
 
         bool analyze(ProgramFile* program);
 
@@ -117,6 +119,7 @@ namespace Fractal {
         void analyzeCompoundAssignment(Assignment& node);
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
+        std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) const;
         void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition);
         void analyzeExtract(MemberAccess& node, const EnumInfo& info);
         int64_t variantOf(Expression* e, const EnumInfo& info);
@@ -160,6 +163,8 @@ namespace Fractal {
         const StructLayout* m_currentClass{ nullptr };
         // Declaring the functions of an <external> section / @external.
         bool m_declaringExternal{ false };
+        // Standard library files (named in "already defined" notes).
+        std::set<std::filesystem::path> m_libraryFiles{};
         // Enums by name.
         std::unordered_map<std::string, EnumDefinition*> m_enums{};
         // Functions declared @external / in <external> (C's calling rules).

@@ -309,9 +309,12 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
 }
 
 // A "'x' was first defined here" note, if `table` knows where `name` was defined.
-static std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) {
+std::vector<Note> SemanticAnalyzer::firstDefinedHere(const std::string& name, const SymbolTable& table) const {
     auto it = table.find(name);
     if (it == table.end() || it->second.position.sourceFilePath.empty()) return {};
+    if (m_libraryFiles.count(it->second.position.sourceFilePath))
+        return {{"'" + name + "' is part of the standard library, defined here (choose another name)",
+                 it->second.position}};
     return {{"'" + name + "' was first defined here", it->second.position}};
 }
 
@@ -345,6 +348,35 @@ void SemanticAnalyzer::recordLayouts() {
         d->fields.clear();
         for (const StructField& f : cls->layout.fields)
             d->fields.push_back({f.name, f.type->typeName(), f.offset, typeByteSize(f.type)});
+    }
+    // Enums: a plain one is an i32; one whose variants carry values is a
+    // 4-byte tag and room for the largest value. Variants name what they carry.
+    for (const auto& [name, definition] : m_enums) {
+        const EnumInfo& info = definition->info;
+        SymbolDefinition* d = symbols->get(symbols->find("e:" + name));
+        if (!d) continue;
+        if (!info.hasPayloads) {
+            d->hasLayout = true;
+            d->size = d->alignment = 4;
+            d->fields.clear();
+        } else if (definition->layout.state == StructLayout::State::Done) {
+            d->hasLayout = true;
+            d->size = definition->layout.size;
+            d->alignment = definition->layout.alignment;
+            d->fields.clear();
+            d->fields.push_back({"tag", "i32", 0, 4});
+            int64_t largest = 0;
+            for (const auto& payload : info.payloads)
+                if (payload) largest = std::max(largest, typeByteSize(payload));
+            if (largest) d->fields.push_back({"value", "(largest variant)", info.payloadOffset, largest});
+        }
+        for (size_t i = 0; i < info.values.size(); i++) {
+            const auto& [valueName, value] = info.values[i];
+            SymbolDefinition* v = symbols->get(symbols->find("e:" + name + "." + valueName));
+            if (!v) continue;
+            const auto& payload = i < info.payloads.size() ? info.payloads[i] : nullptr;
+            v->signature = valueName + (payload ? "(" + payload->typeName() + ")" : "") + " = " + std::to_string(value);
+        }
     }
 }
 
@@ -605,8 +637,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         // caller's array as (pointer, size); see visit(MemberAccess) for .size.
         parameterTypes.push_back(param->type);
     }
+    if (f->variadic && !m_declaringExternal) {
+        m_errorHandler->reportError({"Only C functions (declared in <external>) can take '...'",
+                                     f->nameToken.position});
+        m_ok = false;
+        return;
+    }
     SymbolEntry entry{
-        f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes),
+        f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes, f->variadic),
         false, false, f->nameToken.position};
     if (SymbolIndex* symbols = index()) {
         // Methods were recorded with their class; add what is known now.
@@ -933,23 +971,26 @@ void SemanticAnalyzer::analyzePointerOperation(BinaryOperation& node) {
         return;
     }
 
+    // A `(null)` pointer (C's `void *`) moves by bytes, like GNU C's.
+    auto elementSize = [&](const TypePtr& t) { return isNullPointer(t) ? 1 : pointeeSize(t); };
+
     // `p + n`, `p - n`: offset by n elements.
-    if (lp && !rp && (op == PLUS || op == MINUS) && (bool)isNumType(r) && !isNullPointer(l)) {
+    if (lp && !rp && (op == PLUS || op == MINUS) && (bool)isNumType(r)) {
         cast(&node.right, fundamental(BasicType::I64));
-        node.rightScale = pointeeSize(l);
+        node.rightScale = elementSize(l);
         node.expressionType = l;
         return;
     }
     // `n + p`
-    if (!lp && rp && op == PLUS && (bool)isNumType(l) && !isNullPointer(r)) {
+    if (!lp && rp && op == PLUS && (bool)isNumType(l)) {
         cast(&node.left, fundamental(BasicType::I64));
-        node.leftScale = pointeeSize(r);
+        node.leftScale = elementSize(r);
         node.expressionType = r;
         return;
     }
     // `p - q`: distance in elements between two pointers of the same type.
-    if (lp && rp && op == MINUS && sameType(l, r) && !isNullPointer(l)) {
-        node.resultDivisor = pointeeSize(l);
+    if (lp && rp && op == MINUS && sameType(l, r)) {
+        node.resultDivisor = elementSize(l);
         node.expressionType = fundamental(BasicType::I64);
         return;
     }
@@ -1036,16 +1077,36 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
                                             Call& call, size_t hidden, const std::string& name) {
     ArgumentList& argList = call.argumentList;
     const std::string& callee = name.empty() ? call.funcToken.value : name;
-    if (paramList.size() != argList.size()) {
+    // `printf(fmt, ...)`: arguments after the declared ones go as they are,
+    // like C's: numbers, bools and enums (as i32), pointers and strings.
+    const bool variadic = call.calleeType && call.calleeType->variadic;
+    if (variadic && argList.size() > paramList.size()) {
+        for (size_t i = paramList.size(); i < argList.size(); i++) {
+            ExpressionPtr& extra = argList[i]->expression;
+            const TypePtr type = extra->expressionType;
+            if (isBoolType(type) || isEnumType(type)) {
+                cast(&extra, fundamental(BasicType::I32));
+            } else if (!(bool)isNumType(type) && !isPointerType(type)
+                       && !isFundamental(type, BasicType::String)) {
+                m_errorHandler->reportError(
+                    {"Argument " + std::to_string(i + 1 - hidden) + " of '" + callee + "' is a '"
+                         + type->typeName()
+                         + "'; only numbers, bools, enums, pointers and strings can be passed to '...'",
+                     exprPosition(extra.get())});
+                return false;
+            }
+        }
+    }
+    if (variadic ? argList.size() < paramList.size() : paramList.size() != argList.size()) {
         size_t expected = paramList.size() - hidden;
         m_errorHandler->reportError(
-            {"'" + callee + "' expects " + std::to_string(expected)
+            {"'" + callee + "' expects " + (variadic ? "at least " : "") + std::to_string(expected)
                  + (expected == 1 ? " argument" : " arguments") + ", but got "
                  + std::to_string(argList.size() - hidden),
              call.funcToken.position});
         return false;
     }
-    for (size_t i = 0; i < paramList.size(); i++) {
+    for (size_t i = 0; i < paramList.size(); i++) { // the declared parameters
         // Report at the offending argument, before tryCast wraps it.
         Position argPos = exprPosition(argList[i]->expression.get());
         if (!tryCast(&argList[i]->expression, paramList[i])) {
@@ -2630,6 +2691,19 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
             return true;
         }
         return false;
+    }
+
+    // `(null)` is C's `void *`: any pointer (and a string) converts to it,
+    // and it converts to any pointer and to a string.
+    auto voidPointer = [](const TypePtr& t) {
+        return isPointerType(t)
+            && isFundamental(std::static_pointer_cast<const PointerType>(t)->pointingType, BasicType::Null);
+    };
+    const TypePtr& from = (*original)->expressionType;
+    if ((voidPointer(target) && (isPointerType(from) || isFundamental(from, BasicType::String)))
+        || (voidPointer(from) && isFundamental(target, BasicType::String))) {
+        cast(original, target);
+        return true;
     }
 
     // Pointers convert only to the same pointer type, or from `&null` to any

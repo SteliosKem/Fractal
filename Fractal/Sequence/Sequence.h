@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #pragma once
+#include <optional>
 #include "Common.h"
 #include "json.hpp"
 
@@ -15,6 +16,8 @@ namespace Fractal {
         std::string srcPath;
         std::string outPath;
         std::string architecture;
+        // Compile the standard library (std/) with the program.
+        bool standardLibrary{ false };
     };
 
     void to_json(json& j, const Project& p);
@@ -33,7 +36,17 @@ namespace Fractal {
         bool checkOnly{ false };
         // Add every definition, reference and name type to the JSON (implies JSON).
         bool symbols{ false };
+        // Compile the standard library with the program: unset follows the
+        // project's "Std" setting (off for single files).
+        std::optional<bool> standardLibrary{};
+        // Where the standard library is; empty: the FRACTAL_STD_PATH
+        // environment variable, else the std/ folder the compiler was built with.
+        std::filesystem::path standardLibraryPath{};
     };
+
+    // The standard library files (c.frc, std.frc) in `options`' location, or
+    // empty with `error` set if they can't be found.
+    std::vector<std::filesystem::path> standardLibraryFiles(const BuildOptions& options, std::string& error);
 
     // Returns a default architecture string for the host machine.
     std::string defaultArchitecture();

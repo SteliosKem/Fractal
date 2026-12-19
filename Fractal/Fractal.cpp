@@ -58,6 +58,9 @@ void printUsage() {
         << "                                    no files, don't assemble or link\n"
         << "  --symbols                         Add definitions, references and types\n"
         << "                                    to the JSON output (implies --json)\n"
+        << "  --std / --no-std                  Compile with / without the standard library\n"
+        << "                                    (default: the project's \"Std\"; off for -f)\n"
+        << "  --std-path <dir>                  Where the standard library is\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
         << "  -f <file>                         Compile a single .frc file\n"
@@ -86,6 +89,12 @@ int main(int argc, char **argv) {
     options.jsonDiagnostics = input.cmdOptionExists("--json");
     options.checkOnly = input.cmdOptionExists("--check");
     options.symbols = input.cmdOptionExists("--symbols");
+    if (input.cmdOptionExists("--std")) options.standardLibrary = true;
+    if (input.cmdOptionExists("--no-std")) options.standardLibrary = false;
+    if (input.cmdOptionExists("--std-path")) {
+        options.standardLibraryPath = input.getCmdOption("--std-path");
+        options.standardLibrary = options.standardLibrary.value_or(true);
+    }
     if (options.symbols) options.jsonDiagnostics = true;
     if (input.cmdOptionExists("--diagnostics-format")) {
         const std::string format = input.getCmdOption("--diagnostics-format");
@@ -102,7 +111,7 @@ int main(int argc, char **argv) {
     if (!projectName.empty()) {
         Fractal::createProject(
             std::filesystem::current_path(),
-            Fractal::Project{projectName, "src", "build", Fractal::defaultArchitecture()});
+            Fractal::Project{projectName, "src", "build", Fractal::defaultArchitecture(), true});
         return EXIT_SUCCESS;
     }
 

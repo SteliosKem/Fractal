@@ -158,6 +158,7 @@ private:
     // A call of a C function taking or returning objects (System V / Win64).
     void externalCall(Call& node);
     void compoundAssignment(Assignment& node);
+    void pruneUnused();
     // An enum whose variants carry values: tag at 0, value at payloadOffset.
     void buildEnumValue(const Place& place, EnumValue& value);
     // Checks the tag (exit 102 if it's another variant), then the place of
@@ -215,6 +216,7 @@ private:
     Options m_options;
     bool m_usesBoundsCheck{ false };
     bool m_usesExtractCheck{ false };
+    uint64_t m_stringIndex{ 0 };
 };
 
 } // namespace Fractal

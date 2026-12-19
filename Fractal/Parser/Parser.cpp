@@ -795,9 +795,18 @@ DefinitionPtr Parser::functionAfterKeyword() {
     consume(IDENTIFIER, "Expected a function name after 'fn'");
     ParameterList parameterList;
 
+    bool variadic = false;
     if (match(LEFT_PARENTHESIS)) {
         advance();
         while (!match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
+            // `...`: any number of further arguments (must be last).
+            if (match(DOT) && peek().type == DOT && peek(2).type == DOT) {
+                advance(); advance(); advance();
+                variadic = true;
+                if (!match(RIGHT_PARENTHESIS))
+                    reportError({ "'...' must be the last parameter", currentToken().position });
+                break;
+            }
             Token* paramToken = m_currentToken;
             consume(IDENTIFIER, "Expected parameter name");
             consume(COLON, "Expected ':' after parameter name to specify the parameter type");
@@ -813,8 +822,10 @@ DefinitionPtr Parser::functionAfterKeyword() {
         returnType = parseType();
     }
 
-    return std::make_unique<FunctionDefinition>(
+    auto function = std::make_unique<FunctionDefinition>(
         *nameToken, std::move(parameterList), returnType, parseStatement());
+    function->variadic = variadic;
+    return function;
 }
 
 DefinitionPtr Parser::definitionVariable(bool isGlobal) {

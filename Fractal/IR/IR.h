@@ -138,6 +138,7 @@ struct TempInfo {
 
 struct Function {
     std::string name;
+    bool library{ false };             // from the standard library (dropped if unused)
     uint32_t line{ 0 };                // source line of the definition (0: generated)
     std::string file;                  // its source file, for line markers ("" if generated)
     std::vector<Value> params;         // temps, in parameter order

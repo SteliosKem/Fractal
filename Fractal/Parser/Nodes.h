@@ -666,6 +666,10 @@ namespace Fractal {
 		// `this` parameter.
 		std::string methodOf{};
 		std::string methodName{};
+		// `fn printf(fmt: str, ...)`: more arguments may follow (C functions).
+		bool variadic{ false };
+		// Defined in a standard library file (unused ones are left out).
+		bool fromLibrary{ false };
 	};
 
 	class VariableDefinition : public Definition {
@@ -789,5 +793,8 @@ namespace Fractal {
 		Position codePosition{};
 		std::unique_ptr<ExpectsClause> expects{};
 		std::filesystem::path sourcePath{};
+		// A standard library file: definitions only (no top-level code), and
+		// its functions are left out of programs that don't use them.
+		bool isLibrary{ false };
 	};
 }

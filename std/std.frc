@@ -1,0 +1,567 @@
+/* The standard library's Fractal half: printing, errors, integer math,
+   strings, dynamic lists, a string builder, reading input, randomness and
+   sorting. Built with --std (or "Std": true in build_config.json); a program
+   only contains the functions it uses. The C functions used here, and
+   available to programs too, are declared in c.frc. */
+
+<define>
+
+// C's FILE, used through (File) pointers (fopen, fdopen, fprintf, ...).
+class File { }
+
+// -- Printing -----------------------------------------------------------------
+
+fn print(text: str) {
+    printf("%s", text);
+}
+
+fn println(text: str) {
+    printf("%s\n", text);
+}
+
+fn printInt(n: i64) {
+    printf("%lld", n);
+}
+
+fn printlnInt(n: i64) {
+    printf("%lld\n", n);
+}
+
+fn printBool(b: bool) {
+    if b => printf("true");
+    else printf("false");
+}
+
+fn printlnBool(b: bool) {
+    printBool(b);
+    printf("\n");
+}
+
+fn newline() {
+    printf("\n");
+}
+
+// -- Errors -------------------------------------------------------------------
+
+// Prints "panic: <message>" to stderr and stops the program with exit code 1.
+fn panic(message: str) {
+    let err = fdopen(2, "w");
+    fprintf(err, "panic: %s\n", message);
+    fflush(err);
+    exit(1);
+}
+
+// Panics with `message` unless `condition` holds.
+fn assert(condition: bool, message: str) {
+    if !condition => panic(message);
+}
+
+// -- Integer math -------------------------------------------------------------
+
+fn min(a: i64, b: i64): i64 {
+    if a < b => return a;
+    return b;
+}
+
+fn max(a: i64, b: i64): i64 {
+    if a > b => return a;
+    return b;
+}
+
+// `x`, kept between `low` and `high`.
+fn clamp(x: i64, low: i64, high: i64): i64 {
+    return min(max(x, low), high);
+}
+
+// -1, 0 or 1.
+fn sign(x: i64): i64 {
+    if x > 0 => return 1;
+    if x < 0 => return -1;
+    return 0;
+}
+
+// `base` to the power `exponent` (exponent >= 0; overflow wraps).
+fn power(base: i64, exponent: i64): i64 {
+    let result: i64 = 1;
+    while exponent > 0 => {
+        if exponent & 1 == 1 => result *= base;
+        base *= base;
+        exponent >>= 1;
+    }
+    return result;
+}
+
+// Greatest common divisor (always >= 0).
+fn gcd(a: i64, b: i64): i64 {
+    a = llabs(a);
+    b = llabs(b);
+    while b != 0 => {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+// Least common multiple (0 if either is 0).
+fn lcm(a: i64, b: i64): i64 {
+    if a == 0 or b == 0 => return 0;
+    return llabs(a / gcd(a, b) * b);
+}
+
+// The integer square root: the largest r with r * r <= n (0 for n < 1).
+fn isqrt(n: i64): i64 {
+    if n < 2 => return max(n, 0);
+    let x = n;
+    let y = (x + 1) / 2;
+    while y < x => {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+fn isPrime(n: i64): bool {
+    if n < 2 => return false;
+    let d: i64 = 2;
+    while d * d <= n => {
+        if n % d == 0 => return false;
+        d += 1;
+    }
+    return true;
+}
+
+// -- Strings ------------------------------------------------------------------
+// Functions returning a new string allocate it: free() it when done.
+
+fn streq(a: str, b: str): bool {
+    return strcmp(a, b) == 0;
+}
+
+fn startsWith(text: str, start: str): bool {
+    return strncmp(text, start, strlen(start)) == 0;
+}
+
+fn endsWith(text: str, suffix: str): bool {
+    let n = strlen(text);
+    let m = strlen(suffix);
+    if m > n => return false;
+    let tail: (null) = text;
+    return strcmp(tail + (n - m), suffix) == 0;
+}
+
+fn contains(text: str, part: str): bool {
+    return strstr(text, part) != &null;
+}
+
+// A new string: `a` followed by `b`.
+fn concat(a: str, b: str): str {
+    let joined: str = malloc(strlen(a) + strlen(b) + 1);
+    strcpy(joined, a);
+    strcat(joined, b);
+    return joined;
+}
+
+// A new string: `text` `times` times.
+fn repeat(text: str, times: i64): str {
+    let result: str = malloc(strlen(text) * max(times, 0) + 1);
+    memset(result, 0, 1);
+    let i: i64 = 0;
+    while i < times => {
+        strcat(result, text);
+        i += 1;
+    }
+    return result;
+}
+
+// A new string with `n` in decimal.
+fn intToStr(n: i64): str {
+    let text: str = malloc(24);
+    snprintf(text, 24, "%lld", n);
+    return text;
+}
+
+// The number at the start of `text` (0 if there is none).
+fn parseInt(text: str): i64 {
+    return strtoll(text, &null, 10);
+}
+
+// A new string: the first `count` bytes of `text` (or all of it).
+fn prefix(text: str, count: i64): str {
+    let n = clamp(count, 0, strlen(text));
+    let result: str = malloc(n + 1);
+    memcpy(result, text, n);
+    let end: (null) = result;
+    memset(end + n, 0, 1);
+    return result;
+}
+
+// The parts of `text` between `separator`s, as new strings in a StrList.
+fn split(text: str, separator: str): StrList {
+    let parts: StrList;
+    let step = strlen(separator);
+    let rest: (null) = text;
+    if step == 0 => {
+        parts.push(strdup(text));
+        return parts;
+    }
+    loop {
+        let found: (null) = strstr(rest, separator);
+        if found == &null => {
+            parts.push(strdup(rest));
+            return parts;
+        }
+        parts.push(prefix(rest, found - rest));
+        rest = found + step;
+    }
+}
+
+// -- StringBuilder: a string built piece by piece -----------------------------
+
+class StringBuilder {
+    private text: str = &null;
+    private used: i64 = 0;       // bytes, without the final 0
+    private capacity: i64 = 0;
+
+    public append(part: str) {
+        let n = strlen(part);
+        reserve(used + n + 1);
+        strcat(text, part);
+        used += n;
+    }
+
+    public appendInt(n: i64) {
+        let digits = intToStr(n);
+        append(digits);
+        free(digits);
+    }
+
+    // A character given by its code (e.g. 65 for 'A').
+    public appendChar(c: i32) {
+        let one: str = malloc(2);
+        snprintf(one, 2, "%c", c);
+        append(one);
+        free(one);
+    }
+
+    public length(): i64 {
+        return used;
+    }
+
+    // The text so far. It belongs to the builder: copy it (strdup) to keep
+    // it after release().
+    public toStr(): str {
+        reserve(1);
+        return text;
+    }
+
+    public clear() {
+        used = 0;
+        if capacity > 0 => memset(text, 0, 1);
+    }
+
+    public release() {
+        free(text);
+        text = &null;
+        used = 0;
+        capacity = 0;
+    }
+
+    private reserve(needed: i64) {
+        if needed <= capacity => return;
+        let size = max(capacity * 2, max(needed, 16));
+        text = realloc(text, size);
+        if capacity == 0 => memset(text, 0, 1);
+        capacity = size;
+    }
+}
+
+// -- I64List: a growable list of integers -------------------------------------
+
+class I64List {
+    private items: (i64) = &null;
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public push(value: i64) {
+        if count == capacity => grow();
+        items[count] = value;
+        count += 1;
+    }
+
+    // Removes and returns the last value.
+    public pop(): i64 {
+        if count == 0 => panic("pop() on an empty I64List");
+        count -= 1;
+        return items[count];
+    }
+
+    public get(index: i64): i64 {
+        check(index);
+        return items[index];
+    }
+
+    public set(index: i64, value: i64) {
+        check(index);
+        items[index] = value;
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    // The first index holding `value`, or -1.
+    public indexOf(value: i64): i64 {
+        let i: i64 = 0;
+        while i < count => {
+            if items[i] == value => return i;
+            i += 1;
+        }
+        return -1;
+    }
+
+    public contains(value: i64): bool {
+        return indexOf(value) >= 0;
+    }
+
+    public sum(): i64 {
+        let total: i64 = 0;
+        let i: i64 = 0;
+        while i < count => {
+            total += items[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    public reverse() {
+        let i: i64 = 0;
+        let j = count - 1;
+        while i < j => {
+            let kept = items[i];
+            items[i] = items[j];
+            items[j] = kept;
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    // Smallest first.
+    public sort() {
+        sortRange(0, count - 1);
+    }
+
+    public clear() {
+        count = 0;
+    }
+
+    // Frees the memory; the list is empty afterwards (and can be reused).
+    public release() {
+        free(items);
+        items = &null;
+        count = 0;
+        capacity = 0;
+    }
+
+    private grow() {
+        let size = max(capacity * 2, 8);
+        items = realloc(items, size * 8);
+        capacity = size;
+    }
+
+    private check(index: i64) {
+        if index < 0 or index >= count => panic("I64List index out of range");
+    }
+
+    // Quicksort of items[low..high].
+    private sortRange(low: i64, high: i64) {
+        if low >= high => return;
+        let pivot = items[(low + high) / 2];
+        let i = low;
+        let j = high;
+        while i <= j => {
+            while items[i] < pivot => i += 1;
+            while items[j] > pivot => j -= 1;
+            if i <= j => {
+                let kept = items[i];
+                items[i] = items[j];
+                items[j] = kept;
+                i += 1;
+                j -= 1;
+            }
+        }
+        sortRange(low, j);
+        sortRange(i, high);
+    }
+}
+
+// -- StrList: a growable list of strings --------------------------------------
+// It holds the strings it's given; release() frees them with it.
+
+class StrList {
+    private items: (str) = &null;
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public push(value: str) {
+        if count == capacity => {
+            let size = max(capacity * 2, 8);
+            items = realloc(items, size * 8);
+            capacity = size;
+        }
+        items[count] = value;
+        count += 1;
+    }
+
+    public get(index: i64): str {
+        if index < 0 or index >= count => panic("StrList index out of range");
+        return items[index];
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    // The first index holding a string equal to `value`, or -1.
+    public indexOf(value: str): i64 {
+        let i: i64 = 0;
+        while i < count => {
+            if streq(items[i], value) => return i;
+            i += 1;
+        }
+        return -1;
+    }
+
+    // A new string: every item, with `separator` between them.
+    public join(separator: str): str {
+        let builder: StringBuilder;
+        let i: i64 = 0;
+        while i < count => {
+            if i > 0 => builder.append(separator);
+            builder.append(items[i]);
+            i += 1;
+        }
+        return builder.toStr();
+    }
+
+    // Frees every string and the list's memory.
+    public release() {
+        let i: i64 = 0;
+        while i < count => {
+            free(items[i]);
+            i += 1;
+        }
+        free(items);
+        items = &null;
+        count = 0;
+        capacity = 0;
+    }
+}
+
+// -- Reading input --------------------------------------------------------------
+
+// A line read from the input: its text (a new string, without the newline:
+// free() it), or End when there is no more input.
+enum Line {
+    Text(str),
+    End
+}
+
+let standardInput: (File) = &null;
+
+fn readLine(): Line {
+    if standardInput == &null => standardInput = fdopen(0, "r");
+    let size: i64 = 128;
+    let buffer: str = malloc(size);
+    if fgets(buffer, i32(size), standardInput) == &null => {
+        free(buffer);
+        return Line.End;
+    }
+    loop {
+        let newline: (null) = strchr(buffer, 10);
+        if newline != &null => {
+            memset(newline, 0, 1);
+            return Line.Text(buffer);
+        }
+        let used = strlen(buffer);
+        if used < size - 1 => return Line.Text(buffer); // the input ended
+        size *= 2;
+        buffer = realloc(buffer, size);
+        let rest: (null) = buffer;
+        if fgets(rest + used, i32(size - used), standardInput) == &null => return Line.Text(buffer);
+    }
+}
+
+// -- Randomness and time ----------------------------------------------------------
+
+// A random integer from `low` to `high` (inclusive). Call seedRandom() first
+// for different numbers on each run.
+fn randomInt(low: i64, high: i64): i64 {
+    return low + rand() % (high - low + 1);
+}
+
+fn seedRandom() {
+    srand(i32(time(&null)));
+}
+
+// Seconds since 1970.
+fn now(): i64 {
+    return time(&null);
+}
+
+// -- Arrays -------------------------------------------------------------------------
+
+fn sumI32(values: [i32]): i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total;
+}
+
+fn sumI64(values: [i64]): i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total;
+}
+
+// Sorts smallest first (insertion sort: fine for small arrays).
+fn sortI32(values: [i32]) {
+    let i: i64 = 1;
+    while i < values.size => {
+        let value = values[i];
+        let j = i - 1;
+        while j >= 0 and values[j] > value => {
+            values[j + 1] = values[j];
+            j -= 1;
+        }
+        values[j + 1] = value;
+        i += 1;
+    }
+}
+
+fn sortI64(values: [i64]) {
+    let i: i64 = 1;
+    while i < values.size => {
+        let value = values[i];
+        let j = i - 1;
+        while j >= 0 and values[j] > value => {
+            values[j + 1] = values[j];
+            j -= 1;
+        }
+        values[j + 1] = value;
+        i += 1;
+    }
+}
+
+<!define>

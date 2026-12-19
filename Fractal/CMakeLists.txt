@@ -50,6 +50,8 @@ set(FRACTAL_CORE_SOURCES
 
 add_library(FractalCore STATIC ${FRACTAL_CORE_SOURCES})
 target_include_directories(FractalCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# The standard library's folder, used when FRACTAL_STD_PATH isn't set.
+target_compile_definitions(FractalCore PUBLIC FRACTAL_STD_DIR="${PROJECT_SOURCE_DIR}/std")
 
 set_property(TARGET FractalCore PROPERTY CXX_STANDARD 20)
 set_property(TARGET FractalCore PROPERTY CXX_STANDARD_REQUIRED ON)

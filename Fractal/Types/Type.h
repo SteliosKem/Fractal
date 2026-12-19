@@ -220,8 +220,8 @@ namespace Fractal {
 
 	class FunctionType : public Type {
 	public:
-		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) 
-			: returnType{ returnType }, parameterTypes{ parameterTypes } {}
+		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes, bool variadic = false)
+			: returnType{ returnType }, parameterTypes{ parameterTypes }, variadic{ variadic } {}
 
 		TypeInfo typeInfo() const override { return TypeInfo::Function; }
 		std::string typeName() const override {
@@ -234,6 +234,8 @@ namespace Fractal {
 	public:
 		TypePtr returnType;
 		std::vector<TypePtr> parameterTypes;
+		// A C function taking more arguments after these (`...`, like printf).
+		bool variadic{ false };
 	};
 
 	class PointerType : public Type {
