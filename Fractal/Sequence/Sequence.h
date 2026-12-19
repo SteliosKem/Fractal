@@ -31,6 +31,8 @@ namespace Fractal {
         // Stop after code generation: report errors and warnings, but write
         // no files and run neither the assembler nor the linker (editors).
         bool checkOnly{ false };
+        // Add every definition, reference and name type to the JSON (implies JSON).
+        bool symbols{ false };
     };
 
     // Returns a default architecture string for the host machine.

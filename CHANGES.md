@@ -1480,3 +1480,52 @@ printed.
 - **Tests: 307 → 308** (`Tests/test_files.cpp`): a two-file project checks
   clean without creating `build/`, and an error in the second file is
   reported in that file, again without writing anything.
+
+---
+
+# `--symbols`: definitions, references and types for editors
+
+`--symbols` (implies `--json`) adds a `symbols` object to the JSON document:
+every definition (classes with their layout, fields, methods, functions,
+file functions, globals, constants, parameters, locals), every reference
+to one with the definition's id, and the type of every name in an
+expression. See "Symbols for editors" in the README. Fractal Editor uses it
+for Quick Help, jump to definition, Find References and Rename across a
+project's files.
+
+- `Analysis/SymbolIndex.h`: the index. `ErrorHandler::enableSymbols()`
+  creates one; the analyzer fills it when it exists (`record`, `referTo`,
+  `typeAt`) and `toJson` writes it.
+- Definitions are recorded where the analyzer declares them: classes and
+  their fields and methods in pass 1 (`declareTypes`, `computeLayout`),
+  functions in `declareFunctions` (with their signature), globals and locals
+  in `visit(VariableDefinition)`, parameters in `analyzeParameters` (not the
+  hidden `this`). Class layouts are copied in at the end of `analyze()`.
+  `SymbolEntry::symbolId` links a scope entry to its definition.
+- References and types are recorded in `visit(Identifier)`, `visit(Call)`,
+  `analyzeMethodCall`, `visit(MemberAccess)` and `visit(ObjectLiteral)`. A
+  member used by name inside a method is analyzed as `this->member`, so the
+  JSON keeps the last type recorded at a position (the member's), and each
+  reference once.
+- Positions become line and column with a per-file table of line starts.
+- **Tests: 308 → 313** (`Tests/test_symbols.cpp`): definitions with types,
+  signatures and layouts; references across files, through pointers, by
+  name in methods and in object literals; types of names; symbols of the
+  parts that analyze when there are errors; no `symbols` without the flag.
+
+---
+
+# Class names in types are references
+
+`--symbols` now also reports every class name written in a type —
+`let p: (Vec)`, `[Vec, 4]`, field, parameter and return types — as a
+reference to the class, so editors can find and rename them with the rest.
+
+- `UserDefinedType::position`: where the parser read the class name (empty
+  for types the compiler builds itself). `validateType` keeps it when it
+  resolves the class, and records the reference there.
+- "Unknown type 'X'" now points at the class name in the type rather than
+  at the variable, parameter or function it belongs to.
+- **Tests: 313 → 315** (`Tests/test_symbols.cpp`): class names in field,
+  pointer, array, parameter, return and local types; the unknown-type
+  position.

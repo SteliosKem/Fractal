@@ -156,7 +156,7 @@ TypePtr Parser::parseType() {
             if (!isTypeToken(currentToken())) {
                 Token* typeToken = m_currentToken;
                 advance();
-                return std::make_shared<UserDefinedType>(typeToken->value);
+                return std::make_shared<UserDefinedType>(typeToken->value, nullptr, typeToken->position);
             }
             BasicType type = getBasicType(currentToken());
             advance();

@@ -13,6 +13,7 @@ add_executable(fractal_tests
     test_diagnostics.cpp
     test_files.cpp
     test_lines.cpp
+    test_symbols.cpp
 )
 
 target_link_libraries(fractal_tests PRIVATE FractalCore)

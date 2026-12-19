@@ -156,8 +156,9 @@ namespace Fractal {
 
 	class UserDefinedType : public Type {
 	public:
-		UserDefinedType(const std::string& name, const StructLayout* layout = nullptr)
-			: name{ name }, layout{ layout } {}
+		UserDefinedType(const std::string& name, const StructLayout* layout = nullptr,
+		                const Position& position = {})
+			: name{ name }, layout{ layout }, position{ position } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::UserDefined; }
 		std::string typeName() const override {
@@ -168,6 +169,9 @@ namespace Fractal {
 		// Set once the analyzer resolves the name to its class; null in types
 		// fresh from the parser.
 		const StructLayout* layout;
+		// Where the class name is written (types from the parser); empty for
+		// types the compiler makes itself.
+		Position position;
 	};
 
 	class FunctionType : public Type {
