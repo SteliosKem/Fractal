@@ -1,0 +1,93 @@
+<define>
+
+// Class objects: locals, globals, arrays of them, nested objects, array
+// fields, and access through pointers.
+
+class Point {
+    public x: i32;
+    public y: i64;
+}
+
+class Line {
+    public a: Point;
+    public b: Point;
+    public tags: [i32, 3];
+}
+
+class Node {
+    public value: i32;
+    public next: (Node);
+}
+
+let origin: Point;
+
+fn length2(l: (Line)): i64 {
+    let dx = l->b.x - l->a.x;
+    let dy = l->b.y - l->a.y;
+    return dx * dx + dy * dy;
+}
+
+fn sumList(n: (Node)): i32 {
+    let total: i32 = 0;
+    while n != &null => {
+        total = total + n->value;
+        n = n->next;
+    }
+    return total;
+}
+
+fn sumX(ps: [Point]): i32 {
+    let total: i32 = 0;
+    let i: i64 = 0;
+    while i < ps.size => {
+        total = total + ps[i].x;
+        i = i + 1;
+    }
+    return total;
+}
+
+<!define>
+
+// Each check returns its own exit code on failure; 42 means all passed.
+let l: Line;
+l.a.x = 1;
+l.a.y = 2;
+l.b.x = 4;
+l.b.y = 6;
+if length2(&l) != 25 => return 1;
+
+l.tags[2] = 7;
+let k: i64 = 1;
+l.tags[k] = 5;
+if l.tags[1] + l.tags[2] + l.tags.size != 15 => return 2;
+
+let n3: Node;
+n3.value = 3;
+n3.next = &null;
+let n2: Node;
+n2.value = 20;
+n2.next = &n3;
+let n1: Node;
+n1.value = 100;
+n1.next = &n2;
+if sumList(&n1) != 123 => return 3;
+
+let ps: [Point, 4];
+let i: i64 = 0;
+while i < 4 => {
+    ps[i].x = i * 10;
+    ps[i].y = 0;
+    i = i + 1;
+}
+let px: (i32) = &ps[1].x;
+@px = @px + 1;
+if sumX(ps) != 61 => return 4;
+
+// A global object starts zeroed.
+if origin.x != 0 or origin.y != 0 => return 5;
+origin.x = 9;
+let p: (Point) = &origin;
+p->y = 11;
+if origin.x + origin.y != 20 => return 6;
+
+return 42;

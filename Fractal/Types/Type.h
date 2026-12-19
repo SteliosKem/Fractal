@@ -109,9 +109,36 @@ namespace Fractal {
 		return cache[(size_t)type];
 	}
 
+	// The memory layout of a class: its fields in order, each at a byte
+	// offset, with C's alignment rules. Owned by the ClassDefinition node and
+	// filled in by the SemanticAnalyzer.
+	struct StructField {
+		std::string name;
+		std::shared_ptr<const Type> type;
+		int64_t offset = 0;
+		bool isPrivate = false;
+	};
+
+	struct StructLayout {
+		enum class State { Pending, InProgress, Done };
+
+		std::string name;
+		std::vector<StructField> fields;
+		int64_t size = 0;
+		int64_t alignment = 1;
+		State state = State::Pending;
+
+		const StructField* find(const std::string& fieldName) const {
+			for (const auto& field : fields)
+				if (field.name == fieldName) return &field;
+			return nullptr;
+		}
+	};
+
 	class UserDefinedType : public Type {
 	public:
-		UserDefinedType(const std::string& name) : name{ name } {}
+		UserDefinedType(const std::string& name, const StructLayout* layout = nullptr)
+			: name{ name }, layout{ layout } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::UserDefined; }
 		std::string typeName() const override {
@@ -119,6 +146,9 @@ namespace Fractal {
 		}
 	public:
 		std::string name;
+		// Set once the analyzer resolves the name to its class; null in types
+		// fresh from the parser.
+		const StructLayout* layout;
 	};
 
 	class FunctionType : public Type {
@@ -234,6 +264,21 @@ namespace Fractal {
 		return type && type->typeInfo() == TypeInfo::Array;
 	}
 
+	// An object of a class (not a pointer to one).
+	inline bool isStructType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::UserDefined;
+	}
+
+	inline const StructLayout* structLayout(TypePtr type) {
+		return isStructType(type) ? static_pointer_cast<const UserDefinedType>(type)->layout : nullptr;
+	}
+
+	// Values that live in memory and are reached through their address:
+	// arrays and class objects.
+	inline bool isAggregateType(TypePtr type) {
+		return isArrayType(type) || isStructType(type);
+	}
+
 	// Storage size of a value of `type`, shared by the analyzer (pointer
 	// arithmetic scaling) and the code generator (stack slots, registers).
 	inline Size typeSize(TypePtr type) {
@@ -264,6 +309,22 @@ namespace Fractal {
 		if (isArrayType(type)) {
 			auto array = static_pointer_cast<const ArrayType>(type);
 			return (int64_t)array->size * typeByteSize(array->arrayType);
+		}
+		if (isStructType(type)) {
+			const StructLayout* layout = structLayout(type);
+			return layout ? layout->size : 0;
+		}
+		return (int64_t)typeSize(type);
+	}
+
+	// Alignment in bytes: a scalar aligns to its size, an array to its
+	// element, a class to its strictest field.
+	inline int64_t typeAlignment(TypePtr type) {
+		if (isArrayType(type))
+			return typeAlignment(static_pointer_cast<const ArrayType>(type)->arrayType);
+		if (isStructType(type)) {
+			const StructLayout* layout = structLayout(type);
+			return layout ? layout->alignment : 1;
 		}
 		return (int64_t)typeSize(type);
 	}

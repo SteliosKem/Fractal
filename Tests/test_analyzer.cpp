@@ -335,7 +335,7 @@ TEST_CASE("analyzer: top-level code and fn main cannot both exist") {
 }
 
 TEST_CASE("analyzer: a class defined twice is an error pointing at the first") {
-    auto r = analyze("<define>\nclass A { public let x: i32; }\nclass A { public let y: i32; }\n<!define>\nreturn 0;",
+    auto r = analyze("<define>\nclass A { public x: i32; }\nclass A { public y: i32; }\n<!define>\nreturn 0;",
                      "dup_class");
     CHECK(!r->analyzeOk);
     REQUIRE(r->eh.errorCount() == 1);
@@ -348,8 +348,8 @@ TEST_CASE("analyzer: a class defined twice is an error pointing at the first") {
 
 TEST_CASE("analyzer: a function cannot share its name with a class, in either order") {
     for (const char *src : {
-             "<define>\nclass A { public let x: i32; }\nfn A(): i32 { return 1; }\n<!define>\nreturn 0;",
-             "<define>\nfn A(): i32 { return 1; }\nclass A { public let x: i32; }\n<!define>\nreturn 0;"}) {
+             "<define>\nclass A { public x: i32; }\nfn A(): i32 { return 1; }\n<!define>\nreturn 0;",
+             "<define>\nfn A(): i32 { return 1; }\nclass A { public x: i32; }\n<!define>\nreturn 0;"}) {
         auto r = analyze(src, "class_fn_clash");
         CHECK(!r->analyzeOk);
         REQUIRE(r->eh.errorCount() == 1);
@@ -361,7 +361,7 @@ TEST_CASE("analyzer: a function cannot share its name with a class, in either or
 }
 
 TEST_CASE("analyzer: an external function cannot share its name with a class") {
-    auto r = analyze("<define>\nclass puts { public let x: i32; }\n<!define>\n"
+    auto r = analyze("<define>\nclass puts { public x: i32; }\n<!define>\n"
                      "<external>\nfn puts(s: str): i32;\n<!external>\nreturn 0;",
                      "class_external_clash");
     CHECK(!r->analyzeOk);
@@ -369,7 +369,7 @@ TEST_CASE("analyzer: an external function cannot share its name with a class") {
 }
 
 TEST_CASE("analyzer: a global variable cannot share its name with a class") {
-    auto r = analyze("<define>\nconst A: i32 = 1;\nclass A { public let x: i32; }\n<!define>\nreturn 0;",
+    auto r = analyze("<define>\nconst A: i32 = 1;\nclass A { public x: i32; }\n<!define>\nreturn 0;",
                      "class_global_clash");
     CHECK(!r->analyzeOk);
     REQUIRE(r->eh.errorCount() == 1);
@@ -377,7 +377,7 @@ TEST_CASE("analyzer: a global variable cannot share its name with a class") {
 }
 
 TEST_CASE("analyzer: distinct class names are accepted") {
-    auto r = analyze("<define>\nclass A { public let x: i32; }\nclass B { public let x: (A); }\n<!define>\nreturn 0;",
+    auto r = analyze("<define>\nclass A { public x: i32; }\nclass B { public x: (A); }\n<!define>\nreturn 0;",
                      "distinct_classes");
     CHECK(r->analyzeOk);
 }
@@ -713,4 +713,118 @@ TEST_CASE("analyzer: return: `return;` in main without a return type") {
     auto r = analyze("<define> fn main() { return; } <!define>", "return_rule_3");
     CHECK(r->parseOk);
     CHECK(r->analyzeOk);
+}
+
+// -- Classes: layouts and fields ------------------------------------------
+
+namespace {
+const Fractal::StructLayout *layoutOf(const AnalyzeResult &r, const std::string &name) {
+    for (const auto &definition : r.program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get()))
+            if (cls->className == name) return &cls->layout;
+    return nullptr;
+}
+
+std::string firstError(const AnalyzeResult &r) {
+    return r.eh.errors().empty() ? "" : r.eh.errors()[0].message;
+}
+} // namespace
+
+TEST_CASE("analyzer: class layout aligns each field like C") {
+    auto r = analyze("<define>\nclass S { public a: i32; public b: i64; public c: i32; }\n"
+                     "class T { public s: S; public xs: [i32, 3]; public p: (T); }\n<!define>\nreturn 0;",
+                     "layout_basic");
+    REQUIRE(r->analyzeOk);
+    const auto *s = layoutOf(*r, "S");
+    REQUIRE(s != nullptr);
+    REQUIRE(s->fields.size() == 3);
+    CHECK_EQ(s->fields[0].offset, (int64_t)0);
+    CHECK_EQ(s->fields[1].offset, (int64_t)8);
+    CHECK_EQ(s->fields[2].offset, (int64_t)16);
+    CHECK_EQ(s->size, (int64_t)24);
+    CHECK_EQ(s->alignment, (int64_t)8);
+    const auto *t = layoutOf(*r, "T");
+    REQUIRE(t != nullptr);
+    CHECK_EQ(t->fields[1].offset, (int64_t)24); // after S (24 bytes)
+    CHECK_EQ(t->fields[2].offset, (int64_t)40); // 12 bytes of i32s, then 8-aligned
+    CHECK_EQ(t->size, (int64_t)48);
+}
+
+TEST_CASE("analyzer: a class of only i32 fields is 4-aligned") {
+    auto r = analyze("<define>\nclass V { public x: i32; public y: i32; public z: i32; }\n<!define>\nreturn 0;",
+                     "layout_i32");
+    REQUIRE(r->analyzeOk);
+    const auto *v = layoutOf(*r, "V");
+    REQUIRE(v != nullptr);
+    CHECK_EQ(v->size, (int64_t)12);
+    CHECK_EQ(v->alignment, (int64_t)4);
+}
+
+TEST_CASE("analyzer: layouts do not depend on definition order") {
+    auto r = analyze("<define>\nclass Outer { public x: i32; public in: Inner; }\n"
+                     "class Inner { public a: i64; }\n<!define>\nreturn 0;",
+                     "layout_order");
+    REQUIRE(r->analyzeOk);
+    const auto *outer = layoutOf(*r, "Outer");
+    CHECK_EQ(outer->fields[1].offset, (int64_t)8);
+    CHECK_EQ(outer->size, (int64_t)16);
+}
+
+TEST_CASE("analyzer: a class cannot contain itself, directly or through another") {
+    auto direct = analyze("<define>\nclass A { public a: A; }\n<!define>\nreturn 0;", "self_direct");
+    CHECK(!direct->analyzeOk);
+    CHECK(firstError(*direct).find("cannot contain itself") != std::string::npos);
+    auto mutual = analyze("<define>\nclass A { public b: B; }\nclass B { public a: [A, 2]; }\n<!define>\nreturn 0;",
+                          "self_mutual");
+    CHECK(!mutual->analyzeOk);
+    REQUIRE(mutual->eh.errorCount() == 1);
+    auto pointer = analyze("<define>\nclass A { public next: (A); }\n<!define>\nreturn 0;", "self_pointer");
+    CHECK(pointer->analyzeOk);
+}
+
+TEST_CASE("analyzer: bad fields are reported") {
+    auto dup = analyze("<define>\nclass A { public x: i32; public x: i64; }\n<!define>\nreturn 0;", "field_dup");
+    CHECK(firstError(*dup) == "Field 'x' is already defined in class 'A'");
+    REQUIRE(dup->eh.errors()[0].notes.size() == 1);
+    auto unknown = analyze("<define>\nclass A { public x: Nope; }\n<!define>\nreturn 0;", "field_unknown");
+    CHECK(firstError(*unknown) == "Unknown type 'Nope'");
+    auto open = analyze("<define>\nclass A { public xs: [i32]; }\n<!define>\nreturn 0;", "field_open_array");
+    CHECK(firstError(*open).find("needs a size") != std::string::npos);
+    auto method = analyze("<define>\nclass A { public f(): i32 { return 1; } }\n<!define>\nreturn 0;", "method");
+    CHECK(firstError(*method).find("Methods are not supported yet") != std::string::npos);
+}
+
+TEST_CASE("analyzer: field access types and errors") {
+    const std::string classes = "<define>\nclass P { public x: i32; public y: i64; private id: i32; }\n<!define>\n";
+    CHECK(analyze(classes + "let p: P; p.x = 1; let q: (P) = &p; let y: i64 = q->y; return p.x;", "field_ok")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let p: P; return p.z;", "field_missing")) == "Class 'P' has no field 'z'");
+    CHECK(firstError(*analyze(classes + "let p: P; return p.id;", "field_private")) == "Field 'id' of class 'P' is private");
+    CHECK(firstError(*analyze(classes + "let p: P; let q: (P) = &p; return q.x;", "dot_on_pointer"))
+          .find("use '->'") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let p: P; return p->x;", "arrow_on_object"))
+          .find("use '.'") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let n: i32 = 1; return n.x;", "field_of_int")) == "Type 'i32' has no fields");
+    CHECK(analyze(classes + "let p: P; let px: (i32) = &p.x; @px = 2; return p.x;", "field_address")->analyzeOk);
+}
+
+TEST_CASE("analyzer: objects are not copied, assigned or passed by value yet") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\n";
+    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q = p; return 0;", "copy_infer"))
+          .find("cannot be copied yet") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: P = p; return 0;", "copy_typed"))
+          .find("cannot be copied yet") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: P; q = p; return 0;", "assign_whole"))
+          .find("cannot be assigned as a whole") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "fn f(p: P) { }\n<!define>\nreturn 0;", "param_by_value"))
+          .find("pass a pointer '(P)'") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "fn f(): P { }\n<!define>\nreturn 0;", "return_by_value"))
+          .find("return a pointer '(P)'") != std::string::npos);
+    CHECK(analyze(classes + "fn f(ps: [P]): i32 { return ps[0].x; }\n<!define>\nlet a: [P, 2]; return f(a);",
+                  "array_of_objects_param")->analyzeOk);
+}
+
+TEST_CASE("analyzer: the address of an array's .size cannot be taken") {
+    auto r = analyze("let a: [i32, 2]; let p = &a.size; return 0;", "address_of_size");
+    CHECK(!r->analyzeOk);
+    CHECK(firstError(*r).find("'.size'") != std::string::npos);
 }

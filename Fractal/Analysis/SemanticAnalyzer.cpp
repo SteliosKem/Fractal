@@ -134,29 +134,43 @@ const SymbolEntry* SemanticAnalyzer::lookup(const std::string& name) {
     return it != m_globalTable.end() ? &it->second : nullptr;
 }
 
-bool SemanticAnalyzer::validateType(const TypePtr& type, const Position& pos) {
+// Checks that every class name in `type` exists and replaces the parser's
+// name-only class types with ones that point at the class's layout.
+bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
     if (!type) return true;
     switch (type->typeInfo()) {
     case TypeInfo::UserDefined: {
-        const std::string& name = std::static_pointer_cast<const UserDefinedType>(type)->name;
-        if (m_userDefinedTypes.find(name) == m_userDefinedTypes.end()) {
-            m_errorHandler->reportError({"Unknown type '" + name + "'", pos});
+        auto user = std::static_pointer_cast<const UserDefinedType>(type);
+        if (user->layout) return true;
+        auto cls = m_userDefinedTypes.find(user->name);
+        if (cls == m_userDefinedTypes.end()) {
+            m_errorHandler->reportError({"Unknown type '" + user->name + "'", pos});
             return false;
         }
+        type = std::make_shared<UserDefinedType>(user->name, &cls->second->layout);
         return true;
     }
-    case TypeInfo::Pointer:
-        return validateType(std::static_pointer_cast<const PointerType>(type)->pointingType, pos);
+    case TypeInfo::Pointer: {
+        TypePtr inner = std::static_pointer_cast<const PointerType>(type)->pointingType;
+        TypePtr resolved = inner;
+        if (!validateType(resolved, pos)) return false;
+        if (resolved != inner) type = std::make_shared<PointerType>(resolved);
+        return true;
+    }
     case TypeInfo::Array: {
         // Only the outermost array may leave its size open ([T] parameters).
-        auto element = std::static_pointer_cast<const ArrayType>(type)->arrayType;
+        auto array = std::static_pointer_cast<const ArrayType>(type);
+        TypePtr element = array->arrayType;
         if (isArrayType(element) && std::static_pointer_cast<const ArrayType>(element)->size == 0) {
             m_errorHandler->reportError({"Inner arrays need a size: '" + type->typeName()
                                              + "' must be written like [[T, N]]",
                                          pos});
             return false;
         }
-        return validateType(element, pos);
+        TypePtr resolved = element;
+        if (!validateType(resolved, pos)) return false;
+        if (resolved != element) type = std::make_shared<ArrayType>(resolved, array->size);
+        return true;
     }
     default:
         return true;
@@ -178,17 +192,101 @@ void SemanticAnalyzer::declareTypes(Definition* d) {
         auto previous = m_userDefinedTypes.find(c->className);
         if (previous != m_userDefinedTypes.end()) {
             std::vector<Note> notes;
-            if (!previous->second.sourceFilePath.empty())
-                notes.push_back({"'" + c->className + "' was first defined here", previous->second});
+            const Position& first = previous->second->nameToken.position;
+            if (!first.sourceFilePath.empty())
+                notes.push_back({"'" + c->className + "' was first defined here", first});
             m_errorHandler->reportError({"Class '" + c->className + "' is already defined",
                                          c->nameToken.position, notes});
             m_ok = false;
             return;
         }
-        m_userDefinedTypes[c->className] = c->nameToken.position;
+        c->layout = StructLayout{};
+        c->layout.name = c->className;
+        m_userDefinedTypes[c->className] = c;
     } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
         declareTypes(dec->definition.get());
     }
+}
+
+static ClassDefinition* asClass(Definition* d) {
+    if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) return asClass(dec->definition.get());
+    return dynamic_cast<ClassDefinition*>(d);
+}
+
+// Lays out a class's fields in order, each aligned to its own alignment
+// (C's rules), and rounds the size up to the strictest one. A field that is
+// itself a class object (or an array of them) needs that class laid out
+// first; reaching a class that is still being laid out means it contains
+// itself, which only a pointer can do.
+void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
+    StructLayout& layout = cls.layout;
+    if (layout.state != StructLayout::State::Pending) return;
+    layout.state = StructLayout::State::InProgress;
+
+    int64_t offset = 0;
+    int64_t alignment = 1;
+    std::vector<std::pair<std::string, Position>> seen;
+    for (auto& [definition, access] : cls.definitions) {
+        if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get())) {
+            m_errorHandler->reportError(
+                {"Methods are not supported yet; write a function that takes a '("
+                     + cls.className + ")' pointer instead",
+                 method->nameToken.position});
+            m_ok = false;
+            continue;
+        }
+        auto* field = dynamic_cast<VariableDefinition*>(definition.get());
+        if (!field) continue;
+        const std::string name = field->nameToken.value;
+        const Position& pos = field->nameToken.position;
+
+        auto first = std::find_if(seen.begin(), seen.end(),
+                                  [&](const auto& s) { return s.first == name; });
+        if (first != seen.end()) {
+            m_errorHandler->reportError({"Field '" + name + "' is already defined in class '"
+                                             + cls.className + "'",
+                                         pos, {{"'" + name + "' was first defined here", first->second}}});
+            m_ok = false;
+            continue;
+        }
+        seen.emplace_back(name, pos);
+
+        if (!validateType(field->variableType, pos)) { m_ok = false; continue; }
+        TypePtr type = field->variableType;
+        if (isFundamental(type, BasicType::Null) || isFundamental(type, BasicType::None)) {
+            m_errorHandler->reportError({"Field '" + name + "' cannot have type '"
+                                             + type->typeName() + "'", pos});
+            m_ok = false;
+            continue;
+        }
+        if (isArrayType(type) && std::static_pointer_cast<const ArrayType>(type)->size == 0) {
+            m_errorHandler->reportError({"Array field '" + name + "' needs a size, like [T, N]", pos});
+            m_ok = false;
+            continue;
+        }
+        if (const StructLayout* inner = structLayout(leafElementType(type))) {
+            ClassDefinition* innerClass = m_userDefinedTypes[inner->name];
+            if (innerClass->layout.state == StructLayout::State::InProgress) {
+                m_errorHandler->reportError(
+                    {"Class '" + cls.className + "' cannot contain itself through field '" + name
+                         + "'; use a pointer '(" + inner->name + ")' instead",
+                     pos});
+                m_ok = false;
+                continue;
+            }
+            computeLayout(*innerClass);
+        }
+
+        int64_t fieldAlignment = typeAlignment(type);
+        offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
+        layout.fields.push_back({name, type, offset, access == ClassDecoration::Private});
+        offset += typeByteSize(type);
+        alignment = std::max(alignment, fieldAlignment);
+    }
+
+    layout.size = (offset + alignment - 1) / alignment * alignment;
+    layout.alignment = alignment;
+    layout.state = StructLayout::State::Done;
 }
 
 // Reports `what` 'name' sharing its name with a class. Types and values
@@ -197,8 +295,9 @@ bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& name
     auto cls = m_userDefinedTypes.find(nameToken.value);
     if (cls == m_userDefinedTypes.end()) return false;
     std::vector<Note> notes;
-    if (!cls->second.sourceFilePath.empty())
-        notes.push_back({"Class '" + nameToken.value + "' is defined here", cls->second});
+    const Position& where = cls->second->nameToken.position;
+    if (!where.sourceFilePath.empty())
+        notes.push_back({"Class '" + nameToken.value + "' is defined here", where});
     m_errorHandler->reportError({what + " '" + nameToken.value + "' has the same name as a class",
                                  nameToken.position, notes});
     m_ok = false;
@@ -229,10 +328,28 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         m_ok = false;
         return;
     }
+    if (isStructType(f->returnType)) {
+        m_errorHandler->reportError({"Functions cannot return objects of class '"
+                                         + f->returnType->typeName() + "' yet; return a pointer '("
+                                         + f->returnType->typeName() + ")' instead",
+                                     f->nameToken.position});
+        m_ok = false;
+        return;
+    }
     std::vector<TypePtr> parameterTypes;
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        // Arrays of objects are fine: an array parameter is passed by address.
+        if (isStructType(param->type)) {
+            const std::string cls = param->type->typeName();
+            m_errorHandler->reportError({"Parameter '" + param->nameToken.value
+                                             + "' cannot hold objects of class '" + cls
+                                             + "' yet; pass a pointer '(" + cls + ")' instead",
+                                         param->nameToken.position});
+            m_ok = false;
+            return;
+        }
         // Array parameters ([T] any length, [T, N] exactly N) receive the
         // caller's array as (pointer, size); see visit(MemberAccess) for .size.
         parameterTypes.push_back(param->type);
@@ -289,6 +406,13 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
         m_ok = true;
         declareTypes(definition.get());
         failed |= !m_ok;
+    }
+    for (auto& definition : m_program->definitions) {
+        if (ClassDefinition* cls = asClass(definition.get())) {
+            m_ok = true;
+            computeLayout(*cls);
+            failed |= !m_ok;
+        }
     }
     for (auto& definition : m_program->definitions) {
         m_ok = true;
@@ -662,6 +786,14 @@ void SemanticAnalyzer::visit(Assignment& node) {
         m_ok = false;
         return;
     }
+    if (isStructType(node.left->expressionType)) {
+        m_errorHandler->reportError(
+            {"Objects of class '" + node.left->expressionType->typeName()
+                 + "' cannot be assigned as a whole yet; assign their fields instead",
+             exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
 
     if (!tryCast(&node.right, node.left->expressionType)) {
         m_errorHandler->reportError(
@@ -704,15 +836,54 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         return;
     }
 
-    // Without struct layout information in the type system we can't resolve
-    // the member's type. Failing here with a clear message prevents callers
-    // from dereferencing a null `expressionType` further up the chain (which
-    // used to segfault inside sameType).
-    m_errorHandler->reportError(
-        {"Member access is not yet supported in semantic analysis "
-         "(struct layouts are not implemented)",
-         node.operatorToken.position});
-    m_ok = false;
+    // Class fields: `object.field`, or `pointer->field` through a pointer.
+    const TypePtr& leftType = node.left->expressionType;
+    bool arrow = node.operatorToken.type == ARROW;
+    const StructLayout* layout = nullptr;
+    if (!arrow && isStructType(leftType)) {
+        layout = structLayout(leftType);
+    } else if (arrow && isPointerType(leftType)) {
+        layout = structLayout(std::static_pointer_cast<const PointerType>(leftType)->pointingType);
+    }
+
+    if (!layout) {
+        std::string message;
+        if (!arrow && isPointerType(leftType)
+            && structLayout(std::static_pointer_cast<const PointerType>(leftType)->pointingType))
+            message = "'" + leftType->typeName() + "' is a pointer; use '->' to reach its fields";
+        else if (arrow && isStructType(leftType))
+            message = "'" + leftType->typeName() + "' is not a pointer; use '.' to reach its fields";
+        else
+            message = "Type '" + leftType->typeName() + "' has no fields";
+        m_errorHandler->reportError({message, node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+
+    auto* member = dynamic_cast<Identifier*>(node.right.get());
+    if (!member) {
+        m_errorHandler->reportError({"Expected a field name after '" + node.operatorToken.value + "'",
+                                     exprPosition(node.right.get())});
+        m_ok = false;
+        return;
+    }
+    const StructField* field = layout->find(member->idToken.value);
+    if (!field) {
+        m_errorHandler->reportError({"Class '" + layout->name + "' has no field '"
+                                         + member->idToken.value + "'",
+                                     member->idToken.position});
+        m_ok = false;
+        return;
+    }
+    if (field->isPrivate) {
+        m_errorHandler->reportError({"Field '" + field->name + "' of class '" + layout->name
+                                         + "' is private",
+                                     member->idToken.position});
+        m_ok = false;
+        return;
+    }
+    node.expressionType = field->type;
+    node.fieldOffset = field->offset;
 }
 
 void SemanticAnalyzer::visit(CastExpression& node) {
@@ -753,6 +924,14 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
 
     analyze(node.expr);
     if (!m_ok) return;
+
+    if (auto* member = dynamic_cast<MemberAccess*>(node.expr.get());
+        member && isArrayType(member->left->expressionType)) {
+        m_errorHandler->reportError(
+            {"Cannot take the address of an array's '.size'", exprPosition(node.expr.get())});
+        m_ok = false;
+        return;
+    }
 
     node.expressionType = std::make_shared<PointerType>(node.expr->expressionType);
     if (!isAddressable(node.expr.get())) {
@@ -1073,6 +1252,15 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_errorHandler->reportError(
                 {"Arrays cannot be copied; initialize '" + node.nameToken.value
                      + "' with a pointer type to refer to the array instead",
+                 exprPosition(node.initializer.get())});
+            m_ok = false;
+            return;
+        }
+        if (isStructType(node.initializer->expressionType)) {
+            const std::string cls = node.initializer->expressionType->typeName();
+            m_errorHandler->reportError(
+                {"Objects of class '" + cls + "' cannot be copied yet; use a pointer '(" + cls
+                     + ")' to refer to it, or set the new object's fields one by one",
                  exprPosition(node.initializer.get())});
             m_ok = false;
             return;

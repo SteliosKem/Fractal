@@ -80,11 +80,12 @@ namespace Fractal {
         // Pass 1: register every class name and function signature before
         // any body is analyzed, so definitions may be used before they appear.
         void declareTypes(Definition* d);
+        void computeLayout(ClassDefinition& cls);
         bool classNameClash(const std::string& what, const Token& nameToken);
         void declareFunctions(Definition* d);
 
         // Reports an error if `type` names a user type that was never defined.
-        bool validateType(const TypePtr& type, const Position& pos);
+        bool validateType(TypePtr& type, const Position& pos);
 
         // Innermost symbol named `name` (locals, then globals), or nullptr.
         const SymbolEntry* lookup(const std::string& name);
@@ -129,8 +130,8 @@ namespace Fractal {
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};
-        // Class names and where each is defined.
-        std::unordered_map<std::string, Position> m_userDefinedTypes{};
+        // Class names and their definitions.
+        std::unordered_map<std::string, ClassDefinition*> m_userDefinedTypes{};
 
         // Per-analysis monotonic counters. Reset in analyze().
         uint64_t m_uniqueIndex{ 0 };

@@ -325,3 +325,9 @@ TEST_CASE("e2e: count-down and inclusive-bound loops (checks eliminated)") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("loop_shapes"), 31);
 }
+
+TEST_CASE("e2e: class objects, fields and pointers to them") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("classes"), 42);
+    CHECK_EQ(compileAndRun("classes", false), 42);
+}

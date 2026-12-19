@@ -251,8 +251,8 @@ TEST_CASE("files: a name defined in two files points at both") {
 
 TEST_CASE("files: a class defined in two files points at both") {
     auto r = buildProject("errors_duplicate_class", {
-        {"app.frc", "<define>\nclass Point { public let x: i32; }\n<!define>\nreturn 0;\n"},
-        {"shapes.frc", "<define>\nclass Point { public let y: i32; }\n<!define>\n"},
+        {"app.frc", "<define>\nclass Point { public x: i32; }\n<!define>\nreturn 0;\n"},
+        {"shapes.frc", "<define>\nclass Point { public y: i32; }\n<!define>\n"},
     });
     CHECK(!r.ok);
     const json *d = findDiagnostic(r.doc, "Class 'Point' is already defined");
@@ -264,13 +264,23 @@ TEST_CASE("files: a class defined in two files points at both") {
 
 TEST_CASE("files: a file named like a class clashes with it") {
     auto r = buildProject("errors_file_class", {
-        {"app.frc", "<define>\nclass shape { public let x: i32; }\n<!define>\nreturn 0;\n"},
+        {"app.frc", "<define>\nclass shape { public x: i32; }\n<!define>\nreturn 0;\n"},
         {"shape.frc", "let y = 2;\n"},
     });
     CHECK(!r.ok);
     const json *d = findDiagnostic(r.doc, "Function 'shape' has the same name as a class");
     REQUIRE(d != nullptr);
     CHECK(fileOf((*d)["notes"][0]) == "app.frc");
+}
+
+TEST_CASE("files: a class defined in one file is used in another") {
+    auto r = buildProject("class_across_files", {
+        {"app.frc", "let v: Vec;\nv.x = 3;\nv.y = 4;\nreturn norm2(&v);\n"},
+        {"vec.frc", "<define>\nclass Vec { public x: i32; public y: i32; }\n<!define>\n"},
+        {"norm2.frc", "expects(v: (Vec)): i32;\nreturn v->x * v->x + v->y * v->y;\n"},
+    });
+    REQUIRE(r.ok);
+    CHECK_EQ(r.exitCode, 25);
 }
 
 TEST_CASE("files: a program without code to run") {

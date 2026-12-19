@@ -45,7 +45,8 @@ std::vector<Expression*> children(Expression* e) {
     if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return {n->expr.get()};
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return {n->expr.get()};
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return {n->expr.get(), n->index.get()};
-    if (auto* n = dynamic_cast<MemberAccess*>(e)) return {n->left.get(), n->right.get()};
+    // The right side is a field name, never a variable.
+    if (auto* n = dynamic_cast<MemberAccess*>(e)) return {n->left.get()};
     if (auto* n = dynamic_cast<Call*>(e)) {
         std::vector<Expression*> args;
         for (auto& arg : n->argumentList) args.push_back(arg->expression.get());

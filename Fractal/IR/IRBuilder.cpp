@@ -42,7 +42,7 @@ static bool mayWrite(Expression* e) {
     if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return mayWrite(n->expr.get());
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return mayWrite(n->expr.get());
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return mayWrite(n->expr.get()) || mayWrite(n->index.get());
-    if (auto* n = dynamic_cast<MemberAccess*>(e)) return mayWrite(n->left.get()) || mayWrite(n->right.get());
+    if (auto* n = dynamic_cast<MemberAccess*>(e)) return mayWrite(n->left.get()); // right: a field name
     return false;
 }
 
@@ -220,7 +220,11 @@ void IRBuilder::visit(VariableDefinition& node) {
     // Globals go to the data section with their analyzer-folded value.
     if (node.isGlobal) {
         GlobalVariable global{node.nameToken.value, size, {}, 0};
-        if (isArrayType(node.variableType)) {
+        if (isStructType(node.variableType)) {
+            // Class objects have no initializer yet: all fields start at 0.
+            global.elementSize = Size::QWord;
+            global.zeroBytes = typeByteSize(node.variableType);
+        } else if (isArrayType(node.variableType)) {
             global.elementSize = typeSize(leafElementType(node.variableType));
             global.values = node.constantValues;
             if (global.values.empty()) global.zeroBytes = typeByteSize(node.variableType);
@@ -232,9 +236,9 @@ void IRBuilder::visit(VariableDefinition& node) {
         return;
     }
 
-    // Local arrays are stack objects: memory that is only reached through
-    // its address or a constant offset.
-    if (isArrayType(node.variableType)) {
+    // Local arrays and class objects are stack objects: memory that is only
+    // reached through its address or a constant offset.
+    if (isAggregateType(node.variableType)) {
         m_function->stackObjects.push_back(typeByteSize(node.variableType));
         uint32_t id = (uint32_t)m_function->stackObjects.size() - 1;
         m_locals[node.nameToken.value] = Value::makeStackObject(id, 0, Size::QWord);
@@ -500,7 +504,8 @@ void IRBuilder::visit(Assignment& node) {
     // is evaluated first and snapshotted if the address computation may
     // change it.
     if (dynamic_cast<DereferenceExpression*>(node.left.get())
-        || dynamic_cast<IndexExpression*>(node.left.get())) {
+        || dynamic_cast<IndexExpression*>(node.left.get())
+        || dynamic_cast<MemberAccess*>(node.left.get())) {
         Value value = generateBefore(node.right.get(), node.left.get());
         if (!value) return;
         if (Value element = directElement(node.left.get())) {
@@ -559,12 +564,26 @@ void IRBuilder::visit(Call& node) {
 }
 
 void IRBuilder::visit(MemberAccess& node) {
-    // `a.size` (the analyzer accepts no other member yet).
+    // `a.size`
     if (node.left && isArrayType(node.left->expressionType)) {
         m_result = arraySize(node.left.get());
         return;
     }
-    notImplemented("MemberAccess", node.operatorToken.position);
+    // A field: read straight from the stack when its offset is known,
+    // otherwise load from its address. An array or object field is only
+    // used through its address (indexing, `.size`, passing it on).
+    if (Value field = directElement(&node); field && !isAggregateType(node.expressionType)) {
+        m_result = field;
+        return;
+    }
+    Value addr = address(&node);
+    if (!addr) return;
+    if (isAggregateType(node.expressionType)) {
+        m_result = addr;
+        return;
+    }
+    m_result = newTemp(sizeOf(node));
+    emit(make(Op::Load, m_result, addr));
 }
 
 void IRBuilder::addExternal(const std::string& name) {
@@ -744,10 +763,33 @@ Value IRBuilder::address(Expression* lvalue) {
         return result;
     }
 
-    // Only member access reaches here (the analyzer rejects the rest).
-    auto* member = dynamic_cast<MemberAccess*>(lvalue);
-    notImplemented("address of this expression",
-                   member ? member->operatorToken.position : Position{});
+    // `s.f` / `p->f`: the object's address (or the pointer's value) plus
+    // the field's offset.
+    // A chain like `p->a.b.c` adds its offsets up first: one addition.
+    if (auto* member = dynamic_cast<MemberAccess*>(lvalue)) {
+        int64_t offset = 0;
+        Value base;
+        while (true) {
+            offset += member->fieldOffset;
+            if (member->operatorToken.type == ARROW) {
+                base = generate(member->left.get());
+                break;
+            }
+            auto* inner = dynamic_cast<MemberAccess*>(member->left.get());
+            if (!inner || !isStructType(inner->expressionType)) {
+                base = address(member->left.get());
+                break;
+            }
+            member = inner;
+        }
+        if (!base) return {};
+        if (offset == 0) return base;
+        Value result = newTemp(Size::QWord);
+        emit(make(Op::Add, result, base, Value::makeConstant(offset, Size::QWord)));
+        return result;
+    }
+
+    notImplemented("address of this expression", {});
     return {};
 }
 
@@ -766,6 +808,15 @@ Value IRBuilder::directElement(Expression* e) {
     if (auto* id = dynamic_cast<Identifier*>(e)) {
         Value v = lookupVariable(id->idToken.value);
         return v.kind == IR::ValueKind::StackObject ? v : Value{};
+    }
+    // `s.f` on a local object: the field's slot inside it.
+    if (auto* member = dynamic_cast<MemberAccess*>(e)) {
+        if (member->operatorToken.type != DOT || !isStructType(member->left->expressionType))
+            return {};
+        Value base = directElement(member->left.get());
+        if (!base) return {};
+        return Value::makeStackObject(base.id, base.offset + member->fieldOffset,
+                                      typeSize(member->expressionType));
     }
     auto* index = dynamic_cast<IndexExpression*>(e);
     if (!index || !isArrayType(index->expr->expressionType)) return {};

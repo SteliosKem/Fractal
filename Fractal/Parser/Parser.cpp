@@ -610,10 +610,43 @@ DefinitionPtr Parser::parseDecoratedDefinition() {
     return std::make_unique<DecoratedDefinition>(decorator, std::move(definition));
 }
 
+// A class member after its `public` / `private`:
+//   name: Type;                      a field
+//   name(params): Type { ... }       a method
+DefinitionPtr Parser::classMember() {
+    if (match(LET) || match(CONST) || match(FUNCTION)) {
+        reportError({ "Class members are written without '" + currentToken().value
+                          + "': 'public x: i32;' for a field, 'public f(): i32 { ... }' for a method",
+                      currentToken().position });
+        advance(); // parse the rest of the member as if the keyword was not there
+    }
+    if (!match(IDENTIFIER)) {
+        reportError({ "Expected a field or method name, found " + describe(currentToken()),
+                      currentToken().position });
+        return nullptr;
+    }
+    if (peek().type == LEFT_PARENTHESIS) return functionAfterKeyword();
+
+    Token* nameToken = m_currentToken;
+    advance();
+    consume(COLON, "Expected ':' and a type after field name '" + nameToken->value + "'");
+    TypePtr fieldType = parseType();
+    if (match(EQUAL)) {
+        reportError({ "Fields cannot have initial values yet", currentToken().position });
+        advance();
+        parseExpression();
+    }
+    CONSUME_SEMICOLON();
+    return std::make_unique<VariableDefinition>(*nameToken, fieldType, nullptr, false, false);
+}
+
 DefinitionPtr Parser::definitionFunction() {
     // Skip 'fn'
     advance();
+    return functionAfterKeyword();
+}
 
+DefinitionPtr Parser::functionAfterKeyword() {
     TypePtr returnType = std::make_shared<FundamentalType>(BasicType::Null);
 
     Token* nameToken = m_currentToken;
@@ -684,16 +717,12 @@ DefinitionPtr Parser::definitionClass() {
     MemberList classMembers;
 
     while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
-        if (match(PUBLIC)) {
+        if (match(PUBLIC) || match(PRIVATE)) {
+            ClassDecoration access = match(PUBLIC) ? ClassDecoration::Public : ClassDecoration::Private;
             advance();
-            DefinitionPtr def = parseDefinition();
+            DefinitionPtr def = classMember();
             if (def == nullptr) break;
-            classMembers.push_back({ std::move(def), ClassDecoration::Public });
-        } else if (match(PRIVATE)) {
-            advance();
-            DefinitionPtr def = parseDefinition();
-            if (def == nullptr) break;
-            classMembers.push_back({ std::move(def), ClassDecoration::Private });
+            classMembers.push_back({ std::move(def), access });
         } else {
             reportError({ "Class members must start with 'public' or 'private', found "
                               + describe(currentToken()),

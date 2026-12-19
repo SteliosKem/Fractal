@@ -15,8 +15,8 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-win` — Windows x86_64
 - `x86_64-intel-mac` — macOS x86_64
 
-Several language features are parsed but not yet fully lowered (classes,
-floating-point arithmetic). See [Language Reference](#language-reference)
+Several language features are parsed but not yet fully lowered (class
+methods, floating-point arithmetic). See [Language Reference](#language-reference)
 for the current support matrix.
 
 ---
@@ -315,7 +315,7 @@ let n: i32 = square(7);     // 49
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
 | `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
-| user-defined  | classes                          | parsed; the name must be a defined class |
+| user-defined  | classes                          | fields compile (locals, globals, arrays of objects, pointers); methods not yet |
 
 ### Definitions
 
@@ -329,11 +329,13 @@ fn foo(x: i32, y: i32): i32 {
     return x + y;
 }
 
-// Classes
+// Classes: fields are `name: type`, methods `name(params): type { ... }`,
+// each after `public` or `private` (no `let` / `fn`).
 class Point {
     public  x: i32;
     public  y: i32;
     private id: i32;
+    public  len(): i32 { return 0; }   // parsed; methods don't compile yet
 }
 
 // Decorators
@@ -343,6 +345,35 @@ fn printf(fmt: str, value: i32): i32;
 @internal                   // marks a definition as module-private
 fn helper(): i32 { return 0; }
 ```
+
+### Classes
+
+A class lays out its fields in memory like a C struct: in order, each
+aligned to its own size, the whole rounded up to its largest alignment.
+
+```frc
+class Vec { public x: i32; public y: i32; }       // 8 bytes
+class Body { public pos: Vec; public mass: i64; public next: (Body); }
+
+let b: Body;                  // a local object (on the stack); fields start undefined
+b.pos.x = 3;                  // `.` on an object
+let p: (Body) = &b;
+p->mass = 10;                 // `->` through a pointer
+let list: [Body, 4];          // arrays of objects: list[i].pos.y
+```
+
+- Fields: `public name: type;` or `private name: type;`. Any type except
+  `null` and `[T]`; a class can contain another class, but not itself
+  (use a pointer: `next: (Body)`).
+- `.` reaches a field of an object, `->` a field through a pointer. Fields
+  can be read, assigned, and have their address taken (`&b.pos.x`).
+  `private` fields can't be accessed yet (they will be from methods).
+- Global objects start zeroed; local objects start undefined, like other
+  locals.
+- Not yet: copying or assigning whole objects, objects as parameters or
+  return values (pass a pointer `(Body)`; arrays of objects `[Body]` work),
+  field initial values, and methods (parsed, rejected by the analyzer).
+- Classes from every file of a project are visible everywhere.
 
 ### Statements
 
@@ -373,7 +404,7 @@ expr;
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
 | Array size     | `a.size`                                    | full; `i64`, read-only |
-| Member access  | `.` (value)  `->` (through pointer)         | parsed (only `.size` on arrays compiles) |
+| Member access  | `obj.field`  `ptr->field`                   | full for public fields (read, assign, `&`); `a.size` on arrays |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
 | Null pointer   | `&null`                                     | full; converts to any pointer type |
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |

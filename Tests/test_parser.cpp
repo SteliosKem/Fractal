@@ -303,3 +303,41 @@ TEST_CASE("parser: sections must be closed by their own marker") {
     CHECK(!r.ok);
     CHECK(r.errors[0].message.find("'<!external>'") != std::string::npos);
 }
+
+// -- Classes ----------------------------------------------------------------
+
+TEST_CASE("parser: class fields and methods are written without let / fn") {
+    auto r = parse("<define> class P { public x: i32; private y: (P); public len(a: i32): i32 { return a; } } <!define>",
+                   "class_members");
+    CHECK(r.ok);
+    REQUIRE(r.program.definitions.size() == 1);
+    auto *cls = dynamic_cast<Fractal::ClassDefinition *>(r.program.definitions[0].get());
+    REQUIRE(cls != nullptr);
+    REQUIRE(cls->definitions.size() == 3);
+    auto *x = dynamic_cast<Fractal::VariableDefinition *>(cls->definitions[0].first.get());
+    REQUIRE(x != nullptr);
+    CHECK(x->nameToken.value == "x");
+    CHECK(cls->definitions[0].second == Fractal::ClassDecoration::Public);
+    CHECK(cls->definitions[1].second == Fractal::ClassDecoration::Private);
+    auto *len = dynamic_cast<Fractal::FunctionDefinition *>(cls->definitions[2].first.get());
+    REQUIRE(len != nullptr);
+    CHECK(len->nameToken.value == "len");
+    CHECK_EQ(len->parameterList.size(), size_t{1});
+}
+
+TEST_CASE("parser: let / fn in a class point to the new syntax") {
+    auto field = parse("<define> class P { public let x: i32; } <!define>", "class_old_field");
+    CHECK(!field.ok);
+    REQUIRE(field.errorCount == 1);
+    CHECK(field.errors[0].message.find("without 'let'") != std::string::npos);
+    auto method = parse("<define> class P { private fn f() { } } <!define>", "class_old_method");
+    CHECK(!method.ok);
+    REQUIRE(method.errorCount == 1);
+    CHECK(method.errors[0].message.find("without 'fn'") != std::string::npos);
+}
+
+TEST_CASE("parser: fields cannot have initial values") {
+    auto r = parse("<define> class P { public x: i32 = 3; } <!define>", "class_field_init");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("initial values") != std::string::npos);
+}

@@ -1082,3 +1082,100 @@ real ambiguity, so it is now an error.
 in both orders, external function, global variable, distinct names still
 accepted) and two project tests (a class defined in two files, a file named
 like a class).
+
+---
+
+# Classes: fields (structs)
+
+Classes now compile as C-like structs: objects can be locals, globals,
+array elements and fields of other objects, and their fields are reached
+with `.` (on an object) or `->` (through a pointer).
+
+```frc
+class Point { public x: i32; public y: i64; }
+class Node  { public value: i32; public next: (Node); }
+
+let p: Point;
+p.x = 1;
+let q: (Point) = &p;
+q->y = 2;
+let ps: [Point, 4];
+ps[i].x = 3;
+```
+
+## Syntax change
+
+Members are written without `let` / `fn`: `public x: i32;` is a field,
+`public len(): i32 { ... }` a method. The old forms are a parse error that
+names the new one ("Class members are written without 'let': …"). Field
+initial values (`public x: i32 = 3;`) are rejected for now.
+
+## Layout
+
+Fields are laid out in order, each aligned to its own alignment (C's
+rules), and the size is rounded up to the strictest alignment:
+`{ a: i32, b: i64, c: i32 }` is offsets 0, 8, 16 and 24 bytes. Layouts are
+computed in a pass after all class names are known, so order and files
+don't matter. A class that contains itself (directly, through another
+class, or through an array of objects) is an error; a pointer to itself is
+fine.
+
+## Rules
+
+- `.` needs an object, `->` a pointer to one; using the wrong one says
+  which to use. Unknown fields ("Class 'P' has no field 'z'"), duplicate
+  fields, fields of type `null` or `[T]`, and access to `private` fields
+  are errors.
+- Fields can be read, assigned and have their address taken (`&p.x`).
+- Not yet (each a clear error with the alternative): copying an object
+  (`let q = p;`), assigning one as a whole, objects as parameters or return
+  values (pass `(P)`; arrays of objects `[P]` work as parameters), and
+  methods.
+- `&a.size` is now rejected in the analyzer; it used to reach the code
+  generator as an internal error.
+
+## How
+
+- **Types (`Type.h`):** `StructLayout` (fields with offsets, size,
+  alignment) is owned by the `ClassDefinition` node. `UserDefinedType`
+  carries a pointer to it once resolved. New helpers: `isStructType`,
+  `isAggregateType` (arrays and objects), `structLayout`, `typeAlignment`;
+  `typeByteSize` knows objects.
+- **Analyzer:** `validateType` now also resolves class names in place
+  (rebuilding pointer and array types around them), so every type the later
+  stages see has its layout. `computeLayout` runs after `declareTypes`.
+  `visit(MemberAccess)` records the field's offset on the node
+  (`MemberAccess::fieldOffset`).
+- **IR builder:** objects are stack objects like local arrays, and globals
+  are zero-filled. A field's address is the object's address (or the
+  pointer's value) plus its offset; a chain like `p->a.b.c` adds its offsets
+  up first, so it costs one addition. A field of a local object with a known
+  offset is read and written directly in its stack slot (`stack0[8]`), with
+  no address computation at all.
+- **Bounds-check elimination and `mayWrite`** no longer treat a field name
+  (`p.i`) as a use of a variable named `i`.
+
+## Tests: 262 → 277
+
+- **Parser (3):** fields and methods without `let`/`fn`, the old forms'
+  error, field initial values.
+- **Analyzer (8):** offsets, sizes and alignment; order independence;
+  self-containment (direct, mutual, through an array; a pointer is fine);
+  bad fields; access errors; copy/assign/by-value rules; `&a.size`.
+- **IR (2):** local fields are direct stack slots; a pointer chain is one
+  addition.
+- **End to end (1):** `Tests/programs/classes.frc` (nested objects, array
+  fields, a linked list, arrays of objects as `[T]` parameters, a global
+  object, `&ps[1].x`), with and without register allocation.
+- **Projects (1):** a class defined in one file, used in a second, and
+  passed by pointer to a third file's code.
+
+## Next steps
+
+1. **Methods:** `public len(): i32 { ... }` as a function with a hidden
+   `this: (Point)` parameter, called as `p.len()` / `q->len()`, with access
+   to private fields.
+2. **Copies:** whole-object copy and assignment, done as 8-byte moves.
+3. **Objects by value** across calls (the System V and Win64 rules for small
+   structs in registers, a hidden return pointer for large ones).
+4. **Field initial values** and object literals.

@@ -234,6 +234,8 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+		// Set by the analyzer for a class field: its byte offset in the object.
+		int64_t fieldOffset = 0;
 	};
 
 	class IndexExpression : public Expression {
@@ -580,6 +582,8 @@ namespace Fractal {
 		std::string className;
 		Token nameToken;
 		MemberList definitions;
+		// Filled in by the SemanticAnalyzer; types of this class point here.
+		StructLayout layout;
 	};
 
 	class DecoratedDefinition : public Definition {

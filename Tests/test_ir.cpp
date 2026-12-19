@@ -460,3 +460,33 @@ TEST_CASE("ir: bounds-check elimination: both bounds from guards on a parameter:
     REQUIRE(f != nullptr);
     CHECK_EQ(boundsChecks(*f), size_t{0});
 }
+
+// -- Classes ----------------------------------------------------------------
+
+TEST_CASE("ir: fields of a local object are direct stack slots") {
+    auto program = buildIR("class P { public x: i32; public y: i64; } "
+                           "fn f(): i64 { let p: P; p.x = 1; p.y = 2; return p.y; }", "ir_fields_direct");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    REQUIRE(f->stackObjects.size() == 1);
+    CHECK_EQ(f->stackObjects[0], (int64_t)16);
+    CHECK_EQ(countOps(*f, Op::Store), size_t{0});
+    CHECK_EQ(countOps(*f, Op::Load), size_t{0});
+    bool wroteY = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Copy && in.dst.kind == ValueKind::StackObject && in.dst.offset == 8) wroteY = true;
+    CHECK(wroteY);
+}
+
+TEST_CASE("ir: a chain of fields through a pointer is one addition") {
+    auto program = buildIR("class In { public a: i64; public b: i64; } class Out { public x: i64; public in: In; } "
+                           "fn f(o: (Out)): i64 { return o->in.b; }", "ir_fields_chain");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::Add), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Load), size_t{1});
+    bool offset16 = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Add && in.b.isConstant() && in.b.constant == 16) offset16 = true;
+    CHECK(offset16);
+}
