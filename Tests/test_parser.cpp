@@ -372,3 +372,160 @@ TEST_CASE("parser: a name before a block is not an object literal") {
     CHECK(!r.ok);
     CHECK(r.errors[0].message.find("object") == std::string::npos);
 }
+
+// -- Operators ----------------------------------------------------------------
+
+namespace {
+// The binary operation at the top of `let x = <expr>;`.
+Fractal::BinaryOperation *topBinary(ParseResult &r) {
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    return let ? dynamic_cast<Fractal::BinaryOperation *>(let->initializer.get()) : nullptr;
+}
+} // namespace
+
+TEST_CASE("parser: bitwise operators bind tighter than comparisons") {
+    auto r = parse("let x = a & 1 == 0;", "prec_and_eq");
+    REQUIRE(r.ok);
+    auto *top = topBinary(r);
+    REQUIRE(top != nullptr);
+    CHECK_EQ((int)top->operatorToken.type, (int)Fractal::EQUAL_EQUAL); // (a & 1) == 0
+}
+
+TEST_CASE("parser: precedence of | ^ & << + *") {
+    // a | b ^ c & d << e + f * g  ==  a | (b ^ (c & (d << (e + (f * g)))))
+    auto r = parse("let x = a | b ^ c & d << e + f * g;", "prec_chain");
+    REQUIRE(r.ok);
+    auto *op = topBinary(r);
+    const Fractal::TokenType order[] = {Fractal::PIPE, Fractal::CAP, Fractal::AMPERSAND,
+                                        Fractal::LESS_LESS, Fractal::PLUS, Fractal::STAR};
+    for (auto expected : order) {
+        REQUIRE(op != nullptr);
+        CHECK_EQ((int)op->operatorToken.type, (int)expected);
+        op = dynamic_cast<Fractal::BinaryOperation *>(op->right.get());
+    }
+}
+
+TEST_CASE("parser: % binds like * and /") {
+    auto r = parse("let x = a + b % c;", "prec_mod");
+    REQUIRE(r.ok);
+    auto *top = topBinary(r);
+    REQUIRE(top != nullptr);
+    CHECK_EQ((int)top->operatorToken.type, (int)Fractal::PLUS);
+}
+
+TEST_CASE("parser: true, false and compound assignment") {
+    auto r = parse("let b = true; x <<= 2; a[i] %= 3;", "bool_compound");
+    REQUIRE(r.ok);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *literal = dynamic_cast<Fractal::IntegerLiteral *>(let->initializer.get());
+    REQUIRE(literal != nullptr);
+    CHECK(literal->isBoolean);
+    CHECK_EQ(literal->value, (int64_t)1);
+    auto *statement = dynamic_cast<Fractal::ExpressionStatement *>(r.program.statements[1].get());
+    REQUIRE(statement != nullptr);
+    auto *assign = dynamic_cast<Fractal::Assignment *>(statement->expression.get());
+    REQUIRE(assign != nullptr);
+    CHECK(assign->isCompound());
+    CHECK_EQ((int)assign->operatorToken.type, (int)Fractal::LESS_LESS_EQUAL);
+}
+
+// -- Enums ----------------------------------------------------------------------
+
+TEST_CASE("parser: enums with and without values") {
+    auto r = parse("<define> enum Color { Red, Green = 5, Blue, } enum One { A } <!define>", "enum_parse");
+    REQUIRE(r.ok);
+    REQUIRE(r.program.definitions.size() == 2);
+    auto *color = dynamic_cast<Fractal::EnumDefinition *>(r.program.definitions[0].get());
+    REQUIRE(color != nullptr);
+    CHECK(color->nameToken.value == "Color");
+    REQUIRE(color->members.size() == 3);
+    CHECK(color->members[0].value == nullptr);
+    CHECK(color->members[1].value != nullptr);
+    CHECK(color->members[2].name.value == "Blue");
+}
+
+TEST_CASE("parser: enum errors don't end the definitions") {
+    auto r = parse("<define>\nenum E { A B, C }\nenum F { }\nenum G { 3 }\nfn f(): i32 { return 1; }\n<!define>",
+                   "enum_errors");
+    CHECK(!r.ok);
+    REQUIRE(r.errorCount == 3);
+    CHECK(r.errors[0].message == "Expected ',' or '}' after enum value 'A', found 'B'");
+    CHECK(r.errors[1].message == "Enum 'F' needs at least one value");
+    CHECK(r.errors[2].message == "Expected an enum value name, found '3'");
+    // The function after the enums was still read.
+    bool sawFunction = false;
+    for (auto &definition : r.program.definitions)
+        if (dynamic_cast<Fractal::FunctionDefinition *>(definition.get())) sawFunction = true;
+    CHECK(sawFunction);
+}
+
+TEST_CASE("parser: enums can't be external") {
+    auto r = parse("<external> enum E { A } <!external>", "enum_external");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("Enums cannot be external") != std::string::npos);
+}
+
+// -- Casts ----------------------------------------------------------------------
+
+TEST_CASE("parser: type(expr) is an explicit cast") {
+    auto r = parse("let x = i32(a + 1); let b = bool(n); let c = Color(2);", "cast_parse");
+    REQUIRE(r.ok);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *cast = dynamic_cast<Fractal::CastExpression *>(let->initializer.get());
+    REQUIRE(cast != nullptr);
+    CHECK(cast->isExplicit);
+    CHECK(cast->target->typeName() == "i32");
+    // An enum's conversion looks like a call; the analyzer turns it into a cast.
+    auto *enumLet = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[2].get());
+    CHECK(dynamic_cast<Fractal::Call *>(enumLet->initializer.get()) != nullptr);
+    auto bare = parse("let x = i32 + 1;", "cast_bare");
+    CHECK(!bare.ok);
+    CHECK(bare.errors[0].message.find("Expected '(' after 'i32'") != std::string::npos);
+}
+
+// -- match ----------------------------------------------------------------------
+
+TEST_CASE("parser: match arms, several values per arm, else and a trailing ;") {
+    auto r = parse("match x { 1 => ; 2, 3 => { y = 1; } else => y = 2; };", "match_parse");
+    REQUIRE(r.ok);
+    REQUIRE(r.program.statements.size() == 1);
+    auto *m = dynamic_cast<Fractal::MatchStatement *>(r.program.statements[0].get());
+    REQUIRE(m != nullptr);
+    REQUIRE(m->arms.size() == 3);
+    CHECK(m->arms[0].values.size() == 1);
+    CHECK(dynamic_cast<Fractal::NullStatement *>(m->arms[0].body.get()) != nullptr);
+    CHECK(m->arms[1].values.size() == 2);
+    CHECK(m->arms[2].isElse);
+}
+
+TEST_CASE("parser: a match subject followed by { is not an object literal") {
+    auto r = parse("match v { a => ; }", "match_not_literal");
+    REQUIRE(r.ok);
+    auto *m = dynamic_cast<Fractal::MatchStatement *>(r.program.statements[0].get());
+    REQUIRE(m != nullptr);
+    CHECK(dynamic_cast<Fractal::Identifier *>(m->subject.get()) != nullptr);
+}
+
+TEST_CASE("parser: match errors") {
+    auto empty = parse("match x { }", "match_empty");
+    CHECK(!empty.ok);
+    CHECK(empty.errors[0].message == "A match needs at least one arm");
+    auto missing = parse("match x { 1 => ; 2 => }\nreturn 0;", "match_missing_body");
+    CHECK(!missing.ok);
+    REQUIRE(missing.errorCount == 1);
+    CHECK(missing.errors[0].message == "Expected a statement after '=>'; write ';' for an arm that does nothing");
+}
+
+TEST_CASE("parser: enum variants can carry a value's type") {
+    auto r = parse("<define> enum Node { Leaf(i32), Text(str), Pair((Node)), Empty } <!define>", "enum_payloads");
+    REQUIRE(r.ok);
+    auto *node = dynamic_cast<Fractal::EnumDefinition *>(r.program.definitions[0].get());
+    REQUIRE(node != nullptr);
+    REQUIRE(node->members.size() == 4);
+    REQUIRE(node->members[0].payload != nullptr);
+    CHECK(node->members[0].payload->typeName() == "i32");
+    CHECK(node->members[2].payload->typeName() == "(Node)");
+    CHECK(node->members[3].payload == nullptr);
+}

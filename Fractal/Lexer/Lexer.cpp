@@ -158,10 +158,11 @@ namespace Fractal {
 			SINGLE_CHARACTER(';', SEMICOLON);
 			SINGLE_CHARACTER(',', COMMA);
 			SINGLE_CHARACTER('.', DOT);
-			SINGLE_CHARACTER('^', CAP);
-			SINGLE_CHARACTER('&', AMPERSAND);
 			SINGLE_CHARACTER('~', TILDE);
-			SINGLE_CHARACTER('%', PERCENT);
+			DOUBLE_OR_SINGLE('^', CAP, '=', "^=", CAP_EQUAL);
+			DOUBLE_OR_SINGLE('&', AMPERSAND, '=', "&=", AMPERSAND_EQUAL);
+			DOUBLE_OR_SINGLE('|', PIPE, '=', "|=", PIPE_EQUAL);
+			DOUBLE_OR_SINGLE('%', PERCENT, '=', "%=", PERCENT_EQUAL);
 			SINGLE_CHARACTER('@', AT);
 			SINGLE_CHARACTER(':', COLON);
 			// Check for double character tokens
@@ -171,8 +172,28 @@ namespace Fractal {
 			DOUBLE_OR_SINGLE('!', BANG, '=', "!=", BANG_EQUAL);
 			case '=':	/* Match Double Arrow */ if (match('>')) { advance(); return Token{ DOUBLE_ARROW, "=>", nextPosition }; }
 					to_return = match('=') ? Token{ EQUAL_EQUAL, "==", nextPosition } : Token{ EQUAL, "=", position }; advance(); return to_return;
-			DOUBLE_OR_SINGLE('<', LESS, '=', "<=", LESS_EQUAL);
-			DOUBLE_OR_SINGLE('>', GREATER, '=', ">=", GREATER_EQUAL);
+			case '<':
+			case '>': {
+				// < <= << <<=   and   > >= >> >>=
+				const char c = currentCharacter();
+				const bool less = c == '<';
+				advance();
+				if (currentCharacter() == c) {
+					advance();
+					if (currentCharacter() == '=') {
+						advance();
+						Position three = position;
+						three.endIndex = position.startIndex + 3;
+						return Token{ less ? LESS_LESS_EQUAL : GREATER_GREATER_EQUAL, less ? "<<=" : ">>=", three };
+					}
+					return Token{ less ? LESS_LESS : GREATER_GREATER, less ? "<<" : ">>", nextPosition };
+				}
+				if (currentCharacter() == '=') {
+					advance();
+					return Token{ less ? LESS_EQUAL : GREATER_EQUAL, less ? "<=" : ">=", nextPosition };
+				}
+				return Token{ less ? LESS : GREATER, std::string(1, c), position };
+			}
 			case '-':	/* Match Arrow */ if (match('>')) { advance(); return Token{ ARROW, "->", nextPosition }; }
 					to_return = match('=') ? Token{ MINUS_EQUAL, "-=", nextPosition } : Token{ MINUS, "-", position }; advance(); return to_return;
 			case '\'':

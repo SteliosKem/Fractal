@@ -2,6 +2,7 @@
 // Unit tests for Fractal::SemanticAnalyzer. Each test lexes + parses a small
 // source and runs semantic analysis, then asserts on the error/warning state.
 
+#include <map>
 #include "test_framework.h"
 
 #include "Analysis/SemanticAnalyzer.h"
@@ -1007,4 +1008,298 @@ TEST_CASE("analyzer: objects compare with == and != only, same class only") {
     CHECK(firstError(*analyze(classes + "return a < b;", "object_less")) == "Cannot use '<' between 'V' and 'V'");
     CHECK(firstError(*analyze(classes + "return a == w;", "object_other_class")) == "Cannot use '==' between 'V' and 'W'");
     CHECK(firstError(*analyze(classes + "return a + b;", "object_plus")) == "Cannot use '+' between 'V' and 'V'");
+}
+
+// -- Booleans, bitwise operators, %, compound assignment ---------------------
+
+namespace {
+// The type of `let x = <expr>;`, the first statement of the main file.
+std::string typeOf(const std::string &expr, const std::string &name) {
+    auto r = analyze("let a: i32 = 1; let w: i64 = 2; let p: (i32) = &a; let x = " + expr + "; return 0;", name);
+    if (!r->analyzeOk) return "error: " + firstError(*r);
+    for (const auto &definition : r->program.definitions)
+        if (auto *main = dynamic_cast<Fractal::FunctionDefinition *>(definition.get())) {
+            auto *body = dynamic_cast<Fractal::CompoundStatement *>(main->functionBody.get());
+            if (!body) continue;
+            for (auto &statement : body->statements)
+                if (auto *let = dynamic_cast<Fractal::VariableDefinition *>(statement.get());
+                    let && let->nameToken.value.rfind("x", 0) == 0)
+                    return let->variableType->typeName();
+        }
+    return "?";
+}
+} // namespace
+
+TEST_CASE("analyzer: comparisons and logic produce bool") {
+    CHECK(typeOf("true", "bool_literal") == "bool");
+    CHECK(typeOf("a < 2", "bool_compare") == "bool");
+    CHECK(typeOf("p == &null", "bool_pointer_compare") == "bool");
+    CHECK(typeOf("a < 2 and w > 1", "bool_and") == "bool");
+    CHECK(typeOf("!a", "bool_not") == "bool");
+    CHECK(typeOf("true & false", "bool_and_bits") == "bool");
+    CHECK(typeOf("true != (a > 0)", "bool_equal") == "bool");
+}
+
+TEST_CASE("analyzer: bools are 0 and 1 as integers") {
+    CHECK(typeOf("true + 1", "bool_plus") == "i32");
+    CHECK(typeOf("(a < 2) + w", "bool_plus_i64") == "i64");
+    CHECK(typeOf("-true", "bool_negate") == "i32");
+    CHECK(typeOf("true < false", "bool_less") == "bool");
+    CHECK(typeOf("true & 1", "bool_and_int") == "i32");
+    // Integers and pointers convert to bool (true when not zero).
+    CHECK(analyze("let b: bool = 5; let c: bool = &null; let n: i64 = b; return b;", "bool_convert")->analyzeOk);
+    CHECK(analyze("<define>\nfn f(b: bool): i32 { if b => return 1; return 0; }\n<!define>\nreturn f(3 > 2) + f(7);",
+                  "bool_param")->analyzeOk);
+}
+
+TEST_CASE("analyzer: bitwise operators, shifts and % work on integers") {
+    CHECK(typeOf("a & w", "bits_widen") == "i64");
+    CHECK(typeOf("a | 3", "bits_or") == "i32");
+    CHECK(typeOf("w % a", "mod_widen") == "i64");
+    CHECK(typeOf("a << w", "shift_left_type") == "i32"); // the left side's type
+    CHECK(typeOf("w >> a", "shift_right_type") == "i64");
+    CHECK(typeOf("p % 2", "mod_pointer").rfind("error: ", 0) == 0);
+    CHECK(typeOf("p & 1", "and_pointer").rfind("error: ", 0) == 0);
+    CHECK(typeOf("\"s\" | 1", "or_string") == "error: Cannot use '|' between 'str' and 'i32'");
+}
+
+TEST_CASE("analyzer: compound assignment") {
+    CHECK(analyze("let a: i32 = 1; a += 2; a <<= 1; a %= 3; let w: i64 = 9; a += w; let p: (i32) = &a; p += 1; p -= 1;"
+                  " let b = true; b &= a > 0; b |= false; return a;", "compound_ok")->analyzeOk);
+    CHECK(firstError(*analyze("let p: (i32) = &null; p *= 2; return 0;", "compound_pointer_mul"))
+          .find("Invalid pointer arithmetic") != std::string::npos);
+    CHECK(firstError(*analyze("let s: str = \"s\"; s += 1; return 0;", "compound_string"))
+          == "Cannot use '+' between 'str' and 'i32'");
+    CHECK(firstError(*analyze("<define>\nconst K: i32 = 1;\n<!define>\nK += 1; return 0;", "compound_const"))
+          == "Cannot assign to constant 'K'");
+    CHECK(firstError(*analyze("let a: [i32, 2]; a.size += 1; return 0;", "compound_size"))
+          == "An array's size cannot be assigned");
+    CHECK(firstError(*analyze("<define>\nclass V { public x: i32; }\n<!define>\nlet v: V; v += 1; return 0;",
+                              "compound_object"))
+          == "Cannot use '+' between 'V' and 'i32'");
+    CHECK(firstError(*analyze("let p: (i32) = &null; let q: (i32) = &null; p -= q; return 0;", "compound_pointer_diff"))
+          == "Cannot use '-=' on '(i32)': the result is 'i64'");
+}
+
+TEST_CASE("analyzer: global constants fold operators") {
+    auto r = analyze("<define>\nconst A: i32 = 1 << 4 | 3;\nconst B: bool = (6 & 4) != 0;\nconst C: i64 = -17 % 5;\n"
+                     "const D: bool = 2;\n<!define>\nreturn 0;", "fold_globals");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)19);
+    CHECK_EQ(values["B"], (int64_t)1);
+    CHECK_EQ(values["C"], (int64_t)-2);
+    CHECK_EQ(values["D"], (int64_t)1); // normalized to true
+    CHECK(firstError(*analyze("<define>\nconst Z: i32 = 1 / 0;\n<!define>\nreturn 0;", "fold_div_zero"))
+          .find("must be initialized with an integer constant") != std::string::npos);
+}
+
+// -- Enums ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: enum values count up from 0 or from the last given value") {
+    auto r = analyze("<define>\nenum S { A, B, C = 10, D, E = -1 << 3, F }\n<!define>\nreturn 0;", "enum_values");
+    REQUIRE(r->analyzeOk);
+    const Fractal::EnumDefinition *e = nullptr;
+    for (const auto &definition : r->program.definitions)
+        if (auto *d = dynamic_cast<Fractal::EnumDefinition *>(definition.get())) e = d;
+    REQUIRE(e != nullptr);
+    const std::vector<std::pair<std::string, int64_t>> expected{
+        {"A", 0}, {"B", 1}, {"C", 10}, {"D", 11}, {"E", -8}, {"F", -7}};
+    CHECK(e->info.values == expected);
+}
+
+TEST_CASE("analyzer: enum values are typed by their enum") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { Small }\n<!define>\n";
+    CHECK(analyze(pre + "let c = Color.Red; let d: Color = c; let ok: bool = c != Color.Green and c < d;"
+                        " let n: i64 = c; let a: [i32, 2]; a[Color.Green] = 1; return c;", "enum_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "return Color.Purple;", "enum_missing")) == "Enum 'Color' has no value 'Purple'");
+    CHECK(firstError(*analyze(pre + "let c = Color.Red; return c + 1;", "enum_plus"))
+          == "Cannot use '+' between 'Color' and 'i32'");
+    CHECK(firstError(*analyze(pre + "return Color.Red == Size.Small;", "enum_other"))
+          == "Cannot use '==' between 'Color' and 'Size'");
+    CHECK(firstError(*analyze(pre + "let c: Color = 1; return 0;", "enum_from_int"))
+          == "Cannot initialize 'c' of type 'Color' with a value of type 'i32'");
+    CHECK(firstError(*analyze(pre + "Color.Red = 1; return 0;", "enum_assign")) == "Cannot assign to an enum value");
+    CHECK(firstError(*analyze(pre + "let c = Color->Red; return 0;", "enum_arrow"))
+          == "Write an enum's values as 'Color.Value'");
+    CHECK(firstError(*analyze(pre + "if Color.Red => return 1; return 0;", "enum_condition"))
+          .find("got 'Color'") != std::string::npos);
+}
+
+TEST_CASE("analyzer: enums in classes, globals and functions") {
+    auto r = analyze("<define>\nenum Mode { Off, On }\nclass Lamp { public mode: Mode = Mode.On;"
+                     " public on(): bool { return mode == Mode.On; } }\nlet g: Mode = Mode.On;\n"
+                     "fn flip(m: Mode): Mode { if m == Mode.On => return Mode.Off; return Mode.On; }\n<!define>\n"
+                     "let l = Lamp { mode: flip(g) }; return l.on();", "enum_uses");
+    REQUIRE(r->analyzeOk);
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            CHECK_EQ(v->constantValue, (int64_t)1);
+}
+
+TEST_CASE("analyzer: enum definition errors") {
+    CHECK(firstError(*analyze("<define>\nenum E { A, A }\n<!define>\nreturn 0;", "enum_dup_value"))
+          == "'A' is already a value of enum 'E'");
+    CHECK(firstError(*analyze("<define>\nenum E { A = 3000000000 }\n<!define>\nreturn 0;", "enum_too_big"))
+          == "The value of 'E.A' does not fit in 32 bits");
+    CHECK(firstError(*analyze("<define>\nfn f(): i32 { return 1; }\nenum E { A = f() }\n<!define>\nreturn 0;",
+                              "enum_not_constant"))
+          == "The value of 'E.A' must be an integer constant");
+    CHECK(firstError(*analyze("<define>\nenum E { A }\nenum E { B }\n<!define>\nreturn 0;", "enum_twice"))
+          == "Enum 'E' is already defined");
+    CHECK(firstError(*analyze("<define>\nclass E { }\nenum E { B }\n<!define>\nreturn 0;", "enum_class"))
+          == "Enum 'E' has the same name as a class");
+    CHECK(firstError(*analyze("<define>\nenum E { B }\nfn E() { }\n<!define>\nreturn 0;", "enum_function"))
+          == "Function 'E' has the same name as an enum");
+}
+
+// -- Casts ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: explicit casts") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { S }\n<!define>\n"
+                            "let n: i32 = 1; let w: i64 = 2; let p: (i32) = &n; let c = Color.Red;\n";
+    CHECK(analyze(pre + "let a = i32(w); let b = i64(n); let t = bool(w); let u = bool(p); let v = i32(t);"
+                        " let x = i64(p); let y = i32(c); let z = Color(n); let q = Color(c); return a;",
+                  "cast_ok")->analyzeOk);
+    CHECK(typeOf("i32(w)", "cast_type_i32") == "i32");
+    CHECK(typeOf("bool(a)", "cast_type_bool") == "bool");
+    CHECK(firstError(*analyze(pre + "return i32(\"s\");", "cast_string")) == "Cannot convert 'str' to 'i32'");
+    CHECK(firstError(*analyze(pre + "return i32(p);", "cast_pointer_narrow")) == "Cannot convert '(i32)' to 'i32'");
+    CHECK(firstError(*analyze(pre + "let s = Size(c); return 0;", "cast_enum_enum")) == "Cannot convert 'Color' to 'Size'");
+    CHECK(firstError(*analyze(pre + "return Color(1, 2);", "cast_enum_two")) == "'Color(...)' converts one value, got 2");
+}
+
+TEST_CASE("analyzer: constant casts fold") {
+    auto r = analyze("<define>\nenum Color { Red, Green, Blue }\nconst A: i32 = i32(5000000000);\n"
+                     "const B: bool = bool(7);\nconst C: Color = Color(2);\n<!define>\nreturn 0;", "cast_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)705032704);
+    CHECK_EQ(values["B"], (int64_t)1);
+    CHECK_EQ(values["C"], (int64_t)2);
+}
+
+// -- match ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: match values are constants of the subject's type") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { S }\n<!define>\n"
+                            "let c = Color.Red; let n: i32 = 1; let w: i64 = 2; let k: i32 = 2; let b = true;\n";
+    CHECK(analyze(pre + "match c { Color.Red => n = 2; Color.Green => ; } match w { 1, 2 => ; -3 => ; else => ; }"
+                        " match b { true => ; false => ; } match n { 1 << 2 => ; } return n;", "match_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "match c { Size.S => ; } return 0;", "match_other_enum"))
+          == "Expected a value of type 'Color', got 'Size'");
+    CHECK(firstError(*analyze(pre + "match n { Color.Red => ; } return 0;", "match_enum_in_int"))
+          == "Expected a value of type 'i32', got 'Color'");
+    CHECK(firstError(*analyze(pre + "match n { k => ; } return 0;", "match_variable")) == "Match values must be constants");
+    CHECK(firstError(*analyze(pre + "match n { 1 => ; 2, 1 => ; } return 0;", "match_twice")) == "This value is already matched");
+    CHECK(firstError(*analyze(pre + "match n { else => ; 1 => ; } return 0;", "match_else_first"))
+          == "'else' must be the last arm of a match");
+    CHECK(firstError(*analyze(pre + "match \"s\" { else => ; } return 0;", "match_string"))
+          == "Can only match integers, bools and enums, got 'str'");
+}
+
+TEST_CASE("analyzer: a match on an enum warns about values it leaves out") {
+    auto r = analyze("<define>\nenum Color { Red, Green, Blue }\n<!define>\nlet c = Color.Red;\n"
+                     "match c { Color.Green => ; }\nmatch c { Color.Red => ; else => ; }\nreturn 0;", "match_missing");
+    CHECK(r->analyzeOk);
+    REQUIRE(r->eh.warnings().size() == 1);
+    CHECK(r->eh.warnings()[0].message == "This match doesn't handle Color.Red, Color.Blue; add arms or an 'else'");
+}
+
+TEST_CASE("analyzer: a match returns on every path only when it covers every value") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\n";
+    CHECK(analyze(pre + "fn f(c: Color): i32 { match c { Color.Red => return 1; Color.Green => return 2; } }\n"
+                        "fn g(n: i32): i32 { match n { 1 => return 1; else => return 2; } }\n"
+                        "fn h(b: bool): i32 { match b { true => return 1; false => return 0; } }\n<!define>\nreturn 0;",
+                  "match_returns")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "fn f(n: i32): i32 { match n { 1 => return 1; 2 => return 2; } }\n<!define>\nreturn 0;",
+                              "match_not_all"))
+          == "Function 'f' does not return a value on every path");
+    CHECK(firstError(*analyze(pre + "fn f(c: Color): i32 { match c { Color.Red => return 1; Color.Green => ; } }\n"
+                                    "<!define>\nreturn 0;", "match_arm_falls"))
+          == "Function 'f' does not return a value on every path");
+}
+
+TEST_CASE("analyzer: break in a match arm leaves the enclosing loop") {
+    CHECK(analyze("let i: i32 = 0; loop { match i { 3 => break; else => i += 1; } } return i;", "match_break")->analyzeOk);
+    CHECK(firstError(*analyze("let i: i32 = 0; match i { 3 => break; } return 0;", "match_break_outside"))
+          .find("break") != std::string::npos);
+}
+
+// -- Enums whose variants carry values ------------------------------------------
+
+TEST_CASE("analyzer: an enum with values is laid out as a tag and the largest value") {
+    auto r = analyze("<define>\nclass P { public x: i64; public y: i64; }\n"
+                     "enum Node { Small(i32), Big(P), Empty }\nenum Tiny { A(i32), B }\n<!define>\nreturn 0;",
+                     "enum_layout");
+    REQUIRE(r->analyzeOk);
+    for (const auto &definition : r->program.definitions) {
+        auto *e = dynamic_cast<Fractal::EnumDefinition *>(definition.get());
+        if (!e) continue;
+        if (e->nameToken.value == "Node") {
+            CHECK(e->info.hasPayloads);
+            CHECK_EQ(e->info.payloadOffset, (int64_t)8); // after the tag, 8-aligned for P
+            CHECK_EQ(e->layout.size, (int64_t)24);
+            CHECK_EQ(e->layout.alignment, (int64_t)8);
+        } else {
+            CHECK_EQ(e->info.payloadOffset, (int64_t)4);
+            CHECK_EQ(e->layout.size, (int64_t)8);
+        }
+    }
+}
+
+TEST_CASE("analyzer: making and reading enum values") {
+    const std::string pre = "<define>\nenum Node { V1(i32), V2(str), Empty }\nenum Color { Red }\n<!define>\n"
+                            "let a = Node.V1(1);\n";
+    CHECK(analyze(pre + "let b: Node = Node.V2(\"s\"); let c = Node.Empty; let n: i32 = a.extract(V1);"
+                        " let s: str = b.extract(Node.V2); a = c; return n;", "enum_value_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "let b = Node.V1; return 0;", "enum_value_missing"))
+          == "'Node.V1' carries a value of type 'i32': write Node.V1(value)");
+    CHECK(firstError(*analyze(pre + "let b = Node.Empty(3); return 0;", "enum_value_extra")) == "'Node.Empty' carries no value");
+    CHECK(firstError(*analyze(pre + "let b = Node.V1(\"s\"); return 0;", "enum_value_type"))
+          == "'Node.V1' carries a value of type 'i32', got 'str'");
+    CHECK(firstError(*analyze(pre + "let x = a.extract(Empty); return 0;", "extract_empty"))
+          == "'Node.Empty' carries no value to extract");
+    CHECK(firstError(*analyze(pre + "let x = a.extract(Red); return 0;", "extract_other"))
+          == "Expected a variant of 'Node' to extract");
+    CHECK(firstError(*analyze(pre + "let x = a.V1; return 0;", "enum_value_field"))
+          == "Read the value of a 'Node' with match and '.extract(Variant)'");
+    CHECK(firstError(*analyze(pre + "let c = Color.Red(1); return 0;", "plain_enum_value"))
+          == "'Color.Red' carries no value");
+    CHECK(firstError(*analyze(pre + "let e = a == a; return 0;", "enum_value_equal"))
+          .find("can't be compared") != std::string::npos);
+}
+
+TEST_CASE("analyzer: match arms name enum values without the enum's name") {
+    const std::string pre = "<define>\nenum Node { V1(i32), V2(str), Empty }\nenum Color { Red, Green }\n<!define>\n"
+                            "let a = Node.V1(1); let c = Color.Red;\n";
+    auto ok = analyze(pre + "match a { V1 => ; Node.V2 => ; Empty => ; }\nmatch c { Red => ; Color.Green => ; }\nreturn 0;",
+                      "match_bare_names");
+    CHECK(ok->analyzeOk);
+    CHECK(ok->eh.warnings().empty());
+    CHECK(firstError(*analyze(pre + "match a { V1 => ; Red => ; } return 0;", "match_wrong_variant"))
+          == "Expected a variant of 'Node'");
+    CHECK(firstError(*analyze(pre + "match a { V1 => ; Node.V1 => ; } return 0;", "match_variant_twice"))
+          == "This value is already matched");
+    auto missing = analyze(pre + "match a { V1 => ; }\nreturn 0;", "match_variant_missing");
+    REQUIRE(missing->eh.warnings().size() == 1);
+    CHECK(missing->eh.warnings()[0].message == "This match doesn't handle Node.V2, Node.Empty; add arms or an 'else'");
+}
+
+TEST_CASE("analyzer: enum value definition errors") {
+    CHECK(firstError(*analyze("<define>\nenum E { A(E) }\n<!define>\nreturn 0;", "enum_self"))
+          == "Enum 'E' cannot contain itself through 'A'; carry a pointer '(E)' instead");
+    CHECK(analyze("<define>\nenum List { Cons((List)), Nil }\n<!define>\nreturn 0;", "enum_pointer_self")->analyzeOk);
+    CHECK(firstError(*analyze("<define>\nclass C { public e: G; }\nenum G { X(C) }\n<!define>\nreturn 0;",
+                              "enum_class_cycle")).find("cannot contain itself") != std::string::npos);
+    CHECK(firstError(*analyze("<define>\nenum F { B([i32]) }\n<!define>\nreturn 0;", "enum_open_array"))
+          == "'F.B' cannot carry a '[i32]'");
+    CHECK(firstError(*analyze("<define>\nenum N { A(i32) }\n<!define>\n<external>\nfn f(n: N);\n<!external>\nreturn 0;",
+                              "enum_external")).find("cannot take an enum with values") != std::string::npos);
 }

@@ -89,6 +89,12 @@ enum class Op {
     Sub,           // dst = a - b
     Mul,           // dst = a * b
     Div,           // dst = a / b          (signed)
+    Mod,           // dst = a % b          (signed; sign of a, like C)
+    BitAnd,        // dst = a & b
+    BitOr,         // dst = a | b
+    BitXor,        // dst = a ^ b
+    ShiftLeft,     // dst = a << b
+    ShiftRight,    // dst = a >> b         (arithmetic: keeps the sign)
     Compare,       // dst = (a <cond> b)   (0 or 1, i32)
     Jump,          // goto label
     JumpIfZero,    // if a == 0 goto label

@@ -17,9 +17,14 @@ namespace {
 
 // -- Expression helpers -------------------------------------------------------
 
+// Also sees through a compound assignment's CompoundValue to its target, so
+// `i += 1` reads like `i = i + 1`.
 Expression* stripCasts(Expression* e) {
-    while (auto* cast = dynamic_cast<CastExpression*>(e)) e = cast->expr.get();
-    return e;
+    while (true) {
+        if (auto* cast = dynamic_cast<CastExpression*>(e)) e = cast->expr.get();
+        else if (auto* current = dynamic_cast<CompoundValue*>(e)) e = current->target;
+        else return e;
+    }
 }
 
 // An integer constant, including a negated one (`-1` parses as -(1)).
@@ -52,6 +57,11 @@ std::vector<Expression*> children(Expression* e) {
         for (auto& arg : n->argumentList) args.push_back(arg->expression.get());
         return args;
     }
+    if (auto* n = dynamic_cast<EnumValue*>(e)) {
+        if (n->payload) return {n->payload.get()};
+        return {};
+    }
+    if (auto* n = dynamic_cast<EnumExtract*>(e)) return {n->object.get()};
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
         std::vector<Expression*> values;
         for (auto& field : n->fields) values.push_back(field.value.get());
@@ -81,6 +91,9 @@ void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
         forEachExpression(n->condition.get(), f);
         forEachInStatement(n->ifBody.get(), f, def);
         forEachInStatement(n->elseBody.get(), f, def);
+    } else if (auto* n = dynamic_cast<MatchStatement*>(s)) {
+        forEachExpression(n->subject.get(), f);
+        for (auto& arm : n->arms) forEachInStatement(arm.body.get(), f, def);
     } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
         forEachExpression(n->condition.get(), f);
         forEachInStatement(n->loopBody.get(), f, def);
@@ -447,6 +460,15 @@ private:
             // Afterwards: what held before, minus anything either branch changed.
             kill(facts, assignedIn(n->ifBody.get()));
             kill(facts, assignedIn(n->elseBody.get()));
+        } else if (auto* n = dynamic_cast<MatchStatement*>(s)) {
+            // Each arm starts from what held before; afterwards, anything any
+            // arm changed is unknown.
+            step(n->subject.get(), facts);
+            for (auto& arm : n->arms) {
+                auto armFacts = facts;
+                block(arm.body.get(), armFacts);
+            }
+            for (auto& arm : n->arms) kill(facts, assignedIn(arm.body.get()));
         } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
             // Each iteration starts at the condition after any number of
             // earlier iterations: facts about what the loop assigns are stale.

@@ -400,8 +400,10 @@ namespace Fractal {
             emit(in.op == Op::Add ? add(dst, b) : in.op == Op::Sub ? sub(dst, b) : mul(dst, b));
             return;
         }
-        case Op::Div: {
-            // idiv divides rdx:rax by its operand, which cannot be an immediate.
+        case Op::Div:
+        case Op::Mod: {
+            // idiv divides rdx:rax by its operand, which cannot be an
+            // immediate: the quotient lands in rax, the remainder in rdx.
             Size size = in.dst.size;
             emit(move(operand(in.a), reg(Register::AX, size)));
             emit(std::make_unique<CdqInstruction>(size)); // cdq / cqo
@@ -411,7 +413,38 @@ namespace Fractal {
                 divisor = reg(Register::R10, size);
             }
             emit(std::make_unique<DivInstruction>(divisor));
-            emit(move(reg(Register::AX, size), operand(in.dst)));
+            emit(move(reg(in.op == Op::Div ? Register::AX : Register::DX, size), operand(in.dst)));
+            return;
+        }
+        case Op::BitAnd:
+        case Op::BitOr:
+        case Op::BitXor: {
+            OperandPtr dst = operand(in.dst);
+            emit(move(operand(in.a), dst));
+            const char* mnemonic = in.op == Op::BitAnd ? "and" : in.op == Op::BitOr ? "or" : "xor";
+            emit(std::make_unique<BitwiseInstruction>(mnemonic, dst, operand(in.b)));
+            return;
+        }
+        case Op::ShiftLeft:
+        case Op::ShiftRight: {
+            const char* mnemonic = in.op == Op::ShiftLeft ? "shl" : "sar";
+            Size size = in.dst.size;
+            if (in.b.isConstant()) {
+                OperandPtr dst = operand(in.dst);
+                emit(move(operand(in.a), dst));
+                int64_t count = in.b.constant & (size == Size::QWord ? 63 : 31);
+                emit(std::make_unique<ShiftInstruction>(mnemonic, dst, intConst(count)));
+                return;
+            }
+            // A variable count must be in cl, but rcx may hold a value: shift
+            // in r10 while rcx is parked in r11 (both are scratch).
+            OperandPtr work = reg(Register::R10, size);
+            emit(move(operand(in.a), work));
+            emit(move(reg(Register::CX, Size::QWord), reg(Register::R11, Size::QWord)));
+            emit(move(operand(in.b), reg(Register::CX, in.b.size)));
+            emit(std::make_unique<ShiftInstruction>(mnemonic, work, reg(Register::CX, Size::Byte)));
+            emit(move(reg(Register::R11, Size::QWord), reg(Register::CX, Size::QWord)));
+            emit(move(work, operand(in.dst)));
             return;
         }
         case Op::Compare:
@@ -636,6 +669,20 @@ namespace Fractal {
             case InstructionType::Add:
                 validateAdd(instructions, i);
                 break;
+            case InstructionType::Bitwise: {
+                // Like add: a 32-bit immediate at most, one memory operand.
+                auto* bitwise = static_cast<BitwiseInstruction*>((*instructions)[i].get());
+                OperandPtr other = validateImmediate(instructions, i, bitwise->other);
+                if (other != bitwise->other) {
+                    i++; // the immediate's move was inserted before
+                    bitwise = static_cast<BitwiseInstruction*>((*instructions)[i].get());
+                    bitwise->other = other;
+                }
+                size_t before = instructions->size();
+                validateBinOperands(instructions, i, bitwise->destination, &bitwise->other);
+                i += instructions->size() - before;
+                break;
+            }
             case InstructionType::Subtract:
                 validateSub(instructions, i);
                 break;

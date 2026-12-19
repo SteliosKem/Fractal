@@ -28,6 +28,7 @@ namespace Fractal {
 		User,
 		String,
 		Character,
+		Bool,
 	};
 
 	enum class TypeInfo {
@@ -36,6 +37,7 @@ namespace Fractal {
 		Pointer,
 		Array,
 		Function,
+		Enum,
 		Empty,
 	};
 
@@ -57,6 +59,7 @@ namespace Fractal {
 		case BasicType::F64: return "f64";
 		case BasicType::String: return "str";
 		case BasicType::Character: return "char";
+		case BasicType::Bool: return "bool";
 		default:
 			return "";
 		}
@@ -106,6 +109,7 @@ namespace Fractal {
 			std::make_shared<FundamentalType>(BasicType::User),
 			std::make_shared<FundamentalType>(BasicType::String),
 			std::make_shared<FundamentalType>(BasicType::Character),
+			std::make_shared<FundamentalType>(BasicType::Bool),
 		};
 		return cache[(size_t)type];
 	}
@@ -132,10 +136,15 @@ namespace Fractal {
 		bool isPrivate = false;
 	};
 
+	struct EnumInfo;
+
 	struct StructLayout {
 		enum class State { Pending, InProgress, Done };
 
 		std::string name;
+		// Set for an enum whose variants carry values: it is laid out as an
+		// object (a tag field, then room for the largest value).
+		const EnumInfo* enumInfo = nullptr;
 		std::vector<StructField> fields;
 		std::vector<StructMethod> methods;
 		int64_t size = 0;
@@ -172,6 +181,41 @@ namespace Fractal {
 		// Where the class name is written (types from the parser); empty for
 		// types the compiler makes itself.
 		Position position;
+	};
+
+	// The values of an enum, in order. Owned by the EnumDefinition node and
+	// filled in by the SemanticAnalyzer.
+	struct EnumInfo {
+		std::string name;
+		std::vector<std::pair<std::string, int64_t>> values;
+		// Per value: the type it carries (`Name(T)`), or null.
+		std::vector<std::shared_ptr<const Type>> payloads;
+		// Any variant carries a value: the enum is an object (tag + value).
+		bool hasPayloads = false;
+		int64_t payloadOffset = 0; // where the carried value starts
+
+		const std::pair<std::string, int64_t>* find(const std::string& valueName) const {
+			for (const auto& value : values)
+				if (value.first == valueName) return &value;
+			return nullptr;
+		}
+		// The index of a value, or -1.
+		int64_t indexOf(const std::string& valueName) const {
+			for (size_t i = 0; i < values.size(); i++)
+				if (values[i].first == valueName) return (int64_t)i;
+			return -1;
+		}
+	};
+
+	// A value of an enum: stored like an i32.
+	class EnumType : public Type {
+	public:
+		EnumType(const std::string& name, const EnumInfo* info) : name{ name }, info{ info } {}
+		TypeInfo typeInfo() const override { return TypeInfo::Enum; }
+		std::string typeName() const override { return name; }
+	public:
+		std::string name;
+		const EnumInfo* info;
 	};
 
 	class FunctionType : public Type {
@@ -233,6 +277,7 @@ namespace Fractal {
 		switch (a->typeInfo()) {
 			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type;
 			case TypeInfo::UserDefined: return static_pointer_cast<const UserDefinedType>(a)->name == static_pointer_cast<const UserDefinedType>(b)->name;
+			case TypeInfo::Enum: return static_pointer_cast<const EnumType>(a)->name == static_pointer_cast<const EnumType>(b)->name;
 			case TypeInfo::Array: {
 				auto a_ = static_pointer_cast<const ArrayType>(a);
 				auto b_ = static_pointer_cast<const ArrayType>(b);
@@ -278,9 +323,17 @@ namespace Fractal {
 			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
 	}
 
-	// A value usable as a condition: any integer or any pointer.
+	inline bool isEnumType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Enum;
+	}
+
+	inline bool isBoolType(TypePtr type) {
+		return isFundamental(type, BasicType::Bool);
+	}
+
+	// A value usable as a condition: a bool, any integer or any pointer.
 	inline bool isScalarType(TypePtr type) {
-		return type && ((bool)isNumType(type) || isPointerType(type));
+		return type && ((bool)isNumType(type) || isPointerType(type) || isBoolType(type));
 	}
 
 	inline bool isArrayType(TypePtr type) {

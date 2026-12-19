@@ -24,6 +24,8 @@ namespace Fractal {
 		Multiply,
 		Divide,
 		Remainder,
+		Bitwise,    // and / or / xor
+		Shift,      // shl / sar
 		Cdq,
 		Compare,
 		Set,
@@ -344,6 +346,42 @@ namespace Fractal {
 		}
 	public:
 		OperandPtr destination;
+	};
+
+	// `and|or|xor destination, other`
+	class BitwiseInstruction : public Instruction {
+	public:
+		BitwiseInstruction(const std::string& mnemonic, OperandPtr destination, OperandPtr other)
+			: mnemonic{ mnemonic }, destination{ destination }, other{ other } {}
+		INSTR_TYPE(Bitwise)
+			virtual void print() const override {
+			std::cout << mnemonic << ' ';
+			other->print();
+			std::cout << " into ";
+			destination->print();
+		}
+	public:
+		std::string mnemonic;
+		OperandPtr destination;
+		OperandPtr other;
+	};
+
+	// `shl|sar destination, count`: count is an immediate or cl.
+	class ShiftInstruction : public Instruction {
+	public:
+		ShiftInstruction(const std::string& mnemonic, OperandPtr destination, OperandPtr count)
+			: mnemonic{ mnemonic }, destination{ destination }, count{ count } {}
+		INSTR_TYPE(Shift)
+			virtual void print() const override {
+			std::cout << mnemonic << ' ';
+			destination->print();
+			std::cout << " by ";
+			count->print();
+		}
+	public:
+		std::string mnemonic;
+		OperandPtr destination;
+		OperandPtr count;
 	};
 
 	class CompareInstruction : public Instruction {

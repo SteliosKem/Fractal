@@ -46,6 +46,9 @@ public:
     static constexpr const char* BoundsErrorHandler = "__fractal_bounds_error";
     // Exit code of a program stopped by a failed bounds check.
     static constexpr int BoundsErrorExitCode = 101;
+    // Called when `x.extract(V)` finds another variant; exits with this code.
+    static constexpr const char* ExtractErrorHandler = "__fractal_extract_error";
+    static constexpr int ExtractErrorExitCode = 102;
 
     explicit IRBuilder(ErrorHandler* errorHandler, Options options = {})
         : m_errorHandler{ errorHandler }, m_options{ options } {}
@@ -60,6 +63,9 @@ public:
     void visit(NullPointer& node) override;
     void visit(ArrayList& node) override;
     void visit(ObjectLiteral& node) override;
+    void visit(CompoundValue& node) override;
+    void visit(EnumValue& node) override;
+    void visit(EnumExtract& node) override;
     void visit(BinaryOperation& node) override;
     void visit(UnaryOperation& node) override;
     void visit(Identifier& node) override;
@@ -75,6 +81,7 @@ public:
     void visit(NullStatement& node) override;
     void visit(CompoundStatement& node) override;
     void visit(IfStatement& node) override;
+    void visit(MatchStatement& node) override;
     void visit(LoopStatement& node) override;
     void visit(WhileStatement& node) override;
     void visit(BreakStatement& node) override;
@@ -84,6 +91,7 @@ public:
     void visit(FunctionDefinition& node) override;
     void visit(VariableDefinition& node) override;
     void visit(ClassDefinition& node) override;
+    void visit(EnumDefinition& node) override;
     void visit(DecoratedDefinition& node) override;
 
 private:
@@ -149,6 +157,13 @@ private:
     void compareObjects(const Place& a, const Place& b, TypePtr type, const std::string& notEqual);
     // A call of a C function taking or returning objects (System V / Win64).
     void externalCall(Call& node);
+    void compoundAssignment(Assignment& node);
+    // An enum whose variants carry values: tag at 0, value at payloadOffset.
+    void buildEnumValue(const Place& place, EnumValue& value);
+    // Checks the tag (exit 102 if it's another variant), then the place of
+    // the carried value.
+    Place extractPlace(EnumExtract& node);
+    void addExtractErrorHandler();
 
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores
@@ -189,6 +204,9 @@ private:
     // Where the next call returning an object should build it (a stack
     // object or an address), instead of a temporary; consumed by visit(Call).
     IR::Value m_resultTarget;
+    // The target's current value while a compound assignment's new value is
+    // computed (see visit(CompoundValue)).
+    IR::Value m_compoundValue;
     std::vector<LoopLabels> m_loops;
     uint64_t m_labelIndex{ 0 };
 
@@ -196,6 +214,7 @@ private:
     ErrorHandler* m_errorHandler{ nullptr };
     Options m_options;
     bool m_usesBoundsCheck{ false };
+    bool m_usesExtractCheck{ false };
 };
 
 } // namespace Fractal

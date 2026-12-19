@@ -11,12 +11,19 @@ uint8_t tokenBindingPower(const Token& token) {
         case DOT:
         case LEFT_BRACKET:
         case ARROW:           return 110;
-        case AT:
-        case AMPERSAND:       return 100;
+        // Unary `@` and `&` parse their operand at 100 (see the nud); as
+        // binary operators the bitwise ones bind tighter than comparisons
+        // (unlike C), so `x & 1 == 0` is `(x & 1) == 0`.
         case STAR:
-        case SLASH:           return 80;
+        case SLASH:
+        case PERCENT:         return 80;
         case PLUS:
         case MINUS:           return 70;
+        case LESS_LESS:
+        case GREATER_GREATER: return 66;
+        case AMPERSAND:       return 65;
+        case CAP:             return 64;
+        case PIPE:            return 63;
         case GREATER:
         case LESS:
         case GREATER_EQUAL:
@@ -25,7 +32,17 @@ uint8_t tokenBindingPower(const Token& token) {
         case BANG_EQUAL:      return 50;
         case AND:             return 40;
         case OR:              return 30;
-        case EQUAL:           return 20;
+        case EQUAL:
+        case PLUS_EQUAL:
+        case MINUS_EQUAL:
+        case STAR_EQUAL:
+        case SLASH_EQUAL:
+        case PERCENT_EQUAL:
+        case AMPERSAND_EQUAL:
+        case PIPE_EQUAL:
+        case CAP_EQUAL:
+        case LESS_LESS_EQUAL:
+        case GREATER_GREATER_EQUAL: return 20;
         default:              return 0;
     }
 }
@@ -63,7 +80,8 @@ void Parser::synchronize() {
     while (!match(SPECIAL_EOF)) {
         if (match(SEMICOLON)) { advance(); break; }
         if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
-            || match(CLASS) || match(RETURN) || match(IF) || match(WHILE)
+            || match(CLASS) || match(ENUM) || match(RETURN) || match(IF) || match(WHILE)
+            || match(MATCH)
             || match(LOOP) || match(AT) || match(EXPECTS))
             break;
         // `<define>` / `<external>` and their `<!...>` ends delimit sections.
@@ -188,6 +206,17 @@ ExpressionPtr Parser::nud(const Token& token) {
         case STRING_LITERAL:
         case CHARACTER_LITERAL:
             return expressionLiteral(token);
+        // `i32(x)`: a cast to a built-in type.
+        case KEY_I8: case KEY_I16: case KEY_I32: case KEY_I64:
+        case KEY_U8: case KEY_U16: case KEY_U32: case KEY_U64:
+        case KEY_F32: case KEY_F64: case KEY_BOOL:
+            return expressionCast(token, fundamental(getBasicType(token)));
+        case TRUE:
+        case FALSE: {
+            auto literal = std::make_unique<IntegerLiteral>(token.type == TRUE ? 1 : 0, token.position);
+            literal->isBoolean = true;
+            return literal;
+        }
         case MINUS:
         case BANG:
         case TILDE:
@@ -270,7 +299,10 @@ ExpressionPtr Parser::expressionUnary(const Token& token) {
 
 ExpressionPtr Parser::expressionGroup(const Token& token) {
     (void)token;
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false; // `match (Vec { }) {` is fine
     ExpressionPtr expression = parseExpression();
+    m_noObjectLiteral = saved;
     if (currentToken().type != RIGHT_PARENTHESIS) {
         reportError({ "Expected ')' to close '(', found " + describe(currentToken()),
                       currentToken().position });
@@ -281,13 +313,31 @@ ExpressionPtr Parser::expressionGroup(const Token& token) {
     return expression;
 }
 
+// `type(expr)`; `token` (the type's name) was consumed.
+ExpressionPtr Parser::expressionCast(const Token& token, TypePtr target) {
+    if (!match(LEFT_PARENTHESIS)) {
+        reportError({ "Expected '(' after '" + token.value + "' to convert a value, as in "
+                          + token.value + "(x)",
+                      currentToken().position });
+        return nullptr;
+    }
+    advance();
+    ExpressionPtr value = parseExpression();
+    if (!value) return nullptr;
+    consume(RIGHT_PARENTHESIS, "Expected ')' to close '" + token.value + "('");
+    auto cast = std::make_unique<CastExpression>(std::move(value), target);
+    cast->isExplicit = true;
+    cast->position = token.position;
+    return cast;
+}
+
 ExpressionPtr Parser::expressionIdentifier(const Token& token) {
     if (match(LEFT_PARENTHESIS))
         return expressionCall(token);
     // `Name { }` or `Name { field: ...`: an object literal. (A `{` after a
     // name starts nothing else in an expression; the lookahead keeps typos
     // from turning into confusing object-literal errors.)
-    if (match(LEFT_BRACE)
+    if (match(LEFT_BRACE) && !m_noObjectLiteral
         && (peek().type == RIGHT_BRACE || (peek().type == IDENTIFIER && peek(2).type == COLON)))
         return expressionObject(token);
     return std::make_unique<Identifier>(token);
@@ -316,11 +366,14 @@ ExpressionPtr Parser::expressionCall(const Token& token) {
     ArgumentList argList;
 
     // Parse arguments
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false;
     while (!match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
         argList.push_back(std::make_unique<Argument>("", parseExpression()));
         if (match(COMMA)) advance();
         else if (!match(RIGHT_PARENTHESIS)) break;
     }
+    m_noObjectLiteral = saved;
 
     consume(RIGHT_PARENTHESIS, "Expected ')'");
     return std::make_unique<Call>(token, std::move(argList));
@@ -356,11 +409,27 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
         case LESS_EQUAL:
         case OR:
         case AND:
-        case SLASH: {
+        case SLASH:
+        case PERCENT:
+        case AMPERSAND:
+        case PIPE:
+        case CAP:
+        case LESS_LESS:
+        case GREATER_GREATER: {
             BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr right = parseExpression(bindingPower);
             return std::make_unique<BinaryOperation>(std::move(left), token, std::move(right));
         }
+        case PLUS_EQUAL:
+        case MINUS_EQUAL:
+        case STAR_EQUAL:
+        case SLASH_EQUAL:
+        case PERCENT_EQUAL:
+        case AMPERSAND_EQUAL:
+        case PIPE_EQUAL:
+        case CAP_EQUAL:
+        case LESS_LESS_EQUAL:
+        case GREATER_GREATER_EQUAL:
         case EQUAL: {
             BindingPower bindingPower = tokenBindingPower(token);
             ExpressionPtr right = parseExpression(bindingPower);
@@ -403,6 +472,7 @@ StatementPtr Parser::parseStatementAt() {
         case LEFT_BRACE:  return statementCompound();
         case RETURN:      return statementReturn();
         case IF:          return statementIf();
+        case MATCH:       return statementMatch();
         case LOOP:        return statementLoop();
         case WHILE:       return statementWhile();
         case BREAK:       return statementBreak();
@@ -489,6 +559,47 @@ StatementPtr Parser::statementIf() {
     return std::make_unique<IfStatement>(std::move(condition), std::move(ifBody), std::move(elseBody));
 }
 
+StatementPtr Parser::statementMatch() {
+    Token keyword = currentToken();
+    advance();
+    // `match x {`: the `{` opens the arms, not an object literal `x { }`.
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = true;
+    ExpressionPtr subject = parseExpression();
+    m_noObjectLiteral = saved;
+    consume(LEFT_BRACE, "Expected '{' after the value to match");
+
+    std::vector<MatchArm> arms;
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atSectionEnd()) {
+        MatchArm arm;
+        arm.position = currentToken().position;
+        if (match(ELSE)) {
+            advance();
+            arm.isElse = true;
+        } else {
+            while (true) {
+                ExpressionPtr value = parseExpression();
+                if (!value) break;
+                arm.values.push_back(std::move(value));
+                if (!match(COMMA)) break;
+                advance();
+            }
+        }
+        CONSUME_DOUBLE_ARROW();
+        if (!m_panicMode && match(RIGHT_BRACE))
+            reportError({ "Expected a statement after '=>'; write ';' for an arm that does nothing",
+                          currentToken().position });
+        if (!m_panicMode) arm.body = parseStatement();
+        arms.push_back(std::move(arm));
+        if (m_panicMode) synchronize();
+    }
+    consume(RIGHT_BRACE, "Expected '}' to close the match");
+    if (match(SEMICOLON)) advance(); // `match x { ... };`
+    if (arms.empty())
+        reportError({ "A match needs at least one arm", keyword.position });
+    return std::make_unique<MatchStatement>(keyword, std::move(subject), std::move(arms));
+}
+
 StatementPtr Parser::statementLoop() {
     advance();
     StatementPtr loopBody = parseStatement();
@@ -563,6 +674,11 @@ DefinitionPtr Parser::markExternal(DefinitionPtr definition) {
                           + "' inside <define>",
                       previous().position });
         return nullptr;
+    } else if (auto* e = dynamic_cast<EnumDefinition*>(inner)) {
+        reportError({ "Enums cannot be external; define enum '" + e->nameToken.value
+                          + "' inside <define>",
+                      e->nameToken.position });
+        return nullptr;
     }
     if (inner != definition.get()) return definition;  // already @external
     return std::make_unique<DecoratedDefinition>(Decorator::External, std::move(definition));
@@ -609,6 +725,7 @@ DefinitionPtr Parser::parseDefinitionAt() {
         case LET:
         case CONST:    return definitionVariable(true);
         case CLASS:    return definitionClass();
+        case ENUM:     return definitionEnum();
         default:       return nullptr;
     }
 }
@@ -731,6 +848,60 @@ DefinitionPtr Parser::definitionVariable(bool isGlobal) {
 
     return std::make_unique<VariableDefinition>(
         *nameToken, variableType, std::move(initializer), isConst, isGlobal);
+}
+
+// enum Name { A, B = 5, C }   (a trailing comma is allowed)
+DefinitionPtr Parser::definitionEnum() {
+    advance(); // 'enum'
+    Token nameToken = currentToken();
+    consume(IDENTIFIER, "Expected an enum name");
+    consume(LEFT_BRACE, "Expected '{' after enum name");
+    std::vector<EnumMember> members;
+    // After an error, skip to the enum's `}` and keep what was read, so the
+    // rest of the section still parses.
+    auto skipToEnd = [&]() {
+        bool external;
+        while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atSectionEnd() && !atSectionStart(external))
+            advance();
+    };
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
+        Token name = currentToken();
+        if (!match(IDENTIFIER)) {
+            reportError({ "Expected an enum value name, found " + describe(currentToken()),
+                          currentToken().position });
+            skipToEnd();
+            break;
+        }
+        advance();
+        // `Name(T)`: the variant carries a value of type T.
+        TypePtr payload = nullptr;
+        if (match(LEFT_PARENTHESIS)) {
+            advance();
+            payload = parseType();
+            consume(RIGHT_PARENTHESIS, "Expected ')' after the type '" + name.value + "' carries");
+            if (m_panicMode) { skipToEnd(); break; }
+        }
+        ExpressionPtr value = nullptr;
+        if (match(EQUAL)) {
+            advance();
+            value = parseExpression();
+        }
+        members.push_back({name, std::move(value), payload});
+        if (match(COMMA)) advance();
+        else if (!match(RIGHT_BRACE)) {
+            reportError({ "Expected ',' or '}' after enum value '" + name.value + "', found "
+                              + describe(currentToken()),
+                          currentToken().position });
+            skipToEnd();
+            break;
+        }
+    }
+    if (match(RIGHT_BRACE)) advance();
+    else reportError({ "Expected '}' to close enum '" + nameToken.value + "'", currentToken().position });
+    if (members.empty() && !m_panicMode)
+        reportError({ "Enum '" + nameToken.value + "' needs at least one value", nameToken.position });
+    m_panicMode = false; // the enum's own `}` was the recovery point
+    return std::make_unique<EnumDefinition>(nameToken, std::move(members));
 }
 
 DefinitionPtr Parser::definitionClass() {

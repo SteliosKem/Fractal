@@ -209,3 +209,46 @@ TEST_CASE("symbols: an unknown class in a type is reported where it is written")
     CHECK(d["message"] == "Unknown type 'Nope'");
     CHECK(d["range"]["start"]["column"] == 9);
 }
+
+TEST_CASE("symbols: enums, their values and references to them") {
+    const char *source =
+        "<define>\n"                                  // 1
+        "enum Color { Red, Green = 5 }\n"             // 2
+        "<!define>\n"                                 // 3
+        "let c: Color = Color.Green;\n"               // 4
+        "return c == Color.Red;\n";                   // 5
+    bool ok = false;
+    json doc = symbolsOf("enums", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    const json *color = definition(s, "enum", "Color");
+    REQUIRE(color != nullptr);
+    CHECK((*color)["range"]["start"]["column"] == 6);
+    const json *green = definition(s, "enumerator", "Green");
+    REQUIRE(green != nullptr);
+    CHECK((*green)["container"] == "Color");
+    CHECK((*green)["type"] == "Color");
+    CHECK((*green)["signature"] == "Green = 5");
+    CHECK(referenceAt(s, "app.frc", 4, 8) == "enum Color");        // in a type
+    CHECK(referenceAt(s, "app.frc", 4, 16) == "enum Color");       // Color.Green
+    CHECK(referenceAt(s, "app.frc", 4, 22) == "enumerator Green");
+    CHECK(referenceAt(s, "app.frc", 5, 19) == "enumerator Red");
+    CHECK(typeAt(s, "app.frc", 5, 19) == "Color");
+}
+
+TEST_CASE("symbols: enum values in constructions, extract and match arms") {
+    const char *source =
+        "<define>\n"                                    // 1
+        "enum Node { Leaf(i32), Empty }\n"              // 2
+        "<!define>\n"                                   // 3
+        "let n = Node.Leaf(3);\n"                       // 4
+        "match n { Leaf => return n.extract(Leaf); Empty => return 0; }\n"; // 5
+    bool ok = false;
+    json doc = symbolsOf("enum_values", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    CHECK(referenceAt(s, "app.frc", 4, 14) == "enumerator Leaf");
+    CHECK(referenceAt(s, "app.frc", 5, 11) == "enumerator Leaf");   // a bare name in an arm
+    CHECK(referenceAt(s, "app.frc", 5, 36) == "enumerator Leaf");   // extract(Leaf)
+    CHECK(typeAt(s, "app.frc", 5, 28) == "i32");                    // extract's result
+}

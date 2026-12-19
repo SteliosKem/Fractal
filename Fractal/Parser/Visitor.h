@@ -31,6 +31,9 @@ class CharacterLiteral;
 class NullPointer;
 class ArrayList;
 class ObjectLiteral;
+class CompoundValue;
+class EnumValue;
+class EnumExtract;
 class BinaryOperation;
 class UnaryOperation;
 class Identifier;
@@ -46,6 +49,7 @@ class IndexExpression;
 class NullStatement;
 class CompoundStatement;
 class IfStatement;
+class MatchStatement;
 class LoopStatement;
 class WhileStatement;
 class BreakStatement;
@@ -57,6 +61,7 @@ class ReturnStatement;
 class FunctionDefinition;
 class VariableDefinition;
 class ClassDefinition;
+class EnumDefinition;
 class DecoratedDefinition;
 
 class ExpressionVisitor {
@@ -70,6 +75,9 @@ public:
     virtual void visit(NullPointer &) = 0;
     virtual void visit(ArrayList &) = 0;
     virtual void visit(ObjectLiteral &) = 0;
+    virtual void visit(CompoundValue &) = 0;
+    virtual void visit(EnumValue &) = 0;
+    virtual void visit(EnumExtract &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
     virtual void visit(Identifier &) = 0;
@@ -90,6 +98,7 @@ public:
     virtual void visit(NullStatement &) = 0;
     virtual void visit(CompoundStatement &) = 0;
     virtual void visit(IfStatement &) = 0;
+    virtual void visit(MatchStatement &) = 0;
     virtual void visit(LoopStatement &) = 0;
     virtual void visit(WhileStatement &) = 0;
     virtual void visit(BreakStatement &) = 0;
@@ -101,6 +110,7 @@ public:
     virtual void visit(FunctionDefinition &) = 0;
     virtual void visit(VariableDefinition &) = 0;
     virtual void visit(ClassDefinition &) = 0;
+    virtual void visit(EnumDefinition &) = 0;
     virtual void visit(DecoratedDefinition &) = 0;
 };
 

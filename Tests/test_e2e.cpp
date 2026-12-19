@@ -375,3 +375,32 @@ TEST_CASE("e2e: object literals, object equality and array copies") {
     CHECK_EQ(compileAndRun("object_literals"), 42);
     CHECK_EQ(compileAndRun("object_literals", false), 42);
 }
+
+TEST_CASE("e2e: booleans, %, bitwise operators, shifts and compound assignment") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("operators"), 42);
+    CHECK_EQ(compileAndRun("operators", false), 42);
+}
+
+TEST_CASE("e2e: enums") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("enums"), 42);
+    CHECK_EQ(compileAndRun("enums", false), 42);
+}
+
+TEST_CASE("e2e: match and casts") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("match"), 42);
+    CHECK_EQ(compileAndRun("match", false), 42);
+}
+
+TEST_CASE("e2e: enums whose variants carry values") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("enum_values"), 42);
+    CHECK_EQ(compileAndRun("enum_values", false), 42);
+}
+
+TEST_CASE("e2e: extracting the wrong variant stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("extract_wrong"), 102);
+}

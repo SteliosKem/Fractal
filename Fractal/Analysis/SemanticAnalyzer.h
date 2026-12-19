@@ -47,6 +47,9 @@ namespace Fractal {
         void visit(NullPointer& node) override;
         void visit(ArrayList& node) override;
         void visit(ObjectLiteral& node) override;
+        void visit(CompoundValue& node) override;
+        void visit(EnumValue& node) override;
+        void visit(EnumExtract& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
         void visit(Identifier& node) override;
@@ -62,6 +65,7 @@ namespace Fractal {
         void visit(NullStatement& node) override;
         void visit(CompoundStatement& node) override;
         void visit(IfStatement& node) override;
+        void visit(MatchStatement& node) override;
         void visit(LoopStatement& node) override;
         void visit(WhileStatement& node) override;
         void visit(BreakStatement& node) override;
@@ -73,6 +77,7 @@ namespace Fractal {
         void visit(FunctionDefinition& node) override;
         void visit(VariableDefinition& node) override;
         void visit(ClassDefinition& node) override;
+        void visit(EnumDefinition& node) override;
         void visit(DecoratedDefinition& node) override;
 
     private:
@@ -109,6 +114,14 @@ namespace Fractal {
         bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
+        void analyzeCompoundAssignment(Assignment& node);
+        void declareEnum(EnumDefinition& node);
+        bool typeNameTaken(const Token& name, const std::string& kind);
+        void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition);
+        void analyzeExtract(MemberAccess& node, const EnumInfo& info);
+        int64_t variantOf(Expression* e, const EnumInfo& info);
+        void computeEnumLayout(EnumDefinition& node);
+        void ensureLayout(const std::string& name);
         void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
         bool isImplicitMember(const Token& name);
         void replaceWithThisMember(ExpressionPtr member, const Position& at);
@@ -147,6 +160,8 @@ namespace Fractal {
         const StructLayout* m_currentClass{ nullptr };
         // Declaring the functions of an <external> section / @external.
         bool m_declaringExternal{ false };
+        // Enums by name.
+        std::unordered_map<std::string, EnumDefinition*> m_enums{};
         // Functions declared @external / in <external> (C's calling rules).
         std::set<std::string> m_externalFunctions{};
         // Set by a visit that replaces its node; see analyze(ExpressionPtr&).

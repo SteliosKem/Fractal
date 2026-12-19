@@ -180,7 +180,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -342,13 +342,14 @@ let n: i32 = square(7);     // 49
 | `i64`         | 64-bit signed integer            | full           |
 | `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
 | `f32` / `f64` | floating-point                   | parsed         |
-| `bool`        | boolean                          | parsed (treated as i32) |
+| `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
 | `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
 | user-defined  | classes                          | fields and methods (locals, globals, arrays of objects, pointers) |
+| user-defined  | enums                            | full; stored as `i32` |
 
 ### Definitions
 
@@ -371,6 +372,9 @@ class Point {
     public  len(): i32 { return x + y; }       // x is this->x
 }
 
+// Enums
+enum Color { Red, Green, Blue }     // 0, 1, 2
+
 // Decorators
 @external                   // links against a symbol provided elsewhere (libc, etc.)
 fn printf(fmt: str, value: i32): i32;
@@ -378,6 +382,76 @@ fn printf(fmt: str, value: i32): i32;
 @internal                   // marks a definition as module-private
 fn helper(): i32 { return 0; }
 ```
+
+### Enums
+
+```frc
+enum Color { Red, Green, Blue }                   // 0, 1, 2
+enum Status { Ok = 200, Created, NotFound = 404 } // 200, 201, 404
+
+let c = Color.Green;
+if c == Color.Red => ...
+let n: i32 = Status.NotFound;                     // 404
+weights[Color.Blue] = 3;
+```
+
+- A value without `= n` is one more than the previous one (the first is
+  0). `= n` takes an integer constant (operators on literals are fine:
+  `A = 1 << 3`); values must fit in 32 bits. A trailing comma is allowed.
+- Values are written `Enum.Value`. Each enum is its own type: variables,
+  fields (with initial values), parameters, results and array elements can
+  have it.
+- Values of the same enum compare with `==` `!=` `<` `>` `<=` `>=`. Nothing
+  else applies to them, and they don't compare with numbers or other enums.
+- An enum value converts to an integer where one is expected (`let n: i32 =
+  c;`, an argument, an array index), but an integer doesn't convert to an
+  enum. Enums can't be conditions; write `c == Color.Red`.
+- Enums are defined inside `<define>`, are visible in every file, and share
+  their names with classes, functions and globals (a clash is an error).
+- In a `match` on an enum, arms can name values alone: `Red =>` is
+  `Color.Red =>`.
+
+#### Enums whose variants carry values
+
+Like Rust's enums, a variant can carry a value of a given type; the enum
+then holds one variant at a time, with its value (a tagged union):
+
+```frc
+enum Node {
+    Number(i32),
+    Text(str),
+    At(Point),          // any type: classes, arrays, pointers, other enums
+    Empty               // carries nothing
+}
+
+let a: Node = Node.Text("Hello");
+let e = Node.Empty;
+
+match a {
+    Text => puts(a.extract(Text));          // the value, typed str
+    Number => total += a.extract(Number);
+    At => x = a.extract(At).x;
+    Empty => ;
+}
+```
+
+- `Enum.Variant(value)` makes one (the value converts to the variant's type
+  like an argument); a variant without a value is just `Enum.Variant`.
+- `x.extract(Variant)` reads the value. It's checked when the program runs:
+  if `x` holds another variant, the program prints
+  `file:line:column: extract(Node.Text) on a value that is another variant`
+  to stderr and exits with code 102. Read it inside the variant's `match`
+  arm.
+- `match` compares the variant (any constant `= n` given to variants is
+  their tag); arms name variants with or without `Enum.`.
+- Such an enum is a value like an object: it can be copied, assigned,
+  passed, returned, stored in arrays, fields and globals (`let g =
+  Node.Number(5);` must be constant), and pointed to. A new one without an
+  initializer is the first variant carrying zero.
+- It's laid out as a 4-byte tag followed by room for the largest value
+  (aligned for it). A variant can't carry its own enum directly (use a
+  pointer, as in `Cons((Cell))`); `==` doesn't apply (use `match`); C
+  functions can't take one.
 
 ### Classes
 
@@ -497,21 +571,45 @@ loop stmt                   // infinite loop
 break;
 continue;
 
+// Match: the first arm with an equal value runs (no fallthrough)
+match expr {
+    1 => stmt;                  // any statement, a { block }, or just `;`
+    2, 3 => { stmt; stmt; }     // several values
+    else => stmt;               // anything else (optional, last)
+};                              // the `;` after `}` is optional
+
 // Return / expression
 return expr;
 expr;
 ```
 
+#### match
+
+- The matched value is an integer, a bool or an enum. Each arm's values are
+  constants of that type (`Color.Red`, `-1`, `1 << 3`, `true`), and a value
+  can appear in only one arm.
+- The value is compared with the arms in order, and the first equal one
+  runs; then the match ends (no fallthrough). With no equal arm, `else`
+  runs, or nothing.
+- `break` and `continue` inside an arm belong to the enclosing loop.
+- A match on an enum without `else` warns about the values it leaves out
+  ("This match doesn't handle Color.Blue"). A match that covers every value
+  (an `else`, every value of an enum, or both bools) and returns in every
+  arm counts as returning, so a function can end with it.
+
 ### Expressions
 
 | Category       | Operators                                   | Status |
 | -------------- | ------------------------------------------- | ------ |
-| Arithmetic     | `+`  `-`  `*`  `/`                          | full (integers) |
+| Arithmetic     | `+`  `-`  `*`  `/`  `%`                     | full (integers); `%` has the sign of the left side, like C |
+| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign; a shift has its left side's type |
 | Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
-| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `i32` 0/1 |
-| Logical        | `and`  `or`  `!`                            | full; any non-zero value is true |
+| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `bool` |
+| Logical        | `and`  `or`  `!`                            | full; short-circuit; result is `bool`; any non-zero number or pointer is true |
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
+| Conversion     | `i32(x)`  `i64(x)`  `bool(x)`  `Color(x)` … | full; see below |
+| Compound assignment | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | full; the target is evaluated once; `p += n` moves a pointer |
 | Array size     | `a.size`                                    | full; `i64`, read-only |
 | Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
 | Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
@@ -519,12 +617,26 @@ expr;
 | Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
-| Literals       | `42`  `"string"`                            | full; integers beyond 32 bits are `i64` |
+| Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
 | Literals       | `3.14`  `'c'`                               | parsed |
 | Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
 
-Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
-`true` / `false`.
+**Booleans:** `true`, `false`, comparisons and `and` / `or` / `!` are
+`bool`. Like C, a bool is 0 or 1 when used as a number (`true + 1` is 2; two
+bools keep `==` `!=` `&` `|` `^` as bools), and a number or pointer converts
+to `bool` wherever one is expected (`let b: bool = n;` is `n != 0`). Conditions
+take a bool, a number or a pointer.
+
+**Conversions:** a type's name followed by a value in parentheses converts
+the value: `i32(w)` wraps an `i64` to 32 bits, `i64(n)` sign-extends,
+`bool(n)` is `n != 0`, `i32(flag)` is 0 or 1, `i64(p)` is a pointer's
+address, `i32(Color.Blue)` is an enum value's number and `Color(2)` makes
+an enum value from a number (not checked: it can be outside the enum).
+Anything else, like `i32("text")`, `i32(p)` or one enum to another, is an
+error. Built-in types: `i8` … `u64`, `bool`, `f32`, `f64`.
+
+Constant expressions (global initializers, field initial values) can use
+every operator on literals, and conversions: `const FLAGS: i32 = 1 << 4 | 3;`.
 
 ### Semantic rules
 
@@ -568,8 +680,10 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
 - After a syntax error the parser skips to the next statement and continues,
   so one compile reports several independent errors.
 
-Operator precedence (highest first): member access → unary → `* /` → `+ -` →
-relational → equality → `and` → `or` → assignment.
+Operator precedence (highest first): member access → unary → `* / %` →
+`+ -` → `<< >>` → `&` → `^` → `|` → relational → equality → `and` → `or` →
+assignment. Unlike C, the bitwise operators bind tighter than comparisons:
+`x & 1 == 0` is `(x & 1) == 0`.
 
 ---
 

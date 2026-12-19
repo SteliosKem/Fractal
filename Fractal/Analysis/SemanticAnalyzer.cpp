@@ -5,6 +5,7 @@
 // static_pointer_cast) and reports errors through m_ok rather than returning
 // bool down a deep call chain.
 
+#include <map>
 #include <set>
 #include "SemanticAnalyzer.h"
 #include "Parser/Nodes.h"
@@ -48,6 +49,9 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<NullPointer*>(e)) return n->position;
     if (auto* n = dynamic_cast<ArrayList*>(e)) return n->position;
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) return n->classToken.position;
+    if (auto* n = dynamic_cast<CompoundValue*>(e)) return exprPosition(n->target);
+    if (auto* n = dynamic_cast<EnumValue*>(e)) return n->position;
+    if (auto* n = dynamic_cast<EnumExtract*>(e)) return n->position;
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
@@ -56,20 +60,59 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return n->bracketToken.position;
     if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return n->position;
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return n->position;
-    if (auto* n = dynamic_cast<CastExpression*>(e)) return exprPosition(n->expr.get());
+    if (auto* n = dynamic_cast<CastExpression*>(e))
+        return n->isExplicit ? n->position : exprPosition(n->expr.get());
     return {};
 }
 
 // Folds the constant expressions allowed as global initializers: integer
-// literals, `&null`, unary minus / bitwise not, and analyzer-inserted casts.
+// and bool literals, `&null`, unary and binary operators on constants (no
+// division by zero), and analyzer-inserted casts.
 static bool evalConstant(Expression* e, int64_t& out) {
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
     if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
-    if (auto* n = dynamic_cast<CastExpression*>(e)) return evalConstant(n->expr.get(), out);
+    if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (!evalConstant(n->expr.get(), out)) return false;
+        if (isBoolType(n->target)) out = out != 0;
+        else if (typeSize(n->target) == Size::DWord && !isPointerType(n->target)) out = (int32_t)out;
+        return true;
+    }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
         if (!evalConstant(n->expression.get(), out)) return false;
         if (n->operatorToken.type == MINUS) { out = -out; return true; }
         if (n->operatorToken.type == TILDE) { out = ~out; return true; }
+        if (n->operatorToken.type == BANG) { out = out == 0; return true; }
+        return false;
+    }
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
+        int64_t a = 0, b = 0;
+        if (n->leftScale != 1 || n->rightScale != 1 || n->resultDivisor != 1) return false; // pointers
+        if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
+        bool wide = typeSize(n->expressionType) == Size::QWord;
+        int bits = wide ? 64 : 32;
+        switch (n->operatorToken.type) {
+        case PLUS: out = (int64_t)((uint64_t)a + (uint64_t)b); break;
+        case MINUS: out = (int64_t)((uint64_t)a - (uint64_t)b); break;
+        case STAR: out = (int64_t)((uint64_t)a * (uint64_t)b); break;
+        case SLASH: if (b == 0) return false; out = a / b; break;
+        case PERCENT: if (b == 0) return false; out = a % b; break;
+        case AMPERSAND: out = a & b; break;
+        case PIPE: out = a | b; break;
+        case CAP: out = a ^ b; break;
+        case LESS_LESS: out = (int64_t)((uint64_t)a << (b & (bits - 1))); break;
+        case GREATER_GREATER: out = a >> (b & (bits - 1)); break;
+        case LESS: out = a < b; break;
+        case LESS_EQUAL: out = a <= b; break;
+        case GREATER: out = a > b; break;
+        case GREATER_EQUAL: out = a >= b; break;
+        case EQUAL_EQUAL: out = a == b; break;
+        case BANG_EQUAL: out = a != b; break;
+        case AND: out = a && b; break;
+        case OR: out = a || b; break;
+        default: return false;
+        }
+        if (!wide) out = (int32_t)out;
+        return true;
     }
     return false;
 }
@@ -110,6 +153,13 @@ static bool evalConstantPieces(Expression* e, const TypePtr& type, int64_t base,
         }
         return true;
     }
+    if (auto* value = dynamic_cast<EnumValue*>(e)) {
+        out.push_back({base, Size::DWord, value->info->values[value->variant].second});
+        if (value->payload)
+            return evalConstantPieces(value->payload.get(), value->info->payloads[value->variant],
+                                      base + value->info->payloadOffset, out);
+        return true;
+    }
     if (isAggregateType(type)) return false; // e.g. another object: not a constant
     int64_t value = 0;
     if (!evalConstant(e, value)) return false;
@@ -140,6 +190,11 @@ static bool containsBreak(Statement* s) {
     }
     if (auto* i = dynamic_cast<IfStatement*>(s))
         return containsBreak(i->ifBody.get()) || containsBreak(i->elseBody.get());
+    if (auto* m = dynamic_cast<MatchStatement*>(s)) {
+        for (auto& arm : m->arms)
+            if (containsBreak(arm.body.get())) return true;
+        return false;
+    }
     return false;
 }
 
@@ -154,6 +209,13 @@ static bool alwaysReturns(Statement* s) {
     }
     if (auto* i = dynamic_cast<IfStatement*>(s))
         return i->elseBody && alwaysReturns(i->ifBody.get()) && alwaysReturns(i->elseBody.get());
+    // A match returns when every value has an arm and every arm returns.
+    if (auto* m = dynamic_cast<MatchStatement*>(s)) {
+        if (!m->exhaustive) return false;
+        for (auto& arm : m->arms)
+            if (!alwaysReturns(arm.body.get())) return false;
+        return true;
+    }
     // `loop` never falls through unless something breaks out of it.
     if (auto* l = dynamic_cast<LoopStatement*>(s)) return !containsBreak(l->loopBody.get());
     return false;
@@ -201,6 +263,15 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
         const Position& written = user->position.sourceFilePath.empty() ? pos : user->position;
         auto cls = m_userDefinedTypes.find(user->name);
         if (cls == m_userDefinedTypes.end()) {
+            if (auto e = m_enums.find(user->name); e != m_enums.end()) {
+                if (e->second->info.hasPayloads)
+                    type = std::make_shared<UserDefinedType>(user->name, &e->second->layout, user->position);
+                else
+                    type = std::make_shared<EnumType>(user->name, &e->second->info);
+                if (SymbolIndex* symbols = index())
+                    symbols->refer(user->position, symbols->find("e:" + user->name));
+                return true;
+            }
             m_errorHandler->reportError({"Unknown type '" + user->name + "'", written});
             return false;
         }
@@ -294,7 +365,12 @@ static std::string signatureOf(const std::string& name, const ParameterList& par
 }
 
 void SemanticAnalyzer::declareTypes(Definition* d) {
+    if (auto* e = dynamic_cast<EnumDefinition*>(d)) {
+        declareEnum(*e);
+        return;
+    }
     if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
+        if (typeNameTaken(c->nameToken, "Class")) return;
         auto previous = m_userDefinedTypes.find(c->className);
         if (previous != m_userDefinedTypes.end()) {
             std::vector<Note> notes;
@@ -406,8 +482,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
             continue;
         }
         if (const StructLayout* inner = structLayout(leafElementType(type))) {
-            ClassDefinition* innerClass = m_userDefinedTypes[inner->name];
-            if (innerClass->layout.state == StructLayout::State::InProgress) {
+            if (inner->state == StructLayout::State::InProgress) {
                 m_errorHandler->reportError(
                     {"Class '" + cls.className + "' cannot contain itself through field '" + name
                          + "'; use a pointer '(" + inner->name + ")' instead",
@@ -415,7 +490,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
                 m_ok = false;
                 continue;
             }
-            computeLayout(*innerClass);
+            ensureLayout(inner->name);
         }
 
         int64_t fieldAlignment = typeAlignment(type);
@@ -438,6 +513,16 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 // Reports `what` 'name' sharing its name with a class. Types and values
 // share one namespace, so `fn Point` next to `class Point` is ambiguous.
 bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& nameToken) {
+    if (auto e = m_enums.find(nameToken.value); e != m_enums.end()) {
+        std::vector<Note> notes;
+        const Position& where = e->second->nameToken.position;
+        if (!where.sourceFilePath.empty())
+            notes.push_back({"Enum '" + nameToken.value + "' is defined here", where});
+        m_errorHandler->reportError({what + " '" + nameToken.value + "' has the same name as an enum",
+                                     nameToken.position, notes});
+        m_ok = false;
+        return true;
+    }
     auto cls = m_userDefinedTypes.find(nameToken.value);
     if (cls == m_userDefinedTypes.end()) return false;
     std::vector<Note> notes;
@@ -501,6 +586,13 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        if (m_declaringExternal && structLayout(param->type) && structLayout(param->type)->enumInfo) {
+            m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
+                                             + f->nameToken.value + "' cannot take an enum with values; C has no such type",
+                                         param->nameToken.position});
+            m_ok = false;
+            return;
+        }
         if (m_declaringExternal && isStructType(param->type) && containsFloat(param->type)) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value
                                              + "' of external function '" + f->nameToken.value
@@ -562,6 +654,7 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     // Reset per-run state so the analyzer is safe to reuse across files.
     m_globalTable.clear();
     m_userDefinedTypes.clear();
+    m_enums.clear();
     m_localStack.clear();
     m_loopStack.clear();
     m_currentFunction = nullptr;
@@ -587,6 +680,10 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
         if (ClassDefinition* cls = asClass(definition.get())) {
             m_ok = true;
             computeLayout(*cls);
+            failed |= !m_ok;
+        } else if (auto* e = dynamic_cast<EnumDefinition*>(definition.get()); e && e->info.hasPayloads) {
+            m_ok = true;
+            computeEnumLayout(*e);
             failed |= !m_ok;
         }
     }
@@ -647,6 +744,10 @@ void SemanticAnalyzer::analyzeDef(DefinitionPtr& d) {
 // -- Expressions: leaves -----------------------------------------------------
 
 void SemanticAnalyzer::visit(IntegerLiteral& node) {
+    if (node.isBoolean) {
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
     // Literals that do not fit in 32 bits are typed i64.
     bool fits32 = node.value >= INT32_MIN && node.value <= INT32_MAX;
     node.expressionType = fundamental(fits32 ? BasicType::I32 : BasicType::I64);
@@ -751,27 +852,61 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     // `and` / `or` test each side for truthiness independently.
     if (op == AND || op == OR) {
         if (!isScalarType(l) || !isScalarType(r)) return fail();
-        node.expressionType = fundamental(BasicType::I32);
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
-    if (isPointerType(l) || isPointerType(r)) {
+    // Enums: values of the same enum compare; nothing else applies to them.
+    if (isEnumType(l) || isEnumType(r)) {
+        if (!isComparison(op) || !sameType(l, r)) return fail();
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
+
+    // Two bools: `== != & | ^` keep them bools. Anything else works on their
+    // values as integers (0 and 1), like C.
+    if (isBoolType(l) && isBoolType(r)
+        && (op == EQUAL_EQUAL || op == BANG_EQUAL || op == AMPERSAND || op == PIPE || op == CAP)) {
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
+    if (isBoolType(l)) cast(&node.left, fundamental(BasicType::I32));
+    if (isBoolType(r)) cast(&node.right, fundamental(BasicType::I32));
+    const TypePtr& lt = node.left->expressionType;
+    const TypePtr& rt = node.right->expressionType;
+
+    if (isPointerType(lt) || isPointerType(rt)) {
         analyzePointerOperation(node);
         return;
     }
 
     // Objects compare field by field with `==` / `!=`.
-    if (isStructType(l) || isStructType(r)) {
-        if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(l, r)) return fail();
-        node.expressionType = fundamental(BasicType::I32);
+    if (isStructType(lt) || isStructType(rt)) {
+        if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(lt, rt)) return fail();
+        if (structLayout(lt)->enumInfo) {
+            m_errorHandler->reportError({"Enums whose variants carry values can't be compared with '"
+                                             + node.operatorToken.value + "'; use match",
+                                         node.operatorToken.position});
+            m_ok = false;
+            return;
+        }
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
     // Everything else operates on numbers only.
-    if (!(bool)isNumType(l) || !(bool)isNumType(r) || !handleTypeConversion(&node.left, &node.right))
-        return fail();
+    if (!(bool)isNumType(lt) || !(bool)isNumType(rt)) return fail();
 
-    node.expressionType = isComparison(op) ? fundamental(BasicType::I32)
+    // A shift has the type of its left side; the count converts to it.
+    if (op == LESS_LESS || op == GREATER_GREATER) {
+        TypePtr type = lt;
+        if (!sameType(rt, type)) cast(&node.right, type);
+        node.expressionType = type;
+        return;
+    }
+
+    if (!handleTypeConversion(&node.left, &node.right)) return fail();
+    node.expressionType = isComparison(op) ? fundamental(BasicType::Bool)
                                            : node.left->expressionType;
 }
 
@@ -794,7 +929,7 @@ void SemanticAnalyzer::analyzePointerOperation(BinaryOperation& node) {
     if (isComparison(op)) {
         if (!lp || !rp || !getCommonPointerType(l, r))
             return fail("Cannot compare '" + l->typeName() + "' with '" + r->typeName() + "'");
-        node.expressionType = fundamental(BasicType::I32);
+        node.expressionType = fundamental(BasicType::Bool);
         return;
     }
 
@@ -827,11 +962,13 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
     analyze(node.expression);
     if (!m_ok) return;
 
+    if (node.operatorToken.type != BANG && isBoolType(node.expression->expressionType))
+        cast(&node.expression, fundamental(BasicType::I32)); // `-b`, `~b`: as an integer
     const TypePtr& t = node.expression->expressionType;
     if (node.operatorToken.type == BANG) {
-        // Logical not: any number or pointer, result is 0 or 1.
+        // Logical not: a bool, number or pointer; the result is a bool.
         if (isScalarType(t)) {
-            node.expressionType = fundamental(BasicType::I32);
+            node.expressionType = fundamental(BasicType::Bool);
             return;
         }
     } else if ((bool)isNumType(t)) {
@@ -924,6 +1061,29 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
 }
 
 void SemanticAnalyzer::visit(Call& node) {
+    // `Color(1)`: a conversion to an enum, which parses like a call.
+    if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
+        if (auto e = m_enums.find(node.funcToken.value); e != m_enums.end()) {
+            if (node.argumentList.size() != 1) {
+                m_errorHandler->reportError({"'" + node.funcToken.value + "(...)' converts one value, got "
+                                                 + std::to_string(node.argumentList.size()),
+                                             node.funcToken.position});
+                m_ok = false;
+                return;
+            }
+            if (SymbolIndex* symbols = index())
+                symbols->refer(node.funcToken.position, symbols->find("e:" + node.funcToken.value));
+            auto cast = std::make_unique<CastExpression>(std::move(node.argumentList[0]->expression),
+                                                         std::make_shared<EnumType>(e->first, &e->second->info));
+            cast->isExplicit = true;
+            cast->position = node.funcToken.position;
+            ExpressionPtr converted = std::move(cast);
+            analyze(converted);
+            if (m_ok) m_replacement = std::move(converted);
+            return;
+        }
+    }
+
     // `f()` inside a method of a class with a method `f`: `this->f()`.
     if (isImplicitMember(node.funcToken) && m_currentClass->findMethod(node.funcToken.value)) {
         replaceWithThisMember(std::make_unique<Call>(node.funcToken, std::move(node.argumentList)),
@@ -1000,6 +1160,16 @@ void SemanticAnalyzer::visit(Assignment& node) {
 
     analyze(node.left);
     if (!m_ok) return;
+    if (dynamic_cast<IntegerLiteral*>(node.left.get())) { // `Color.Red = ...`
+        m_errorHandler->reportError(
+            {"Cannot assign to an enum value", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+    if (node.isCompound()) {
+        analyzeCompoundAssignment(node);
+        return;
+    }
     // `a = [1, 2, 3]`: an array literal assigned to a whole array.
     if (auto* literal = dynamic_cast<ArrayList*>(node.right.get())) {
         if (!isArrayType(node.left->expressionType)) {
@@ -1202,7 +1372,74 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
     node.expressionType = std::make_shared<UserDefinedType>(layout.name, &layout);
 }
 
+// The binary operator of a compound assignment: `+=` -> `+`.
+static TokenType compoundOperator(TokenType t) {
+    switch (t) {
+    case PLUS_EQUAL: return PLUS;
+    case MINUS_EQUAL: return MINUS;
+    case STAR_EQUAL: return STAR;
+    case SLASH_EQUAL: return SLASH;
+    case PERCENT_EQUAL: return PERCENT;
+    case AMPERSAND_EQUAL: return AMPERSAND;
+    case PIPE_EQUAL: return PIPE;
+    case CAP_EQUAL: return CAP;
+    case LESS_LESS_EQUAL: return LESS_LESS;
+    case GREATER_GREATER_EQUAL: return GREATER_GREATER;
+    default: return NO_TYPE;
+    }
+}
+
+// `x op= y` is `x = x op y` with `x` evaluated once: the right side becomes
+// the binary operation on a CompoundValue (x's current value), checked like
+// any other, then converted back to x's type. `node.left` is analyzed.
+void SemanticAnalyzer::analyzeCompoundAssignment(Assignment& node) {
+    if (dynamic_cast<Call*>(node.left.get())) {
+        m_errorHandler->reportError(
+            {"Cannot assign to the result of a method call", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+    if (auto* member = dynamic_cast<MemberAccess*>(node.left.get());
+        member && isArrayType(member->left->expressionType)) {
+        m_errorHandler->reportError(
+            {"An array's size cannot be assigned", node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    const TypePtr target = node.left->expressionType;
+    std::string symbol = node.operatorToken.value.substr(0, node.operatorToken.value.size() - 1);
+    Token op{compoundOperator(node.operatorToken.type), symbol, node.operatorToken.position};
+
+    auto current = std::make_unique<CompoundValue>(node.left.get());
+    current->expressionType = target;
+    ExpressionPtr value = std::make_unique<BinaryOperation>(std::move(current), op, std::move(node.right));
+    analyze(value);
+    if (!m_ok) return;
+    if (!tryCast(&value, target)) {
+        m_errorHandler->reportError({"Cannot use '" + node.operatorToken.value + "' on '"
+                                         + target->typeName() + "': the result is '"
+                                         + value->expressionType->typeName() + "'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    node.right = std::move(value);
+    node.expressionType = target;
+}
+
+void SemanticAnalyzer::visit(CompoundValue& node) {
+    (void)node; // its type was set when it was made
+}
+
 void SemanticAnalyzer::visit(MemberAccess& node) {
+    // `Color.Red`: an enum's value (unless a variable hides the enum's name).
+    if (auto* id = dynamic_cast<Identifier*>(node.left.get());
+        id && findNameLocal(id->idToken) < 0 && !findNameGlobal(id->idToken)) {
+        if (auto e = m_enums.find(id->idToken.value); e != m_enums.end()) {
+            analyzeEnumValue(node, *e->second);
+            return;
+        }
+    }
     if (!isLvalue(node.left.get()) && !dynamic_cast<ObjectLiteral*>(node.left.get())) {
         m_errorHandler->reportError(
             {"Cannot access member of non-lvalues", node.operatorToken.position});
@@ -1256,6 +1493,10 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         return;
     }
 
+    if (layout->enumInfo) { // an enum value: only `.extract(Variant)`
+        analyzeExtract(node, *layout->enumInfo);
+        return;
+    }
     if (dynamic_cast<Call*>(node.right.get())) {
         analyzeMethodCall(node, *layout);
         return;
@@ -1291,10 +1532,31 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
     }
 }
 
+// `type(x)`: an explicit conversion. Allowed:
+//   integer <-> integer (wraps or sign-extends), bool <-> integer (an
+//   integer is true when not 0), pointer -> bool, pointer -> i64 / u64 (its
+//   address), enum <-> integer (an integer to an enum is not checked: it can
+//   make a value outside the enum), and any type to itself.
 void SemanticAnalyzer::visit(CastExpression& node) {
-    // CastExpression is a marker the analyzer inserts itself; nothing to do
-    // beyond ensuring the inner expression is analyzed.
     analyze(node.expr);
+    if (!m_ok || !node.isExplicit) return;
+    const TypePtr from = node.expr->expressionType;
+    const TypePtr& to = node.target;
+    auto integer = [](const TypePtr& t) { return (bool)isNumType(t); };
+    bool allowed = sameType(from, to)
+        || (integer(from) && integer(to))
+        || (isBoolType(to) && (integer(from) || isPointerType(from)))
+        || (isBoolType(from) && integer(to))
+        || (isPointerType(from) && typeSize(to) == Size::QWord && integer(to))
+        || (isEnumType(from) && integer(to))
+        || (integer(from) && isEnumType(to));
+    if (!allowed) {
+        m_errorHandler->reportError({"Cannot convert '" + from->typeName() + "' to '" + to->typeName() + "'",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
+    node.expressionType = to;
 }
 
 void SemanticAnalyzer::visit(DereferenceExpression& node) {
@@ -1367,6 +1629,8 @@ void SemanticAnalyzer::visit(IndexExpression& node) {
         return;
     }
 
+    if (isEnumType(node.index->expressionType)) // `names[Color.Red]`
+        cast(&node.index, fundamental(BasicType::I32));
     if (!(bool)isNumType(node.index->expressionType)) {
         m_errorHandler->reportError({"Array index must be an integer, got '"
                                          + node.index->expressionType->typeName() + "'",
@@ -1414,7 +1678,7 @@ void SemanticAnalyzer::visit(CompoundStatement& node) {
 // Conditions must be numbers or pointers; codegen compares them against 0.
 static bool checkCondition(Expression* condition, ErrorHandler* errorHandler) {
     if (isScalarType(condition->expressionType)) return true;
-    errorHandler->reportError({"Condition must be a number or a pointer, got '"
+    errorHandler->reportError({"Condition must be a bool, a number or a pointer, got '"
                                    + condition->expressionType->typeName() + "'",
                                exprPosition(condition)});
     return false;
@@ -1426,6 +1690,98 @@ void SemanticAnalyzer::visit(IfStatement& node) {
     if (!checkCondition(node.condition.get(), m_errorHandler)) { m_ok = false; return; }
     analyze(node.ifBody);
     if (node.elseBody) analyze(node.elseBody);
+}
+
+// `match subject { values => body ... }`: the subject is an integer, bool
+// or enum; each value is a constant of its type, matched at most once.
+void SemanticAnalyzer::visit(MatchStatement& node) {
+    analyze(node.subject);
+    if (!m_ok) return;
+    const TypePtr type = node.subject->expressionType;
+    // An enum's arms may name its values alone: `Red =>` for `Color.Red =>`.
+    const EnumInfo* info = isEnumType(type) ? std::static_pointer_cast<const EnumType>(type)->info
+                         : structLayout(type) ? structLayout(type)->enumInfo : nullptr;
+    node.onTag = structLayout(type) && info;
+    if (!(bool)isNumType(type) && !isBoolType(type) && !info) {
+        m_errorHandler->reportError({"Can only match integers, bools and enums, got '" + type->typeName() + "'",
+                                     exprPosition(node.subject.get())});
+        m_ok = false;
+        return;
+    }
+
+    std::map<int64_t, Position> seen;
+    bool hasElse = false;
+    for (size_t a = 0; a < node.arms.size(); a++) {
+        MatchArm& arm = node.arms[a];
+        if (arm.isElse) {
+            if (hasElse || a + 1 != node.arms.size()) {
+                m_errorHandler->reportError({hasElse ? "A match can have only one 'else'"
+                                                     : "'else' must be the last arm of a match",
+                                             arm.position});
+                m_ok = false;
+                return;
+            }
+            hasElse = true;
+        }
+        for (auto& value : arm.values) {
+            Position at = exprPosition(value.get());
+            int64_t constant = 0;
+            bool named = false; // a variant's name: no further checks needed
+            if (int64_t variant = info ? variantOf(value.get(), *info) : -1; variant >= 0) {
+                constant = info->values[(size_t)variant].second;
+                named = true;
+            } else if (node.onTag) {
+                m_errorHandler->reportError({"Expected a variant of '" + info->name + "'", at});
+                m_ok = false;
+                return;
+            } else {
+                analyze(value);
+                if (!m_ok) return;
+                bool fits = isEnumType(type) ? sameType(value->expressionType, type)
+                                             : !isEnumType(value->expressionType) && tryCast(&value, type);
+                if (!fits) {
+                    m_errorHandler->reportError({"Expected a value of type '" + type->typeName() + "', got '"
+                                                     + value->expressionType->typeName() + "'",
+                                                 at});
+                    m_ok = false;
+                    return;
+                }
+            }
+            if (!named && !evalConstant(value.get(), constant)) {
+                m_errorHandler->reportError({"Match values must be constants", at});
+                m_ok = false;
+                return;
+            }
+            if (auto first = seen.find(constant); first != seen.end()) {
+                m_errorHandler->reportError({"This value is already matched", at,
+                                             {{"It was first matched here", first->second}}});
+                m_ok = false;
+                return;
+            }
+            seen.emplace(constant, at);
+            arm.constants.push_back(constant);
+        }
+        analyze(arm.body);
+        if (!m_ok) return;
+    }
+
+    // Values left out: every value of an enum, or both bools.
+    node.exhaustive = hasElse;
+    if (!hasElse && info) {
+        std::string missing;
+        size_t count = 0;
+        for (const auto& [name, value] : info->values)
+            if (!seen.count(value)) {
+                missing += (count++ ? ", " : "") + info->name + "." + name;
+            }
+        if (count)
+            m_errorHandler->reportWarning({"This match doesn't handle " + missing
+                                               + "; add arms or an 'else'",
+                                           node.keyword.position});
+        node.exhaustive = count == 0;
+    } else if (!hasElse && isBoolType(type)) {
+        node.exhaustive = seen.count(0) && seen.count(1);
+    }
 }
 
 void SemanticAnalyzer::visit(LoopStatement& node) {
@@ -1825,6 +2181,322 @@ void SemanticAnalyzer::analyzeFieldInitial(ClassDefinition& cls, VariableDefinit
     }
 }
 
+// True (after reporting) if a class or enum already has `name`'s name.
+// `kind` is what is being defined: "Class" or "Enum".
+bool SemanticAnalyzer::typeNameTaken(const Token& name, const std::string& kind) {
+    const Position* first = nullptr;
+    std::string firstKind;
+    if (auto c = m_userDefinedTypes.find(name.value); c != m_userDefinedTypes.end()) {
+        first = &c->second->nameToken.position;
+        firstKind = "Class";
+    } else if (auto e = m_enums.find(name.value); e != m_enums.end()) {
+        first = &e->second->nameToken.position;
+        firstKind = "Enum";
+    }
+    if (!first) return false;
+    std::vector<Note> notes;
+    if (!first->sourceFilePath.empty())
+        notes.push_back({"'" + name.value + "' was first defined here", *first});
+    std::string message = kind == firstKind
+        ? kind + " '" + name.value + "' is already defined"
+        : kind + " '" + name.value + "' has the same name as " + (firstKind == "Class" ? "a class" : "an enum");
+    m_errorHandler->reportError({message, name.position, notes});
+    m_ok = false;
+    return true;
+}
+
+// Pass 1: an enum and its values. A value without `= n` is one more than
+// the previous one (the first is 0); `= n` takes any integer constant.
+void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
+    const std::string& name = node.nameToken.value;
+    if (typeNameTaken(node.nameToken, "Enum")) return;
+    node.info = EnumInfo{};
+    node.info.name = name;
+    node.layout = StructLayout{};
+    node.layout.name = name;
+    for (const auto& member : node.members) node.info.hasPayloads |= member.payload != nullptr;
+    if (node.info.hasPayloads) node.layout.enumInfo = &node.info;
+    m_enums[name] = &node;
+    SymbolDefinition symbol;
+    symbol.kind = "enum";
+    symbol.name = name;
+    symbol.position = node.nameToken.position;
+    record("e:" + name, symbol);
+
+    int64_t next = 0;
+    std::vector<std::pair<std::string, Position>> seen;
+    for (auto& member : node.members) {
+        const std::string& valueName = member.name.value;
+        auto first = std::find_if(seen.begin(), seen.end(),
+                                  [&](const auto& s) { return s.first == valueName; });
+        if (first != seen.end()) {
+            m_errorHandler->reportError({"'" + valueName + "' is already a value of enum '" + name + "'",
+                                         member.name.position,
+                                         {{"'" + valueName + "' was first defined here", first->second}}});
+            m_ok = false;
+            continue;
+        }
+        seen.emplace_back(valueName, member.name.position);
+
+        int64_t value = next;
+        if (member.value) {
+            // Only literals and operators can be constants here; checking
+            // first keeps a name or call from being reported as undefined.
+            int64_t folded = 0;
+            if (!evalConstant(member.value.get(), folded)) {
+                m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                                 + "' must be an integer constant",
+                                             exprPosition(member.value.get())});
+                m_ok = false;
+                continue;
+            }
+            bool saved = m_ok;
+            m_ok = true;
+            analyze(member.value);
+            bool constant = m_ok && (bool)isNumType(member.value->expressionType)
+                         && evalConstant(member.value.get(), value);
+            if (m_ok && !constant)
+                m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                                 + "' must be an integer constant",
+                                             exprPosition(member.value.get())});
+            m_ok = saved && constant;
+            if (!constant) continue;
+        }
+        if (value < INT32_MIN || value > INT32_MAX) {
+            m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                             + "' does not fit in 32 bits",
+                                         member.name.position});
+            m_ok = false;
+            continue;
+        }
+        node.info.values.emplace_back(valueName, value);
+        node.info.payloads.push_back(member.payload); // resolved by computeEnumLayout()
+        next = value + 1;
+
+        SymbolDefinition valueSymbol;
+        valueSymbol.kind = "enumerator";
+        valueSymbol.name = valueName;
+        valueSymbol.type = name;
+        valueSymbol.container = name;
+        valueSymbol.signature = valueName + " = " + std::to_string(value);
+        valueSymbol.position = member.name.position;
+        record("e:" + name + "." + valueName, valueSymbol);
+    }
+}
+
+// `Color.Red` becomes the constant itself (typed Color); see analyze().
+// For an enum whose variants carry values, `Node.Value2(x)` / `Node.Empty`
+// becomes an EnumValue object.
+void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition) {
+    const EnumInfo& info = definition.info;
+    auto* enumName = static_cast<Identifier*>(node.left.get());
+    if (SymbolIndex* symbols = index())
+        symbols->refer(enumName->idToken.position, symbols->find("e:" + info.name));
+    auto* member = dynamic_cast<Identifier*>(node.right.get());
+    auto* call = dynamic_cast<Call*>(node.right.get());
+    if (node.operatorToken.type != DOT || (!member && !call)) {
+        m_errorHandler->reportError({"Write an enum's values as '" + info.name + ".Value'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    const Token& nameToken = member ? member->idToken : call->funcToken;
+    int64_t variant = info.indexOf(nameToken.value);
+    if (variant < 0) {
+        m_errorHandler->reportError({"Enum '" + info.name + "' has no value '" + nameToken.value + "'",
+                                     nameToken.position});
+        m_ok = false;
+        return;
+    }
+    const auto& value = info.values[(size_t)variant];
+    if (SymbolIndex* symbols = index())
+        symbols->refer(nameToken.position, symbols->find("e:" + info.name + "." + value.first));
+    TypePtr payloadType = info.payloads[(size_t)variant];
+    const std::string written = info.name + "." + value.first;
+
+    if (!info.hasPayloads) {
+        if (call) {
+            m_errorHandler->reportError({"'" + written + "' carries no value", nameToken.position});
+            m_ok = false;
+            return;
+        }
+        auto literal = std::make_unique<IntegerLiteral>(value.second, nameToken.position);
+        literal->expressionType = std::make_shared<EnumType>(info.name, &info);
+        typeAt(nameToken.position, literal->expressionType);
+        m_replacement = std::move(literal);
+        return;
+    }
+
+    // An enum whose variants carry values.
+    ExpressionPtr payload;
+    if (payloadType) {
+        if (!call || call->argumentList.size() != 1) {
+            m_errorHandler->reportError({"'" + written + "' carries a value of type '" + payloadType->typeName()
+                                             + "': write " + written + "(value)",
+                                         nameToken.position});
+            m_ok = false;
+            return;
+        }
+        payload = std::move(call->argumentList[0]->expression);
+        Position at = exprPosition(payload.get());
+        if (auto* literal = dynamic_cast<ArrayList*>(payload.get()); literal && isArrayType(payloadType)) {
+            bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+            m_allowArrayLiteral = m_arrayLiteralHasTarget = true;
+            analyze(payload);
+            m_allowArrayLiteral = saved;
+            m_arrayLiteralHasTarget = savedTarget;
+            if (!m_ok || !checkArrayLiteral(*literal, payloadType, written)) { m_ok = false; return; }
+        } else {
+            analyze(payload);
+            if (!m_ok) return;
+            if (!tryCast(&payload, payloadType)) {
+                m_errorHandler->reportError({"'" + written + "' carries a value of type '" + payloadType->typeName()
+                                                 + "', got '" + payload->expressionType->typeName() + "'",
+                                             at.sourceFilePath.empty() ? nameToken.position : at});
+                m_ok = false;
+                return;
+            }
+        }
+    } else if (call) {
+        m_errorHandler->reportError({"'" + written + "' carries no value", nameToken.position});
+        m_ok = false;
+        return;
+    }
+    auto made = std::make_unique<EnumValue>(&info, (size_t)variant, std::move(payload), nameToken.position);
+    made->expressionType = std::make_shared<UserDefinedType>(info.name, &definition.layout);
+    typeAt(nameToken.position, made->expressionType);
+    m_replacement = std::move(made);
+}
+
+// `x.extract(Variant)` on an enum whose variants carry values: the value,
+// typed as the variant's. (Checked at run time to be that variant.)
+void SemanticAnalyzer::analyzeExtract(MemberAccess& node, const EnumInfo& info) {
+    auto* call = dynamic_cast<Call*>(node.right.get());
+    if (!call || call->funcToken.value != "extract" || node.operatorToken.type != DOT) {
+        m_errorHandler->reportError({"Read the value of a '" + info.name + "' with match and '.extract(Variant)'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    if (call->argumentList.size() != 1) {
+        m_errorHandler->reportError({"'extract' takes the variant to read, like .extract("
+                                         + info.values[0].first + ")",
+                                     call->funcToken.position});
+        m_ok = false;
+        return;
+    }
+    Expression* argument = call->argumentList[0]->expression.get();
+    Position at = exprPosition(argument);
+    int64_t variant = variantOf(argument, info);
+    if (variant < 0) {
+        m_errorHandler->reportError({"Expected a variant of '" + info.name + "' to extract", at});
+        m_ok = false;
+        return;
+    }
+    TypePtr payloadType = info.payloads[(size_t)variant];
+    if (!payloadType) {
+        m_errorHandler->reportError({"'" + info.name + "." + info.values[(size_t)variant].first
+                                         + "' carries no value to extract",
+                                     at});
+        m_ok = false;
+        return;
+    }
+    auto extract = std::make_unique<EnumExtract>(std::move(node.left), &info, (size_t)variant,
+                                                 call->funcToken.position);
+    extract->expressionType = payloadType;
+    typeAt(call->funcToken.position, payloadType);
+    m_replacement = std::move(extract);
+}
+
+// A variant written as `Variant` or `Enum.Variant` (as in match arms and
+// extract), or -1. Records the reference for --symbols.
+int64_t SemanticAnalyzer::variantOf(Expression* e, const EnumInfo& info) {
+    const Token* name = nullptr;
+    if (auto* id = dynamic_cast<Identifier*>(e)) {
+        name = &id->idToken;
+    } else if (auto* access = dynamic_cast<MemberAccess*>(e); access && access->operatorToken.type == DOT) {
+        auto* left = dynamic_cast<Identifier*>(access->left.get());
+        auto* right = dynamic_cast<Identifier*>(access->right.get());
+        if (left && right && left->idToken.value == info.name) {
+            if (SymbolIndex* symbols = index())
+                symbols->refer(left->idToken.position, symbols->find("e:" + info.name));
+            name = &right->idToken;
+        }
+    }
+    if (!name) return -1;
+    int64_t variant = info.indexOf(name->value);
+    if (variant >= 0)
+        if (SymbolIndex* symbols = index())
+            symbols->refer(name->position, symbols->find("e:" + info.name + "." + name->value));
+    return variant;
+}
+
+// Lays out an enum whose variants carry values: a 4-byte tag, then room for
+// the largest value (aligned for the strictest). New objects start as the
+// first variant (the tag field's initial value).
+void SemanticAnalyzer::computeEnumLayout(EnumDefinition& node) {
+    StructLayout& layout = node.layout;
+    if (layout.state != StructLayout::State::Pending) return;
+    layout.state = StructLayout::State::InProgress;
+    EnumInfo& info = node.info;
+    int64_t size = 0, alignment = 4;
+    for (size_t i = 0; i < info.values.size(); i++) {
+        if (!info.payloads[i]) continue;
+        const std::string& valueName = info.values[i].first;
+        Position pos;
+        for (auto& member : node.members)
+            if (member.name.value == valueName) pos = member.name.position;
+        TypePtr type = info.payloads[i];
+        if (!validateType(type, pos)) { m_ok = false; continue; }
+        if (isFundamental(type, BasicType::Null) || (isArrayType(type)
+                && std::static_pointer_cast<const ArrayType>(type)->size == 0)) {
+            m_errorHandler->reportError({"'" + info.name + "." + valueName + "' cannot carry a '"
+                                             + type->typeName() + "'",
+                                         pos});
+            m_ok = false;
+            continue;
+        }
+        if (const StructLayout* inner = structLayout(leafElementType(type))) {
+            if (inner->state == StructLayout::State::InProgress) {
+                m_errorHandler->reportError({"Enum '" + info.name + "' cannot contain itself through '"
+                                                 + valueName + "'; carry a pointer '(" + inner->name + ")' instead",
+                                             pos});
+                m_ok = false;
+                continue;
+            }
+            ensureLayout(inner->name);
+        }
+        info.payloads[i] = type;
+        size = std::max(size, typeByteSize(type));
+        alignment = std::max(alignment, typeAlignment(type));
+    }
+    info.payloadOffset = (4 + alignment - 1) / alignment * alignment;
+    layout.alignment = alignment;
+    layout.size = (info.payloadOffset + size + alignment - 1) / alignment * alignment;
+    // A new value is the first variant with its value all zeros: the tag
+    // and the value area are fields with those initial values (they can't
+    // be named in source: `$` isn't allowed in names).
+    layout.fields = {{"$tag", fundamental(BasicType::I32), 0, false, {info.values[0].second}}};
+    int64_t words = (layout.size - info.payloadOffset) / 4;
+    if (words > 0)
+        layout.fields.push_back({"$value", std::make_shared<ArrayType>(fundamental(BasicType::I32), (size_t)words),
+                                 info.payloadOffset, false, std::vector<int64_t>((size_t)words, 0)});
+    layout.state = StructLayout::State::Done;
+}
+
+// Lays out the class or enum called `name`, if it isn't yet.
+void SemanticAnalyzer::ensureLayout(const std::string& name) {
+    if (auto c = m_userDefinedTypes.find(name); c != m_userDefinedTypes.end()) computeLayout(*c->second);
+    else if (auto e = m_enums.find(name); e != m_enums.end()) computeEnumLayout(*e->second);
+}
+
+void SemanticAnalyzer::visit(EnumValue& node) { (void)node; }   // made analyzed
+void SemanticAnalyzer::visit(EnumExtract& node) { (void)node; } // made analyzed
+
+void SemanticAnalyzer::visit(EnumDefinition& node) {
+    (void)node; // declared, with its values, in pass 1
+}
+
 void SemanticAnalyzer::visit(ClassDefinition& node) {
     // The class and its layout were handled in pass 1; here its fields'
     // initial values and its methods' bodies are checked.
@@ -1916,6 +2588,22 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // An enum value converts to an integer (its number), not the reverse.
+    if (isEnumType((*original)->expressionType) && (bool)isNumType(target)) {
+        cast(original, target);
+        return true;
+    }
+    // bool <-> integers, like C: a bool is 0 or 1 as an integer; an integer
+    // or pointer is true when it isn't 0.
+    if (isBoolType((*original)->expressionType) && (bool)isNumType(target)) {
+        cast(original, target);
+        return true;
+    }
+    if (isBoolType(target) && ((bool)isNumType((*original)->expressionType)
+                               || isPointerType((*original)->expressionType))) {
+        cast(original, target);
+        return true;
+    }
     Size x = isNumType((*original)->expressionType);
     if((bool)x) {
         Size y = isNumType(target);

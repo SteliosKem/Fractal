@@ -73,6 +73,19 @@ namespace Fractal {
 		int64_t value;
 		Size size{Size::DWord};
 		Position position;
+		bool isBoolean{ false }; // `true` / `false`
+	};
+
+	// The current value of a compound assignment's target: `x += 1` is
+	// analyzed as `x = <current value of x> + 1`, so the target is evaluated
+	// once. `target` is the assignment's left side (not owned).
+	class CompoundValue : public Expression {
+	public:
+		explicit CompoundValue(Expression* target) : target{ target } {}
+		EXPR_ACCEPT()
+		void print() const override { std::cout << "<current>"; }
+	public:
+		Expression* target;
 	};
 
 	class NullPointer : public Expression {
@@ -168,6 +181,43 @@ namespace Fractal {
 		std::vector<ObjectLiteralField> fields;
 	};
 
+	// `Node.Value2("text")` / `Node.Empty` for an enum whose variants carry
+	// values: an object holding the variant's tag and value. Made by the
+	// SemanticAnalyzer from the `Node.Value2(...)` the parser read.
+	class EnumValue : public Expression {
+	public:
+		EnumValue(const EnumInfo* info, size_t variant, ExpressionPtr payload, const Position& position)
+			: info{ info }, variant{ variant }, payload{ std::move(payload) }, position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << info->name << '.' << info->values[variant].first;
+			if (payload) { std::cout << '('; payload->print(); std::cout << ')'; }
+		}
+	public:
+		const EnumInfo* info;
+		size_t variant;
+		ExpressionPtr payload; // null for a variant without a value
+		Position position;     // the variant's name
+	};
+
+	// `x.extract(Value2)`: the value x carries, checked at run time to be the
+	// Value2 variant. Made by the SemanticAnalyzer.
+	class EnumExtract : public Expression {
+	public:
+		EnumExtract(ExpressionPtr object, const EnumInfo* info, size_t variant, const Position& position)
+			: object{ std::move(object) }, info{ info }, variant{ variant }, position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			object->print();
+			std::cout << ".extract(" << info->values[variant].first << ')';
+		}
+	public:
+		ExpressionPtr object;
+		const EnumInfo* info;
+		size_t variant;
+		Position position; // `extract`
+	};
+
 	class UnaryOperation : public Expression {
 	public:
 		UnaryOperation(const Token& operatorToken, ExpressionPtr expression)
@@ -243,6 +293,9 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+		// `x op= y` (operatorToken is `op=`): after analysis, `right` computes
+		// the new value from a CompoundValue standing for the old one.
+		bool isCompound() const { return operatorToken.type != EQUAL; }
 	};
 
 	class MemberAccess : public Expression {
@@ -300,6 +353,10 @@ namespace Fractal {
 	public:
 		ExpressionPtr expr;
 		TypePtr target;
+		// A cast written in the source, `i32(x)` (the analyzer inserts the
+		// others itself, already checked): where its type name is.
+		bool isExplicit{ false };
+		Position position{};
 	};
 
 	class DereferenceExpression : public Expression {
@@ -400,6 +457,50 @@ namespace Fractal {
 		}
 	public:
 		StatementList statements;
+	};
+
+	// `match subject { 1, 2 => stmt  3 => stmt  else => stmt }`
+	struct MatchArm {
+		std::vector<ExpressionPtr> values; // empty for `else`
+		bool isElse{ false };
+		StatementPtr body;
+		Position position;                 // the arm's first token
+		std::vector<int64_t> constants;    // the values, set by the analyzer
+	};
+
+	class MatchStatement : public Statement {
+	public:
+		MatchStatement(const Token& keyword, ExpressionPtr subject, std::vector<MatchArm> arms)
+			: keyword{ keyword }, subject{ std::move(subject) }, arms{ std::move(arms) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "->  Match ";
+			subject->print();
+			std::cout << " {\n";
+			for (auto& arm : arms) {
+				std::cout << "      ";
+				if (arm.isElse) std::cout << "else";
+				for (size_t i = 0; i < arm.values.size(); i++) {
+					if (i) std::cout << ", ";
+					arm.values[i]->print();
+				}
+				std::cout << " => ";
+				if (arm.body) arm.body->print();
+				std::cout << '\n';
+			}
+			std::cout << "    }\n";
+		}
+	public:
+		Token keyword;
+		ExpressionPtr subject;
+		std::vector<MatchArm> arms;
+		// Every value of the subject's type has an arm (an `else`, every
+		// value of an enum, or both bools). Set by the analyzer.
+		bool exhaustive{ false };
+		// The subject is an enum whose variants carry values: arms compare
+		// its tag. Set by the analyzer.
+		bool onTag{ false };
 	};
 
 	class IfStatement : public Statement {
@@ -594,6 +695,34 @@ namespace Fractal {
 		// For a global object (or array of objects) with an initializer: the
 		// scalars it sets, at byte offsets; everything else is 0.
 		std::vector<ConstantPiece> constantPieces;
+	};
+
+	// `enum Color { Red, Green = 5, Blue }`
+	struct EnumMember {
+		Token name;
+		ExpressionPtr value; // null: one more than the previous value (or 0)
+		TypePtr payload;     // `Name(T)`: the type it carries, or null
+	};
+
+	class EnumDefinition : public Definition {
+	public:
+		EnumDefinition(const Token& nameToken, std::vector<EnumMember> members)
+			: nameToken{ nameToken }, members{ std::move(members) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "=>  Enum '" << nameToken.value << "': {";
+			for (auto& member : members) std::cout << ' ' << member.name.value << ',';
+			std::cout << " }\n";
+		}
+		std::string getName() const override { return nameToken.value; }
+	public:
+		Token nameToken;
+		std::vector<EnumMember> members;
+		// Filled in by the SemanticAnalyzer; enum types point here.
+		EnumInfo info;
+		// For an enum whose variants carry values: its layout as an object.
+		StructLayout layout;
 	};
 
 	enum class ClassDecoration {

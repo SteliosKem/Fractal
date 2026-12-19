@@ -1,0 +1,58 @@
+<define>
+
+// match on enums, integers and bools; several values per arm; else; break
+// inside an arm; casts.
+
+enum Color { Red, Green, Blue }
+
+fn code(c: Color): i32 {
+    match c {
+        Color.Red => return 1;
+        Color.Green, Color.Blue => {
+            return 23;
+        }
+    };
+}
+
+fn classify(n: i64): i32 {
+    match n % 4 {
+        0 => return 100;
+        1, 2 => return 200;
+        else => return 300;
+    }
+}
+
+<!define>
+
+if code(Color.Red) != 1 or code(Color.Blue) != 23 => return 1;
+if classify(8) != 100 or classify(6) != 200 or classify(7) != 300 => return 2;
+
+let total: i32 = 0;
+let i: i32 = 0;
+while i < 10 => {
+    match i {
+        3 => break;
+        1 => ;
+        else => total += i;
+    }
+    i += 1;
+}
+if total != 2 or i != 3 => return 3;
+
+let b = true;
+match b {
+    true => total = 1;
+    false => total = 2;
+};
+match 3 {
+    3 => total += 10;
+}
+if total != 11 => return 4;
+
+// Casts: to integers and bools, and an integer to an enum.
+let big: i64 = 5000000000;
+if i32(big) != 705032704 or i64(i32(-1)) != -1 => return 5;
+if !bool(7) or bool(0) or i32(true) + i32(true) != 2 => return 6;
+if code(Color(2)) != 23 or i32(Color.Blue) != 2 => return 7;
+
+return 42;

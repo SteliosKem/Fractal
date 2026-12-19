@@ -61,6 +61,15 @@ enum TokenType {
   MINUS_EQUAL,
   STAR_EQUAL,
   SLASH_EQUAL,
+  PERCENT_EQUAL,
+  AMPERSAND_EQUAL,
+  PIPE_EQUAL,
+  CAP_EQUAL,
+  LESS_LESS_EQUAL,
+  GREATER_GREATER_EQUAL,
+  // Shifts
+  LESS_LESS,
+  GREATER_GREATER,
 
   ARROW,
   DOUBLE_ARROW,
@@ -229,7 +238,7 @@ inline BasicType getBasicType(const Token &token) {
   case KEY_F64:
     return BasicType::F64;
   case KEY_BOOL:
-    return BasicType::I32;
+    return BasicType::Bool;
   case KEY_STR:
       return BasicType::String;
   case KEY_NULL:

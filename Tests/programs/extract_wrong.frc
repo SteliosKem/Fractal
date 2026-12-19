@@ -1,0 +1,7 @@
+<define>
+enum Node { Number(i32), Text(str) }
+<!define>
+
+// Extracting another variant than the value holds stops the program (102).
+let n = Node.Text("hello");
+return n.extract(Number);

@@ -1529,3 +1529,352 @@ reference to the class, so editors can find and rename them with the rest.
 - **Tests: 313 → 315** (`Tests/test_symbols.cpp`): class names in field,
   pointer, array, parameter, return and local types; the unknown-type
   position.
+
+---
+
+# Booleans, `%`, bitwise operators, shifts, compound assignment
+
+## Booleans
+
+- `bool` is now its own type (it used to be another name for `i32`), with
+  the literals `true` and `false`. Comparisons, `and`, `or`, `!` and
+  object `==` produce `bool` (they used to produce `i32`).
+- Like C, a bool is 0 or 1 as a number: `true + 1` is 2, `(a < b) + w` is
+  an `i64`. Two bools keep `==` `!=` `&` `|` `^` as bools. A number or
+  pointer converts to `bool` wherever one is expected (`let b: bool = n;`
+  means `n != 0`, folded for constants), and bools convert to integers
+  (`return a < b;` in an `i32` function still works). Conditions take a
+  bool, a number or a pointer.
+- A bool is 4 bytes, like `i32`.
+
+## `%`, `&`, `|`, `^`, `<<`, `>>`
+
+- On integers, with the usual widening. `%` has the sign of its left side
+  (C's rule). `>>` is arithmetic (keeps the sign). A shift's result has its
+  left side's type, and the count is converted to it.
+- **Precedence** (highest first): `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`,
+  comparisons, `== !=`, `and`, `or`. Unlike C, the bitwise operators bind
+  tighter than comparisons, so `x & 1 == 0` means `(x & 1) == 0`.
+- **Constants:** global initializers and field initial values can now use
+  every operator on literals (`const FLAGS: i32 = 1 << 4 | 3;`). Division by
+  zero is not a constant. Constant casts to `i32` now wrap like the code
+  would, and casts to `bool` normalize to 0 / 1.
+
+## Compound assignment
+
+`+= -= *= /= %= &= |= ^= <<= >>=`. The target is evaluated once:
+`a[f()] += 1` calls `f` once. Pointers move with `p += n` / `p -= n`. The
+result must fit the target ("Cannot use '-=' on '(i32)': the result is
+'i64'"). `const` targets, `.size` and method-call results can't be assigned.
+
+**How:** the analyzer rewrites `x op= y` as `x = <current> op y`, where
+`<current>` is a new `CompoundValue` node standing for x's current value.
+The right side is then checked by the normal binary-operator rules,
+including pointer scaling and conversions. The IR builder evaluates the
+target once:
+- a variable or a local's stack slot is updated in place;
+- anything else is loaded from its address, combined, and stored back.
+
+The bounds-check pass reads `CompoundValue` as its target, so loops
+counting with `i += 1` still lose their checks.
+
+## Back end
+
+- **New IR operations:** `Mod`, `BitAnd`, `BitOr`, `BitXor`, `ShiftLeft`,
+  `ShiftRight`.
+- `%` uses `idiv` like `/` and takes the remainder from `rdx`.
+- `and`/`or`/`xor` are validated like `add` (32-bit immediates, one memory
+  operand).
+- **Shifts:** a constant count is an immediate. A variable count must be in
+  `cl`, but `rcx` may hold an allocated value, so the shift is done in `r10`
+  while `rcx` is parked in `r11` (both are scratch registers), then
+  restored.
+- **Lexer:** new tokens `|`, `<<`, `>>`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+  `<` and `>` are lexed in one place, covering all four forms of each.
+
+## Tests: 315 → 331
+
+- **Lexer (2):** the new tokens, including `<<<`; `true` and `false`.
+- **Parser (4):** bitwise above comparisons; the full precedence chain;
+  `%` with `*`; `true` and compound-assignment nodes.
+- **Analyzer (5):**
+  - bool results;
+  - bools as numbers and conversions;
+  - types of the bitwise operators and `%`, with errors on pointers and
+    strings;
+  - compound assignment (allowed forms, plus six errors);
+  - constant folding of globals (division by zero isn't a constant).
+- **IR (4):**
+  - a compound assignment to a variable is updated in place;
+  - through an address, the address is computed once;
+  - an integer becomes a bool by comparing it with zero;
+  - loops counting with `i += 1` lose their bounds checks.
+- **End to end (1):** `Tests/programs/operators.frc`, with and without
+  register allocation. It includes a variable shift count with live values
+  in `rcx`, and `popcount` written with `&=` and `>>=`.
+
+All existing tests pass unchanged. Comparisons now produce `bool`, but the
+programs that used them as numbers keep working through the bool-to-integer
+conversion.
+
+---
+
+# Enums
+
+```frc
+enum Color { Red, Green, Blue }                   // 0, 1, 2
+enum Status { Ok = 200, Created, NotFound = 404 } // 200, 201, 404
+
+let c = Color.Green;
+if c == Color.Red => ...
+weights[Color.Blue] = 3;
+```
+
+## Rules
+
+- **Values:** a value without `= n` is one more than the previous one (the
+  first is 0). `= n` is an integer constant, operators on literals
+  included. Values must fit in 32 bits. A trailing comma is allowed.
+- **Access:** values are written `Enum.Value`, which needs a `.`; a
+  variable with the enum's name would hide it, but such a name clash is
+  already an error.
+- **Typing:** each enum is its own type, stored as an `i32`, and works for
+  variables, fields (with initial values), globals, parameters, results and
+  arrays.
+- **Comparisons:** values of the same enum compare with `==` `!=` `<` `>`
+  `<=` `>=`. Arithmetic, conditions, comparing with numbers or with another
+  enum, and assigning to `Enum.Value` are errors.
+- **Conversions:** an enum value converts to an integer where one is
+  expected: assignments, arguments, array indexes. Integers don't convert
+  to enums.
+- **Names:** enums share one namespace with classes, functions and globals.
+  "Enum 'E' is already defined", "Enum 'E' has the same name as a class",
+  "Function 'E' has the same name as an enum", "Class 'E' has the same name
+  as an enum".
+- **Errors in enums:** a duplicate value name (with a note), a value that
+  isn't constant ("The value of 'E.A' must be an integer constant", even
+  for a call), and a value too big for 32 bits. Enums can't be in
+  `<external>`.
+
+## How
+
+- **Types:** `EnumInfo` (name and values) is owned by the new
+  `EnumDefinition` node. `EnumType` points at it and has a new
+  `TypeInfo::Enum`; `sameType` compares names.
+- **Pass 1:** the analyzer declares enums and computes their values
+  (`declareEnum`), before classes' layouts, so fields can have enum types.
+  `validateType` resolves an enum's name in a type to its `EnumType`.
+- **Values:** `Enum.Value` is checked in `visit(MemberAccess)` before the
+  left side is analyzed. It is replaced (via `m_replacement`) by an
+  `IntegerLiteral` typed with the enum, so the rest of the compiler only
+  ever sees a constant: global initializers and field initial values fold
+  it, and the IR builder emits an immediate.
+- **Parser:** `enum` definitions, with error recovery. An error inside an
+  enum skips to its `}` and keeps parsing the section; before, any error
+  would have ended the `<define>` section. Recovery also stops at `enum`.
+- **`--symbols`:** enums (`kind: "enum"`) and their values (`kind:
+  "enumerator"`, `container` the enum, `signature` `"Red = 0"`) are
+  definitions. References are recorded for the enum's name in types and in
+  `Color.Red`, and for the value.
+- **Merged duplicate check:** one check now covers class/enum duplicates
+  (`typeNameTaken`), and `classNameClash` also covers enums.
+
+## Tests: 331 → 341
+
+- **Parser (3):** enums with and without values; three errors in a section
+  that still parses the function after them; enums in `<external>`.
+- **Analyzer (4):**
+  - counting values, including negative and folded ones;
+  - typing and the eight errors;
+  - enums in classes, globals and functions;
+  - definition and name-clash errors.
+- **IR (1):** `Status.Missing` is the constant 404.
+- **Symbols (1):** enum and value definitions, plus references in a type,
+  in `Color.Green` and in a comparison.
+- **End to end (1):** `Tests/programs/enums.frc`, with and without register
+  allocation.
+
+---
+
+# Casts and `match`
+
+## Casts: `type(expr)`
+
+A built-in type's name followed by a value in parentheses converts it:
+`i32(w)`, `i64(n)`, `bool(x)`, and `Color(2)` for enums (it parses as a call;
+the analyzer turns it into a conversion).
+
+| From → to | Meaning |
+|---|---|
+| integer → integer | wraps to fewer bits, sign-extends to more |
+| integer / pointer → `bool` | not zero |
+| `bool` → integer | 0 or 1 |
+| pointer → `i64` / `u64` | its address |
+| enum → integer | the value's number |
+| integer → enum | the value with that number (not checked) |
+| a type → itself | nothing |
+
+Anything else is "Cannot convert 'X' to 'Y'". Explicit casts fold in
+constants (`const A: i32 = i32(5000000000);`). They use the existing
+`CastExpression` node with `isExplicit` set; the IR builder already handled
+every conversion above.
+
+## `match`
+
+```frc
+match expr {
+    1 => stmt;
+    2, 3 => { ... }
+    else => ;
+};
+```
+
+- **Matched value and arms:** the value is an integer, bool or enum. Arm
+  values are constants of its type. Each arm has one or more values, and a
+  value may appear in only one arm. `else` is optional and must be last.
+  An arm's body is any statement, `;` included. The `;` after the closing
+  `}` is optional.
+- **Evaluation:** the value is computed once and compared with the arms in
+  order; the first equal one runs, with no fallthrough. With no match,
+  `else` runs, or nothing. `break` / `continue` in an arm belong to the
+  enclosing loop.
+- **Warnings and returns:** a match on an enum without `else` warns about
+  the values it leaves out. A match covering every value (an `else`, all
+  of an enum's values, or both bools) whose arms all return counts as
+  returning on every path.
+- **Errors:**
+  - "Can only match integers, bools and enums";
+  - a value of the wrong type (another enum, an enum in an integer match);
+  - non-constant values;
+  - a value matched twice (with a note);
+  - `else` not last, or given twice;
+  - an empty match;
+  - an arm without a statement.
+
+**How:**
+- **Parser:** `MatchStatement` / `MatchArm` nodes. While the matched value
+  is parsed, `x {` isn't read as an object literal (inside parentheses and
+  call arguments it still is). Errors inside a match recover at the next
+  arm.
+- **Analyzer:** checks and folds the values, and computes `exhaustive`.
+  `alwaysReturns` and `containsBreak` look into the arms.
+- **IR:** one compare-and-jump per value, then a jump to `else` (or past
+  the match), then each arm's code. A constant matched value goes into a
+  temp first, since x86 has no `cmp imm, imm`.
+- **Bounds-check elimination:** each arm starts from the facts that held
+  before the match. Afterwards, anything any arm assigned is forgotten.
+  Without this, an assignment inside an arm could have left a bounds check
+  wrongly removed; a test covers it.
+
+## Tests: 341 → 354
+
+- **Casts (3):** the parser (and `i32 + 1` needing parentheses); allowed
+  and rejected conversions; constant folding.
+- **Parser (3):** arms, several values, `else`, the trailing `;`; the matched
+  value followed by `{` isn't an object literal; empty match and missing
+  arm statement.
+- **Analyzer (4):** value rules and six errors; the missing-values warning;
+  returning on every path (enum, `else`, bool; not when a value is missing
+  or an arm falls through); `break` in an arm.
+- **IR (2):** one compare per value; an assignment in an arm keeps the
+  bounds check after it.
+- **End to end (1):** `Tests/programs/match.frc`, which covers match on
+  enums, integers, bools and constants, `break` from an arm, and casts.
+  Run with and without register allocation.
+
+---
+
+# Enums whose variants carry values, and bare names in `match`
+
+```frc
+enum Node {
+    Number(i32),
+    Text(str),
+    Empty
+}
+
+let a: Node = Node.Text("Hello");
+match a {
+    Text => puts(a.extract(Text));
+    else => ;
+}
+```
+
+## Rules
+
+- **Declaring:** a variant can carry a value of any sized type, written
+  `Variant(T)`: integers, strings, classes, arrays, pointers, other enums.
+  The enum then holds one variant at a time (a tagged union).
+- **Making one:** `Enum.Variant(value)` (the value converts like an
+  argument, and array literals work), or `Enum.Variant` for a variant
+  without a value. Errors: a missing or extra value, the wrong type, an
+  unknown variant.
+- **Reading:** `x.extract(Variant)` (or `extract(Enum.Variant)`) is the
+  value, typed as the variant's. It is checked at run time: if `x` holds
+  another variant, the program prints `file:line:column:
+  extract(Node.Text) on a value that is another variant` to stderr and
+  exits with 102. Extracting a variant without a value, a non-variant, or
+  reading `x.field` are compile errors.
+- **Matching:** `match` compares the variant. Missing variants are warned
+  about, and exhaustive returning matches count as returning, as for other
+  enums.
+- **As a value:** copied, assigned, passed, returned (with Fractal's object
+  convention), stored in arrays, fields and globals (constant
+  initializers), and pointed to. A new one is the first variant carrying
+  zero.
+- **Not allowed:** `==` / `!=` (use `match`), passing one to a C function,
+  and an enum carrying itself directly (through a class too). Carry a
+  pointer instead: `Cons((Cell))`.
+
+## Bare names in `match` arms
+
+In a `match` on any enum, an arm can name a value without the enum's name:
+`Red =>` is `Color.Red =>`. `Color.Red` still works. This is only for
+match arm values (and `extract`'s argument); elsewhere values need the
+enum's name.
+
+## How
+
+- **Layout:** such an enum is laid out like an object, so all of the
+  object machinery (copies, parameters, results, arrays, fields, pointers)
+  applies. It is a 4-byte tag, then room for the largest value, aligned for
+  the strictest one.
+  - Its type is a `UserDefinedType` whose `StructLayout` has `enumInfo`
+    set.
+  - The layout's only fields are a hidden `$tag`, whose initial value is
+    the first variant, and `$value` (zeros). That makes "first variant,
+    carrying zero" the default everywhere initial values apply.
+  - `computeEnumLayout` runs with class layouts and shares their cycle
+    detection (`ensureLayout`).
+- **New nodes:** `EnumValue` (made from `Node.Text(...)`) and `EnumExtract`
+  (made from `x.extract(V)`), both created by the analyzer through
+  `m_replacement`.
+  - In the IR, an `EnumValue` stores the tag and the value; `let` and
+    `return` build it in place.
+  - An `EnumExtract` loads the tag, compares, calls the generated
+    `__fractal_extract_error` handler (never returns) on a mismatch, and is
+    then the value's place.
+- **Matching:** a match on such an enum (`MatchStatement::onTag`) loads
+  the 4-byte tag and compares it.
+- **Arm names:** `variantOf()` resolves `Variant` / `Enum.Variant` for
+  match arms and `extract`, and records `--symbols` references.
+- **Constants:** global initializers fold `Enum.Variant(constant)` into
+  tag and value pieces.
+
+## Tests: 354 → 364
+
+- **Parser (1):** variants with value types.
+- **Analyzer (4):**
+  - layouts (tag, value offset, size, alignment);
+  - making and reading values, with eight errors;
+  - bare names in match arms (both enum kinds, a wrong variant, a variant
+    matched twice, the missing-variant warning);
+  - definition errors (an enum containing itself directly or through a
+    class, `[T]`, C functions).
+- **IR (2):** a value built in place with the checked extract and its
+  handler; a match compares the 4-byte tag.
+- **Symbols (1):** variant references in a construction, a bare match arm
+  and `extract`; `extract`'s type.
+- **End to end (2):** `Tests/programs/enum_values.frc` covers everything
+  above, including a recursive list summed through pointers, with and
+  without register allocation. `extract_wrong.frc` exits with 102.
