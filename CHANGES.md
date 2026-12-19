@@ -1031,3 +1031,27 @@ multi-file example (compiled and run).
 2. Per-file privacy: `@internal` is parsed but not enforced; it could make a
    definition visible only inside its own file.
 3. Calling a file's code with named or default parameters.
+
+# File names in source line markers
+
+With several files, `; line 12` no longer said which file line 12 is in.
+Markers now name it: `; line 12 lib/math.frc`.
+
+- **Format:** `; line N <file>`, where `<file>` is relative to the project's
+  `SourcePath`, with `/` separators. For `Fractal -f file.frc` it is just the
+  file name. It is everything after the number and one space, so tools that
+  read only `; line N` keep working.
+- **Where:** the IR listing (`-v`), the function-label marker and every
+  marker in the assembly.
+- **How:** each IR function records its file (`IR::Function::file`, from the
+  definition's position; a file's top-level code takes the file it came
+  from). `IRBuilderOptions::sourceRoot` / `CodeGenerator::setSourceRoot`
+  give the folder paths are relative to; Sequence passes the project's
+  `SourcePath`. `SourceLineInstruction` and `FunctionDefInstruction` carry
+  the file, and one helper, `sourceLineMarker` (`Common.h`), formats markers
+  for both the IR and the assembly.
+
+**Tests: 253 → 255** (`Tests/test_lines.cpp`): the existing assembly checks
+now expect the file name; every marker of a single file names that file; a
+three-file project (one in a subfolder) marks each function with its own
+file and lines (`lib/math.frc`, `square.frc`, `app.frc`).

@@ -133,9 +133,11 @@ static bool parseArchitecture(const std::string &arch, Platform &platform) {
 // Runs the compiler pipeline on the program's source files (sources[0] is
 // the main file) and writes <stem>.asm, <stem>.o, and the final native
 // executable into outDir. The stem is the main file's name without
-// extension. Diagnostics go to `errorHandler`; `produced` is set to the
+// extension. Line markers name files relative to `sourceRoot` (empty: by
+// file name). Diagnostics go to `errorHandler`; `produced` is set to the
 // executable's path on success.
 static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
+                            const std::filesystem::path &sourceRoot,
                             const std::filesystem::path &outDir,
                             Platform platform,
                             const BuildOptions &options,
@@ -145,6 +147,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation);
     codeGenerator.setBoundsChecks(options.boundsChecks);
+    codeGenerator.setSourceRoot(sourceRoot);
     IntelCodeEmission emitter{};
     const std::filesystem::path &sourceFile = sources.front();
 
@@ -321,7 +324,7 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
 
         std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
 
-        return compilePipeline(sources, outDir, platform, options, errorHandler, produced);
+        return compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced);
     });
 }
 
@@ -342,7 +345,7 @@ bool buildSingleFile(const std::filesystem::path &sourceFile,
             ? sourceFile.parent_path()
             : outDir;
 
-        return compilePipeline({ sourceFile }, target, platform, options, errorHandler, produced);
+        return compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced);
     });
 }
 

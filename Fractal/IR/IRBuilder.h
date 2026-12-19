@@ -30,6 +30,9 @@ struct IRBuilderOptions {
     // Skip checks that a loop / if condition already proves (see
     // Analysis/BoundsCheckElimination.h).
     bool eliminateRedundantChecks{ true };
+    // Line markers name files relative to this folder (the project's source
+    // folder); empty: by file name only.
+    std::filesystem::path sourceRoot{};
 };
 
 class IRBuilder : public ExpressionVisitor, public StatementVisitor {
@@ -113,6 +116,7 @@ private:
     // Visits a statement with its line as the current line, then restores
     // the enclosing statement's (so a loop's closing jump keeps its line).
     void visitStatement(Statement* statement);
+    std::string displayPath(const std::filesystem::path& path) const;
     IR::Value newTemp(Size size, const std::string& name = "");
     std::string newLabel(const std::string& prefix);
     IR::Value lookupVariable(const std::string& name);

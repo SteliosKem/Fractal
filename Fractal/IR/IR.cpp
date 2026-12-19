@@ -95,7 +95,7 @@ std::string toString(const Program& program) {
         for (const auto& in : f.body) {
             if (in.line && in.line != line) {
                 line = in.line;
-                out += "    ; line " + std::to_string(line) + "\n";
+                out += "    " + sourceLineMarker(line, f.file) + "\n";
             }
             out += (in.op == Op::Label ? "" : "    ") + instructionString(f, in) + "\n";
         }

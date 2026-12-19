@@ -66,6 +66,7 @@ namespace Fractal {
         IRBuilder::Options options;
         options.boundsChecks = m_boundsChecks;
         options.reportWithDprintf = platform != Platform::Win;
+        options.sourceRoot = m_sourceRoot;
         IRBuilder builder(m_errorHandler, options);
         m_ir = builder.build(program);
 
@@ -227,6 +228,7 @@ namespace Fractal {
 
         auto funcInstr = std::make_unique<FunctionDefInstruction>(function.name, InstructionList{});
         funcInstr->line = function.line;
+        funcInstr->file = function.file;
         // The prologue and parameter moves belong to the definition's line
         // (the emitter writes its marker after the label).
         m_lastLine = function.line;
@@ -324,7 +326,7 @@ namespace Fractal {
 
         // A marker wherever the source line changes.
         if (in.line && in.line != m_lastLine) {
-            emit(std::make_unique<SourceLineInstruction>(in.line));
+            emit(std::make_unique<SourceLineInstruction>(in.line, m_function->file));
             m_lastLine = in.line;
         }
 

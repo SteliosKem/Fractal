@@ -12,9 +12,11 @@
 #include "Error/Error.h"
 #include "IR/IR.h"
 #include "Lexer/Lexer.h"
+#include "Parser/CombineFiles.h"
 #include "Parser/Parser.h"
 #include "Utilities.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <sstream>
 #include <vector>
@@ -116,8 +118,8 @@ TEST_CASE("lines: the IR listing marks each change of line") {
 TEST_CASE("lines: the assembly marks each function and each change of line") {
     Compiled c = compile(SOURCE);
     // Each function's own line comes right after its label (the prologue).
-    CHECK(c.assembly.find("_sum:\n    ; line 2\n") != std::string::npos);
-    CHECK(c.assembly.find("_main:\n    ; line 11\n") != std::string::npos);
+    CHECK(c.assembly.find("_sum:\n    ; line 2 fractal_lines_test.frc\n") != std::string::npos);
+    CHECK(c.assembly.find("_main:\n    ; line 11 fractal_lines_test.frc\n") != std::string::npos);
     const std::vector<int> expected{2, 3, 4, 5, 6, 7, 5, 9, 11, 12, 13, 12, 14};
     CHECK(markers(c.assembly) == expected);
 }
@@ -129,4 +131,90 @@ TEST_CASE("lines: generated code (the bounds-check handler) has no markers") {
     size_t next = c.assembly.find("global", handler);
     std::string body = c.assembly.substr(handler, next == std::string::npos ? std::string::npos : next - handler);
     CHECK(body.find("; line") == std::string::npos);
+}
+
+namespace {
+
+// (line, file) of every `; line N file` marker in `text`, in order.
+std::vector<std::pair<int, std::string>> markersWithFiles(const std::string& text) {
+    std::vector<std::pair<int, std::string>> found;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        size_t at = line.find("; line ");
+        if (at == std::string::npos) continue;
+        std::istringstream marker(line.substr(at + 7));
+        int number = 0;
+        std::string file;
+        marker >> number;
+        std::getline(marker >> std::ws, file);
+        found.emplace_back(number, file);
+    }
+    return found;
+}
+
+} // namespace
+
+TEST_CASE("lines: markers name the file (single file: its name)") {
+    Compiled c = compile(SOURCE);
+    for (const auto& text : {c.ir, c.assembly}) {
+        auto found = markersWithFiles(text);
+        CHECK(!found.empty());
+        for (const auto& [line, file] : found) CHECK(file == "fractal_lines_test.frc");
+    }
+}
+
+TEST_CASE("lines: markers name each file relative to the source folder") {
+    namespace fs = std::filesystem;
+    fs::path src = fs::temp_directory_path() / "fractal_lines_project" / "src";
+    std::error_code ec;
+    fs::remove_all(src.parent_path(), ec);
+    fs::create_directories(src / "lib");
+    Fractal::writeFile("let x: i32 = square(3);\n"          // 1
+                       "return triple(x);\n",               // 2
+                       src / "app.frc");
+    Fractal::writeFile("expects(n: i32): i32;\n"            // 1
+                       "return n * n;\n",                   // 2
+                       src / "square.frc");
+    Fractal::writeFile("<define>\n"                         // 1
+                       "fn triple(v: i32): i32 {\n"         // 2
+                       "    return 3 * v;\n"                // 3
+                       "}\n<!define>\n",
+                       src / "lib" / "math.frc");
+
+    Fractal::ErrorHandler eh;
+    std::vector<Fractal::ProgramFile> files;
+    for (const fs::path& path : {src / "app.frc", src / "square.frc", src / "lib" / "math.frc"}) {
+        Fractal::Lexer lexer(&eh);
+        Fractal::Parser parser(&eh);
+        REQUIRE(lexer.analyze(path));
+        REQUIRE(parser.parse(lexer.getTokenList()));
+        files.push_back(std::move(parser.program()));
+        files.back().sourcePath = path;
+    }
+    Fractal::ProgramFile program;
+    REQUIRE(Fractal::combineFiles(files, 0, program, &eh));
+    Fractal::SemanticAnalyzer analyzer(&eh);
+    REQUIRE(analyzer.analyze(&program));
+    Fractal::CodeGenerator generator(&eh);
+    generator.setSourceRoot(src);
+    generator.generate(program, Fractal::Platform::Mac);
+    Fractal::IntelCodeEmission emitter{};
+    std::string assembly = emitter.emit(&generator.instructions(), generator.genObjects(),
+                                        Fractal::Platform::Mac);
+
+    // The function labels' markers: each function's file and first line.
+    CHECK(assembly.find("_triple:\n    ; line 2 lib/math.frc\n") != std::string::npos);
+    CHECK(assembly.find("_square:\n    ; line 1 square.frc\n") != std::string::npos);
+    CHECK(assembly.find("_main:\n    ; line 1 app.frc\n") != std::string::npos);
+
+    // Every marker in the IR names the file of its function.
+    std::string ir = Fractal::IR::toString(generator.ir());
+    const std::vector<std::pair<int, std::string>> expected{
+        {3, "lib/math.frc"}, {2, "square.frc"}, {2, "app.frc"}};
+    std::vector<std::pair<int, std::string>> found = markersWithFiles(ir);
+    for (const auto& marker : expected)
+        CHECK(std::find(found.begin(), found.end(), marker) != found.end());
+    for (const auto& [line, file] : found)
+        CHECK(file == "lib/math.frc" || file == "square.frc" || file == "app.frc");
+    fs::remove_all(src.parent_path(), ec);
 }

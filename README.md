@@ -480,15 +480,15 @@ debugging). The IR:
 
 ```
 fn sum(t0.p:i64, t1.n:i32):
-    ; line 3
+    ; line 3 main.frc
     t2.total:i32 = 0
-    ; line 4
+    ; line 4 main.frc
     t3.i:i32 = 0
-    ; line 5
+    ; line 5 main.frc
 .While1:
     t4:i32 = t3.i < t1.n
     if t4 == 0 goto .EndWhile2
-    ; line 6
+    ; line 6 main.frc
     t5:i64 = sext t3.i
     t6:i64 = t5 * 4
     t7:i64 = t0.p + t6
@@ -504,21 +504,26 @@ byte 8 of a local array; `@name` is a global.
 #### Source line markers
 
 Every IR instruction records the line of the statement it came from. The IR
-listing and the generated assembly show `; line N` wherever the line
+listing and the generated assembly show `; line N file` wherever the line
 changes, so a tool (or a person) can match instructions to source lines:
 
 ```nasm
 _sum:
-    ; line 2          ; the definition: prologue and parameter moves
+    ; line 2 lib/math.frc     ; the definition: prologue and parameter moves
     push rbp
     ...
-    ; line 5
+    ; line 5 lib/math.frc
 .While1:
     cmp rcx, rbx
     jge .EndWhile2
-    ; line 6
+    ; line 6 lib/math.frc
     ...
 ```
+
+The file is the path relative to the project's `SourcePath`, with `/`
+separators (for `Fractal -f file.frc`, just the file name); everything after
+the line number and one space is the path. Each function's code comes from
+one file, so a marker's file only changes between functions.
 
 A statement's line is where it starts. Code a statement emits after its
 body belongs to the statement again: a `while` loop's jump back and an

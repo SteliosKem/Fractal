@@ -181,9 +181,11 @@ namespace Fractal {
         case InstructionType::Push:
             emitPush(instruction);
             return;
-        case InstructionType::SourceLine:
-            writeILine("; line " + std::to_string(static_cast<const SourceLineInstruction*>(instruction)->line));
+        case InstructionType::SourceLine: {
+            const auto* marker = static_cast<const SourceLineInstruction*>(instruction);
+            writeILine(sourceLineMarker(marker->line, marker->file));
             return;
+        }
         default:
             return;
         }
@@ -196,7 +198,7 @@ namespace Fractal {
         writeLine("global " + sym);
         label(sym);
         if (functionDefinition->line)
-            writeILine("; line " + std::to_string(functionDefinition->line));
+            writeILine(sourceLineMarker(functionDefinition->line, functionDefinition->file));
 
         emitFunctionPrologue(functionDefinition->stackAlloc);
 

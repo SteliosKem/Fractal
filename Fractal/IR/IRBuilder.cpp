@@ -66,6 +66,23 @@ void IRBuilder::emit(Instruction instruction) {
     if (m_function) m_function->body.push_back(std::move(instruction));
 }
 
+// How line markers name `path`: relative to the source folder when it is
+// inside it, else by file name. Always with '/' separators.
+std::string IRBuilder::displayPath(const std::filesystem::path& path) const {
+    if (path.empty()) return {};
+    if (!m_options.sourceRoot.empty()) {
+        std::error_code ec;
+        std::filesystem::path root = std::filesystem::weakly_canonical(m_options.sourceRoot, ec);
+        std::filesystem::path full = std::filesystem::weakly_canonical(path, ec);
+        if (!ec) {
+            std::filesystem::path relative = full.lexically_relative(root);
+            if (!relative.empty() && *relative.begin() != "..")
+                return relative.generic_string();
+        }
+    }
+    return path.filename().generic_string();
+}
+
 void IRBuilder::visitStatement(Statement* statement) {
     if (!statement) return;
     const uint32_t outer = m_line;
@@ -156,6 +173,7 @@ void IRBuilder::visit(FunctionDefinition& node) {
     m_function = &m_program.functions.back();
     m_function->name = node.nameToken.value;
     m_function->line = node.line;
+    m_function->file = displayPath(node.nameToken.position.sourceFilePath);
     m_line = node.line;
     m_locals.clear();
     m_arrayParameters.clear();

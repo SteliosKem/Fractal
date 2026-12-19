@@ -168,13 +168,14 @@ namespace Fractal {
 	using InstructionPtr = std::unique_ptr<Instruction>;
 	using InstructionList = std::vector<InstructionPtr>;
 
-	// `; line N`: the following instructions come from source line N.
+	// `; line N file`: the following instructions come from line N of `file`.
 	class SourceLineInstruction : public Instruction {
 	public:
-		explicit SourceLineInstruction(uint32_t line) : line{ line } {}
+		SourceLineInstruction(uint32_t line, std::string file) : line{ line }, file{ std::move(file) } {}
 		INSTR_TYPE(SourceLine)
-		virtual void print() const override { std::cout << "; line " << line; }
+		virtual void print() const override { std::cout << sourceLineMarker(line, file); }
 		uint32_t line;
+		std::string file;
 	};
 
 	class FunctionDefInstruction : public Instruction {
@@ -195,6 +196,7 @@ namespace Fractal {
 		InstructionList instructions;
 		uint64_t stackAlloc{ 0 };
 		uint32_t line{ 0 };   // source line of the definition (0: generated)
+		std::string file;     // its source file, for line markers
 	};
 
 	class MoveInstruction : public Instruction {

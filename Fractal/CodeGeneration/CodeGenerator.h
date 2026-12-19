@@ -49,6 +49,8 @@ public:
     void setRegisterAllocation(bool enabled) { m_registerAllocation = enabled; }
     // Runtime array bounds checks (`Fractal --no-bounds-checks` turns off).
     void setBoundsChecks(bool enabled) { m_boundsChecks = enabled; }
+    // Line markers name files relative to this folder; empty: by file name.
+    void setSourceRoot(const std::filesystem::path& root) { m_sourceRoot = root; }
     // Which temp went to which register, per function (`Fractal -v`).
     const std::string& allocationSummary() const { return m_allocationSummary; }
     const CodeGenObjects genObjects() const {
@@ -140,6 +142,7 @@ private:
 
     bool m_registerAllocation{ true };
     bool m_boundsChecks{ true };
+    std::filesystem::path m_sourceRoot{};
     std::string m_allocationSummary{};
 
     // Per-function lowering state.
