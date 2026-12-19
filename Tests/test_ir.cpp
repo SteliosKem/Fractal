@@ -644,3 +644,14 @@ TEST_CASE("ir: bounds checks are removed for loops counting with +=") {
     REQUIRE(f != nullptr);
     for (const auto &in : f->body) CHECK(!(in.op == Op::Call && in.label == "__fractal_bounds_error"));
 }
+
+TEST_CASE("ir: an enum value is a constant") {
+    auto program = buildIR("enum Status { Ok = 200, Missing = 404 } fn f(): i64 { return Status.Missing; }",
+                           "ir_enum_constant");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool found = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Return && in.a.isConstant() && in.a.constant == 404) found = true;
+    CHECK(found);
+}

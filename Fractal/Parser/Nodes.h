@@ -612,6 +612,31 @@ namespace Fractal {
 		std::vector<ConstantPiece> constantPieces;
 	};
 
+	// `enum Color { Red, Green = 5, Blue }`
+	struct EnumMember {
+		Token name;
+		ExpressionPtr value; // null: one more than the previous value (or 0)
+	};
+
+	class EnumDefinition : public Definition {
+	public:
+		EnumDefinition(const Token& nameToken, std::vector<EnumMember> members)
+			: nameToken{ nameToken }, members{ std::move(members) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "=>  Enum '" << nameToken.value << "': {";
+			for (auto& member : members) std::cout << ' ' << member.name.value << ',';
+			std::cout << " }\n";
+		}
+		std::string getName() const override { return nameToken.value; }
+	public:
+		Token nameToken;
+		std::vector<EnumMember> members;
+		// Filled in by the SemanticAnalyzer; enum types point here.
+		EnumInfo info;
+	};
+
 	enum class ClassDecoration {
 		Public,
 		Private,

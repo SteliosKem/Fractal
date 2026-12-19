@@ -1,0 +1,59 @@
+<define>
+
+// Enums: values counting up and set explicitly, comparisons, enums in
+// classes (with initial values), globals, parameters, results and as array
+// indexes.
+
+enum Color { Red, Green, Blue }
+enum Status { Ok = 200, Created, NotFound = 404, Teapot = 418, }
+enum Bits { A = 1 << 0, B = 1 << 1, Negative = -1 }
+
+class Pixel {
+    public color: Color = Color.Green;
+    public status: Status;
+
+    public isRed(): bool {
+        return color == Color.Red;
+    }
+}
+
+let favourite: Color = Color.Blue;
+let weights: [i32, 3] = [10, 20, 30];
+
+fn next(c: Color): Color {
+    if c == Color.Red => return Color.Green;
+    if c == Color.Green => return Color.Blue;
+    return Color.Red;
+}
+
+<!define>
+
+// An enum value compares only with its own enum; as an integer it is its
+// number.
+let red: i32 = Color.Red;
+let blue: i32 = Color.Blue;
+if red != 0 or blue != 2 => return 1;
+let created: i32 = Status.Created;
+let teapot: i32 = Status.Teapot;
+if created != 201 or teapot != 418 => return 2;
+let b: i32 = Bits.B;
+let negative: i32 = Bits.Negative;
+if b != 2 or negative != -1 => return 3;
+
+let c = Color.Red;
+if next(c) != Color.Green or next(next(next(c))) != c => return 4;
+if !(Color.Red < Color.Blue) => return 5;
+
+let p: Pixel;
+if p.color != Color.Green or p.isRed() => return 6;
+p.color = Color.Red;
+if !p.isRed() => return 7;
+
+if favourite != Color.Blue or weights[Color.Blue] != 30 => return 8;
+let n: i64 = Status.NotFound;
+if n != 404 => return 9;
+
+let q = Pixel { color: next(favourite), status: Status.Created };
+if q.color != Color.Red or q.status != Status.Created => return 10;
+
+return 42;

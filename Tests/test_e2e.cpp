@@ -381,3 +381,9 @@ TEST_CASE("e2e: booleans, %, bitwise operators, shifts and compound assignment")
     CHECK_EQ(compileAndRun("operators"), 42);
     CHECK_EQ(compileAndRun("operators", false), 42);
 }
+
+TEST_CASE("e2e: enums") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("enums"), 42);
+    CHECK_EQ(compileAndRun("enums", false), 42);
+}

@@ -95,6 +95,7 @@ namespace Fractal {
 		DefinitionPtr parseDecoratedDefinition();
 		DefinitionPtr definitionFunction();
 		DefinitionPtr functionAfterKeyword();
+		DefinitionPtr definitionEnum();
 		ExpressionPtr expressionObject(const Token& classToken);
 		DefinitionPtr classMember();
 		DefinitionPtr definitionVariable(bool isGlobal = true);

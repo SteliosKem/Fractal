@@ -308,6 +308,10 @@ void IRBuilder::visit(VariableDefinition& node) {
     }
 }
 
+void IRBuilder::visit(EnumDefinition& node) {
+    (void)node; // enum values are constants in the code that uses them
+}
+
 void IRBuilder::visit(ClassDefinition& node) {
     // Methods are functions named "Class.method" (see the SemanticAnalyzer);
     // fields need no code.

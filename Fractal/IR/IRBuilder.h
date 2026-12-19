@@ -85,6 +85,7 @@ public:
     void visit(FunctionDefinition& node) override;
     void visit(VariableDefinition& node) override;
     void visit(ClassDefinition& node) override;
+    void visit(EnumDefinition& node) override;
     void visit(DecoratedDefinition& node) override;
 
 private:

@@ -1616,3 +1616,80 @@ counting with `i += 1` still lose their checks.
 All existing tests pass unchanged. Comparisons now produce `bool`, but the
 programs that used them as numbers keep working through the bool-to-integer
 conversion.
+
+---
+
+# Enums
+
+```frc
+enum Color { Red, Green, Blue }                   // 0, 1, 2
+enum Status { Ok = 200, Created, NotFound = 404 } // 200, 201, 404
+
+let c = Color.Green;
+if c == Color.Red => ...
+weights[Color.Blue] = 3;
+```
+
+## Rules
+
+- **Values:** a value without `= n` is one more than the previous one (the
+  first is 0). `= n` is an integer constant, operators on literals
+  included. Values must fit in 32 bits. A trailing comma is allowed.
+- **Access:** values are written `Enum.Value`, which needs a `.`; a
+  variable with the enum's name would hide it, but such a name clash is
+  already an error.
+- **Typing:** each enum is its own type, stored as an `i32`, and works for
+  variables, fields (with initial values), globals, parameters, results and
+  arrays.
+- **Comparisons:** values of the same enum compare with `==` `!=` `<` `>`
+  `<=` `>=`. Arithmetic, conditions, comparing with numbers or with another
+  enum, and assigning to `Enum.Value` are errors.
+- **Conversions:** an enum value converts to an integer where one is
+  expected: assignments, arguments, array indexes. Integers don't convert
+  to enums.
+- **Names:** enums share one namespace with classes, functions and globals.
+  "Enum 'E' is already defined", "Enum 'E' has the same name as a class",
+  "Function 'E' has the same name as an enum", "Class 'E' has the same name
+  as an enum".
+- **Errors in enums:** a duplicate value name (with a note), a value that
+  isn't constant ("The value of 'E.A' must be an integer constant", even
+  for a call), and a value too big for 32 bits. Enums can't be in
+  `<external>`.
+
+## How
+
+- **Types:** `EnumInfo` (name and values) is owned by the new
+  `EnumDefinition` node. `EnumType` points at it and has a new
+  `TypeInfo::Enum`; `sameType` compares names.
+- **Pass 1:** the analyzer declares enums and computes their values
+  (`declareEnum`), before classes' layouts, so fields can have enum types.
+  `validateType` resolves an enum's name in a type to its `EnumType`.
+- **Values:** `Enum.Value` is checked in `visit(MemberAccess)` before the
+  left side is analyzed. It is replaced (via `m_replacement`) by an
+  `IntegerLiteral` typed with the enum, so the rest of the compiler only
+  ever sees a constant: global initializers and field initial values fold
+  it, and the IR builder emits an immediate.
+- **Parser:** `enum` definitions, with error recovery. An error inside an
+  enum skips to its `}` and keeps parsing the section; before, any error
+  would have ended the `<define>` section. Recovery also stops at `enum`.
+- **`--symbols`:** enums (`kind: "enum"`) and their values (`kind:
+  "enumerator"`, `container` the enum, `signature` `"Red = 0"`) are
+  definitions. References are recorded for the enum's name in types and in
+  `Color.Red`, and for the value.
+- **Merged duplicate check:** one check now covers class/enum duplicates
+  (`typeNameTaken`), and `classNameClash` also covers enums.
+
+## Tests: 331 → 341
+
+- **Parser (3):** enums with and without values; three errors in a section
+  that still parses the function after them; enums in `<external>`.
+- **Analyzer (4):**
+  - counting values, including negative and folded ones;
+  - typing and the eight errors;
+  - enums in classes, globals and functions;
+  - definition and name-clash errors.
+- **IR (1):** `Status.Missing` is the constant 404.
+- **Symbols (1):** enum and value definitions, plus references in a type,
+  in `Color.Green` and in a comparison.
+- **End to end (1):** `Tests/programs/enums.frc`, with and without register
+  allocation.

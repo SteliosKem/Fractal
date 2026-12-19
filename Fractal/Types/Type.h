@@ -37,6 +37,7 @@ namespace Fractal {
 		Pointer,
 		Array,
 		Function,
+		Enum,
 		Empty,
 	};
 
@@ -177,6 +178,30 @@ namespace Fractal {
 		Position position;
 	};
 
+	// The values of an enum, in order. Owned by the EnumDefinition node and
+	// filled in by the SemanticAnalyzer.
+	struct EnumInfo {
+		std::string name;
+		std::vector<std::pair<std::string, int64_t>> values;
+
+		const std::pair<std::string, int64_t>* find(const std::string& valueName) const {
+			for (const auto& value : values)
+				if (value.first == valueName) return &value;
+			return nullptr;
+		}
+	};
+
+	// A value of an enum: stored like an i32.
+	class EnumType : public Type {
+	public:
+		EnumType(const std::string& name, const EnumInfo* info) : name{ name }, info{ info } {}
+		TypeInfo typeInfo() const override { return TypeInfo::Enum; }
+		std::string typeName() const override { return name; }
+	public:
+		std::string name;
+		const EnumInfo* info;
+	};
+
 	class FunctionType : public Type {
 	public:
 		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) 
@@ -236,6 +261,7 @@ namespace Fractal {
 		switch (a->typeInfo()) {
 			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type;
 			case TypeInfo::UserDefined: return static_pointer_cast<const UserDefinedType>(a)->name == static_pointer_cast<const UserDefinedType>(b)->name;
+			case TypeInfo::Enum: return static_pointer_cast<const EnumType>(a)->name == static_pointer_cast<const EnumType>(b)->name;
 			case TypeInfo::Array: {
 				auto a_ = static_pointer_cast<const ArrayType>(a);
 				auto b_ = static_pointer_cast<const ArrayType>(b);
@@ -279,6 +305,10 @@ namespace Fractal {
 	inline bool isFundamental(TypePtr type, BasicType basic) {
 		return type && type->typeInfo() == TypeInfo::Fundamental
 			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
+	}
+
+	inline bool isEnumType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Enum;
 	}
 
 	inline bool isBoolType(TypePtr type) {

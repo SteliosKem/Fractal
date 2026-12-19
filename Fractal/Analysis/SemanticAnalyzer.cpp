@@ -240,6 +240,12 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
         const Position& written = user->position.sourceFilePath.empty() ? pos : user->position;
         auto cls = m_userDefinedTypes.find(user->name);
         if (cls == m_userDefinedTypes.end()) {
+            if (auto e = m_enums.find(user->name); e != m_enums.end()) {
+                type = std::make_shared<EnumType>(user->name, &e->second->info);
+                if (SymbolIndex* symbols = index())
+                    symbols->refer(user->position, symbols->find("e:" + user->name));
+                return true;
+            }
             m_errorHandler->reportError({"Unknown type '" + user->name + "'", written});
             return false;
         }
@@ -333,7 +339,12 @@ static std::string signatureOf(const std::string& name, const ParameterList& par
 }
 
 void SemanticAnalyzer::declareTypes(Definition* d) {
+    if (auto* e = dynamic_cast<EnumDefinition*>(d)) {
+        declareEnum(*e);
+        return;
+    }
     if (auto* c = dynamic_cast<ClassDefinition*>(d)) {
+        if (typeNameTaken(c->nameToken, "Class")) return;
         auto previous = m_userDefinedTypes.find(c->className);
         if (previous != m_userDefinedTypes.end()) {
             std::vector<Note> notes;
@@ -477,6 +488,16 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 // Reports `what` 'name' sharing its name with a class. Types and values
 // share one namespace, so `fn Point` next to `class Point` is ambiguous.
 bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& nameToken) {
+    if (auto e = m_enums.find(nameToken.value); e != m_enums.end()) {
+        std::vector<Note> notes;
+        const Position& where = e->second->nameToken.position;
+        if (!where.sourceFilePath.empty())
+            notes.push_back({"Enum '" + nameToken.value + "' is defined here", where});
+        m_errorHandler->reportError({what + " '" + nameToken.value + "' has the same name as an enum",
+                                     nameToken.position, notes});
+        m_ok = false;
+        return true;
+    }
     auto cls = m_userDefinedTypes.find(nameToken.value);
     if (cls == m_userDefinedTypes.end()) return false;
     std::vector<Note> notes;
@@ -601,6 +622,7 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     // Reset per-run state so the analyzer is safe to reuse across files.
     m_globalTable.clear();
     m_userDefinedTypes.clear();
+    m_enums.clear();
     m_localStack.clear();
     m_loopStack.clear();
     m_currentFunction = nullptr;
@@ -794,6 +816,13 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     // `and` / `or` test each side for truthiness independently.
     if (op == AND || op == OR) {
         if (!isScalarType(l) || !isScalarType(r)) return fail();
+        node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
+
+    // Enums: values of the same enum compare; nothing else applies to them.
+    if (isEnumType(l) || isEnumType(r)) {
+        if (!isComparison(op) || !sameType(l, r)) return fail();
         node.expressionType = fundamental(BasicType::Bool);
         return;
     }
@@ -1065,6 +1094,12 @@ void SemanticAnalyzer::visit(Assignment& node) {
 
     analyze(node.left);
     if (!m_ok) return;
+    if (dynamic_cast<IntegerLiteral*>(node.left.get())) { // `Color.Red = ...`
+        m_errorHandler->reportError(
+            {"Cannot assign to an enum value", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
     if (node.isCompound()) {
         analyzeCompoundAssignment(node);
         return;
@@ -1331,6 +1366,14 @@ void SemanticAnalyzer::visit(CompoundValue& node) {
 }
 
 void SemanticAnalyzer::visit(MemberAccess& node) {
+    // `Color.Red`: an enum's value (unless a variable hides the enum's name).
+    if (auto* id = dynamic_cast<Identifier*>(node.left.get());
+        id && findNameLocal(id->idToken) < 0 && !findNameGlobal(id->idToken)) {
+        if (auto e = m_enums.find(id->idToken.value); e != m_enums.end()) {
+            analyzeEnumValue(node, *e->second);
+            return;
+        }
+    }
     if (!isLvalue(node.left.get()) && !dynamic_cast<ObjectLiteral*>(node.left.get())) {
         m_errorHandler->reportError(
             {"Cannot access member of non-lvalues", node.operatorToken.position});
@@ -1495,6 +1538,8 @@ void SemanticAnalyzer::visit(IndexExpression& node) {
         return;
     }
 
+    if (isEnumType(node.index->expressionType)) // `names[Color.Red]`
+        cast(&node.index, fundamental(BasicType::I32));
     if (!(bool)isNumType(node.index->expressionType)) {
         m_errorHandler->reportError({"Array index must be an integer, got '"
                                          + node.index->expressionType->typeName() + "'",
@@ -1953,6 +1998,136 @@ void SemanticAnalyzer::analyzeFieldInitial(ClassDefinition& cls, VariableDefinit
     }
 }
 
+// True (after reporting) if a class or enum already has `name`'s name.
+// `kind` is what is being defined: "Class" or "Enum".
+bool SemanticAnalyzer::typeNameTaken(const Token& name, const std::string& kind) {
+    const Position* first = nullptr;
+    std::string firstKind;
+    if (auto c = m_userDefinedTypes.find(name.value); c != m_userDefinedTypes.end()) {
+        first = &c->second->nameToken.position;
+        firstKind = "Class";
+    } else if (auto e = m_enums.find(name.value); e != m_enums.end()) {
+        first = &e->second->nameToken.position;
+        firstKind = "Enum";
+    }
+    if (!first) return false;
+    std::vector<Note> notes;
+    if (!first->sourceFilePath.empty())
+        notes.push_back({"'" + name.value + "' was first defined here", *first});
+    std::string message = kind == firstKind
+        ? kind + " '" + name.value + "' is already defined"
+        : kind + " '" + name.value + "' has the same name as " + (firstKind == "Class" ? "a class" : "an enum");
+    m_errorHandler->reportError({message, name.position, notes});
+    m_ok = false;
+    return true;
+}
+
+// Pass 1: an enum and its values. A value without `= n` is one more than
+// the previous one (the first is 0); `= n` takes any integer constant.
+void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
+    const std::string& name = node.nameToken.value;
+    if (typeNameTaken(node.nameToken, "Enum")) return;
+    node.info = EnumInfo{};
+    node.info.name = name;
+    m_enums[name] = &node;
+    SymbolDefinition symbol;
+    symbol.kind = "enum";
+    symbol.name = name;
+    symbol.position = node.nameToken.position;
+    record("e:" + name, symbol);
+
+    int64_t next = 0;
+    std::vector<std::pair<std::string, Position>> seen;
+    for (auto& member : node.members) {
+        const std::string& valueName = member.name.value;
+        auto first = std::find_if(seen.begin(), seen.end(),
+                                  [&](const auto& s) { return s.first == valueName; });
+        if (first != seen.end()) {
+            m_errorHandler->reportError({"'" + valueName + "' is already a value of enum '" + name + "'",
+                                         member.name.position,
+                                         {{"'" + valueName + "' was first defined here", first->second}}});
+            m_ok = false;
+            continue;
+        }
+        seen.emplace_back(valueName, member.name.position);
+
+        int64_t value = next;
+        if (member.value) {
+            // Only literals and operators can be constants here; checking
+            // first keeps a name or call from being reported as undefined.
+            int64_t folded = 0;
+            if (!evalConstant(member.value.get(), folded)) {
+                m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                                 + "' must be an integer constant",
+                                             exprPosition(member.value.get())});
+                m_ok = false;
+                continue;
+            }
+            bool saved = m_ok;
+            m_ok = true;
+            analyze(member.value);
+            bool constant = m_ok && (bool)isNumType(member.value->expressionType)
+                         && evalConstant(member.value.get(), value);
+            if (m_ok && !constant)
+                m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                                 + "' must be an integer constant",
+                                             exprPosition(member.value.get())});
+            m_ok = saved && constant;
+            if (!constant) continue;
+        }
+        if (value < INT32_MIN || value > INT32_MAX) {
+            m_errorHandler->reportError({"The value of '" + name + "." + valueName
+                                             + "' does not fit in 32 bits",
+                                         member.name.position});
+            m_ok = false;
+            continue;
+        }
+        node.info.values.emplace_back(valueName, value);
+        next = value + 1;
+
+        SymbolDefinition valueSymbol;
+        valueSymbol.kind = "enumerator";
+        valueSymbol.name = valueName;
+        valueSymbol.type = name;
+        valueSymbol.container = name;
+        valueSymbol.signature = valueName + " = " + std::to_string(value);
+        valueSymbol.position = member.name.position;
+        record("e:" + name + "." + valueName, valueSymbol);
+    }
+}
+
+// `Color.Red` becomes the constant itself (typed Color); see analyze().
+void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition) {
+    const EnumInfo& info = definition.info;
+    auto* enumName = static_cast<Identifier*>(node.left.get());
+    if (SymbolIndex* symbols = index())
+        symbols->refer(enumName->idToken.position, symbols->find("e:" + info.name));
+    auto* member = dynamic_cast<Identifier*>(node.right.get());
+    if (node.operatorToken.type != DOT || !member) {
+        m_errorHandler->reportError({"Write an enum's values as '" + info.name + ".Value'",
+                                     node.operatorToken.position});
+        m_ok = false;
+        return;
+    }
+    const auto* value = info.find(member->idToken.value);
+    if (!value) {
+        m_errorHandler->reportError({"Enum '" + info.name + "' has no value '" + member->idToken.value + "'",
+                                     member->idToken.position});
+        m_ok = false;
+        return;
+    }
+    if (SymbolIndex* symbols = index())
+        symbols->refer(member->idToken.position, symbols->find("e:" + info.name + "." + value->first));
+    auto literal = std::make_unique<IntegerLiteral>(value->second, member->idToken.position);
+    literal->expressionType = std::make_shared<EnumType>(info.name, &info);
+    typeAt(member->idToken.position, literal->expressionType);
+    m_replacement = std::move(literal);
+}
+
+void SemanticAnalyzer::visit(EnumDefinition& node) {
+    (void)node; // declared, with its values, in pass 1
+}
+
 void SemanticAnalyzer::visit(ClassDefinition& node) {
     // The class and its layout were handled in pass 1; here its fields'
     // initial values and its methods' bodies are checked.
@@ -2044,6 +2219,11 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // An enum value converts to an integer (its number), not the reverse.
+    if (isEnumType((*original)->expressionType) && (bool)isNumType(target)) {
+        cast(original, target);
+        return true;
+    }
     // bool <-> integers, like C: a bool is 0 or 1 as an integer; an integer
     // or pointer is true when it isn't 0.
     if (isBoolType((*original)->expressionType) && (bool)isNumType(target)) {

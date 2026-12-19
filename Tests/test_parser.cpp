@@ -429,3 +429,39 @@ TEST_CASE("parser: true, false and compound assignment") {
     CHECK(assign->isCompound());
     CHECK_EQ((int)assign->operatorToken.type, (int)Fractal::LESS_LESS_EQUAL);
 }
+
+// -- Enums ----------------------------------------------------------------------
+
+TEST_CASE("parser: enums with and without values") {
+    auto r = parse("<define> enum Color { Red, Green = 5, Blue, } enum One { A } <!define>", "enum_parse");
+    REQUIRE(r.ok);
+    REQUIRE(r.program.definitions.size() == 2);
+    auto *color = dynamic_cast<Fractal::EnumDefinition *>(r.program.definitions[0].get());
+    REQUIRE(color != nullptr);
+    CHECK(color->nameToken.value == "Color");
+    REQUIRE(color->members.size() == 3);
+    CHECK(color->members[0].value == nullptr);
+    CHECK(color->members[1].value != nullptr);
+    CHECK(color->members[2].name.value == "Blue");
+}
+
+TEST_CASE("parser: enum errors don't end the definitions") {
+    auto r = parse("<define>\nenum E { A B, C }\nenum F { }\nenum G { 3 }\nfn f(): i32 { return 1; }\n<!define>",
+                   "enum_errors");
+    CHECK(!r.ok);
+    REQUIRE(r.errorCount == 3);
+    CHECK(r.errors[0].message == "Expected ',' or '}' after enum value 'A', found 'B'");
+    CHECK(r.errors[1].message == "Enum 'F' needs at least one value");
+    CHECK(r.errors[2].message == "Expected an enum value name, found '3'");
+    // The function after the enums was still read.
+    bool sawFunction = false;
+    for (auto &definition : r.program.definitions)
+        if (dynamic_cast<Fractal::FunctionDefinition *>(definition.get())) sawFunction = true;
+    CHECK(sawFunction);
+}
+
+TEST_CASE("parser: enums can't be external") {
+    auto r = parse("<external> enum E { A } <!external>", "enum_external");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("Enums cannot be external") != std::string::npos);
+}

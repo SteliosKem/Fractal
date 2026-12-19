@@ -180,7 +180,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -349,6 +349,7 @@ let n: i32 = square(7);     // 49
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
 | `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
 | user-defined  | classes                          | fields and methods (locals, globals, arrays of objects, pointers) |
+| user-defined  | enums                            | full; stored as `i32` |
 
 ### Definitions
 
@@ -371,6 +372,9 @@ class Point {
     public  len(): i32 { return x + y; }       // x is this->x
 }
 
+// Enums
+enum Color { Red, Green, Blue }     // 0, 1, 2
+
 // Decorators
 @external                   // links against a symbol provided elsewhere (libc, etc.)
 fn printf(fmt: str, value: i32): i32;
@@ -378,6 +382,32 @@ fn printf(fmt: str, value: i32): i32;
 @internal                   // marks a definition as module-private
 fn helper(): i32 { return 0; }
 ```
+
+### Enums
+
+```frc
+enum Color { Red, Green, Blue }                   // 0, 1, 2
+enum Status { Ok = 200, Created, NotFound = 404 } // 200, 201, 404
+
+let c = Color.Green;
+if c == Color.Red => ...
+let n: i32 = Status.NotFound;                     // 404
+weights[Color.Blue] = 3;
+```
+
+- A value without `= n` is one more than the previous one (the first is
+  0). `= n` takes an integer constant (operators on literals are fine:
+  `A = 1 << 3`); values must fit in 32 bits. A trailing comma is allowed.
+- Values are written `Enum.Value`. Each enum is its own type: variables,
+  fields (with initial values), parameters, results and array elements can
+  have it.
+- Values of the same enum compare with `==` `!=` `<` `>` `<=` `>=`. Nothing
+  else applies to them, and they don't compare with numbers or other enums.
+- An enum value converts to an integer where one is expected (`let n: i32 =
+  c;`, an argument, an array index), but an integer doesn't convert to an
+  enum. Enums can't be conditions; write `c == Color.Red`.
+- Enums are defined inside `<define>`, are visible in every file, and share
+  their names with classes, functions and globals (a clash is an error).
 
 ### Classes
 

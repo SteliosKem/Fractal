@@ -80,7 +80,7 @@ void Parser::synchronize() {
     while (!match(SPECIAL_EOF)) {
         if (match(SEMICOLON)) { advance(); break; }
         if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
-            || match(CLASS) || match(RETURN) || match(IF) || match(WHILE)
+            || match(CLASS) || match(ENUM) || match(RETURN) || match(IF) || match(WHILE)
             || match(LOOP) || match(AT) || match(EXPECTS))
             break;
         // `<define>` / `<external>` and their `<!...>` ends delimit sections.
@@ -602,6 +602,11 @@ DefinitionPtr Parser::markExternal(DefinitionPtr definition) {
                           + "' inside <define>",
                       previous().position });
         return nullptr;
+    } else if (auto* e = dynamic_cast<EnumDefinition*>(inner)) {
+        reportError({ "Enums cannot be external; define enum '" + e->nameToken.value
+                          + "' inside <define>",
+                      e->nameToken.position });
+        return nullptr;
     }
     if (inner != definition.get()) return definition;  // already @external
     return std::make_unique<DecoratedDefinition>(Decorator::External, std::move(definition));
@@ -648,6 +653,7 @@ DefinitionPtr Parser::parseDefinitionAt() {
         case LET:
         case CONST:    return definitionVariable(true);
         case CLASS:    return definitionClass();
+        case ENUM:     return definitionEnum();
         default:       return nullptr;
     }
 }
@@ -770,6 +776,52 @@ DefinitionPtr Parser::definitionVariable(bool isGlobal) {
 
     return std::make_unique<VariableDefinition>(
         *nameToken, variableType, std::move(initializer), isConst, isGlobal);
+}
+
+// enum Name { A, B = 5, C }   (a trailing comma is allowed)
+DefinitionPtr Parser::definitionEnum() {
+    advance(); // 'enum'
+    Token nameToken = currentToken();
+    consume(IDENTIFIER, "Expected an enum name");
+    consume(LEFT_BRACE, "Expected '{' after enum name");
+    std::vector<EnumMember> members;
+    // After an error, skip to the enum's `}` and keep what was read, so the
+    // rest of the section still parses.
+    auto skipToEnd = [&]() {
+        bool external;
+        while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atSectionEnd() && !atSectionStart(external))
+            advance();
+    };
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
+        Token name = currentToken();
+        if (!match(IDENTIFIER)) {
+            reportError({ "Expected an enum value name, found " + describe(currentToken()),
+                          currentToken().position });
+            skipToEnd();
+            break;
+        }
+        advance();
+        ExpressionPtr value = nullptr;
+        if (match(EQUAL)) {
+            advance();
+            value = parseExpression();
+        }
+        members.push_back({name, std::move(value)});
+        if (match(COMMA)) advance();
+        else if (!match(RIGHT_BRACE)) {
+            reportError({ "Expected ',' or '}' after enum value '" + name.value + "', found "
+                              + describe(currentToken()),
+                          currentToken().position });
+            skipToEnd();
+            break;
+        }
+    }
+    if (match(RIGHT_BRACE)) advance();
+    else reportError({ "Expected '}' to close enum '" + nameToken.value + "'", currentToken().position });
+    if (members.empty() && !m_panicMode)
+        reportError({ "Enum '" + nameToken.value + "' needs at least one value", nameToken.position });
+    m_panicMode = false; // the enum's own `}` was the recovery point
+    return std::make_unique<EnumDefinition>(nameToken, std::move(members));
 }
 
 DefinitionPtr Parser::definitionClass() {

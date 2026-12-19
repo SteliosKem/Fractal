@@ -1096,3 +1096,62 @@ TEST_CASE("analyzer: global constants fold operators") {
     CHECK(firstError(*analyze("<define>\nconst Z: i32 = 1 / 0;\n<!define>\nreturn 0;", "fold_div_zero"))
           .find("must be initialized with an integer constant") != std::string::npos);
 }
+
+// -- Enums ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: enum values count up from 0 or from the last given value") {
+    auto r = analyze("<define>\nenum S { A, B, C = 10, D, E = -1 << 3, F }\n<!define>\nreturn 0;", "enum_values");
+    REQUIRE(r->analyzeOk);
+    const Fractal::EnumDefinition *e = nullptr;
+    for (const auto &definition : r->program.definitions)
+        if (auto *d = dynamic_cast<Fractal::EnumDefinition *>(definition.get())) e = d;
+    REQUIRE(e != nullptr);
+    const std::vector<std::pair<std::string, int64_t>> expected{
+        {"A", 0}, {"B", 1}, {"C", 10}, {"D", 11}, {"E", -8}, {"F", -7}};
+    CHECK(e->info.values == expected);
+}
+
+TEST_CASE("analyzer: enum values are typed by their enum") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { Small }\n<!define>\n";
+    CHECK(analyze(pre + "let c = Color.Red; let d: Color = c; let ok: bool = c != Color.Green and c < d;"
+                        " let n: i64 = c; let a: [i32, 2]; a[Color.Green] = 1; return c;", "enum_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "return Color.Purple;", "enum_missing")) == "Enum 'Color' has no value 'Purple'");
+    CHECK(firstError(*analyze(pre + "let c = Color.Red; return c + 1;", "enum_plus"))
+          == "Cannot use '+' between 'Color' and 'i32'");
+    CHECK(firstError(*analyze(pre + "return Color.Red == Size.Small;", "enum_other"))
+          == "Cannot use '==' between 'Color' and 'Size'");
+    CHECK(firstError(*analyze(pre + "let c: Color = 1; return 0;", "enum_from_int"))
+          == "Cannot initialize 'c' of type 'Color' with a value of type 'i32'");
+    CHECK(firstError(*analyze(pre + "Color.Red = 1; return 0;", "enum_assign")) == "Cannot assign to an enum value");
+    CHECK(firstError(*analyze(pre + "let c = Color->Red; return 0;", "enum_arrow"))
+          == "Write an enum's values as 'Color.Value'");
+    CHECK(firstError(*analyze(pre + "if Color.Red => return 1; return 0;", "enum_condition"))
+          .find("got 'Color'") != std::string::npos);
+}
+
+TEST_CASE("analyzer: enums in classes, globals and functions") {
+    auto r = analyze("<define>\nenum Mode { Off, On }\nclass Lamp { public mode: Mode = Mode.On;"
+                     " public on(): bool { return mode == Mode.On; } }\nlet g: Mode = Mode.On;\n"
+                     "fn flip(m: Mode): Mode { if m == Mode.On => return Mode.Off; return Mode.On; }\n<!define>\n"
+                     "let l = Lamp { mode: flip(g) }; return l.on();", "enum_uses");
+    REQUIRE(r->analyzeOk);
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            CHECK_EQ(v->constantValue, (int64_t)1);
+}
+
+TEST_CASE("analyzer: enum definition errors") {
+    CHECK(firstError(*analyze("<define>\nenum E { A, A }\n<!define>\nreturn 0;", "enum_dup_value"))
+          == "'A' is already a value of enum 'E'");
+    CHECK(firstError(*analyze("<define>\nenum E { A = 3000000000 }\n<!define>\nreturn 0;", "enum_too_big"))
+          == "The value of 'E.A' does not fit in 32 bits");
+    CHECK(firstError(*analyze("<define>\nfn f(): i32 { return 1; }\nenum E { A = f() }\n<!define>\nreturn 0;",
+                              "enum_not_constant"))
+          == "The value of 'E.A' must be an integer constant");
+    CHECK(firstError(*analyze("<define>\nenum E { A }\nenum E { B }\n<!define>\nreturn 0;", "enum_twice"))
+          == "Enum 'E' is already defined");
+    CHECK(firstError(*analyze("<define>\nclass E { }\nenum E { B }\n<!define>\nreturn 0;", "enum_class"))
+          == "Enum 'E' has the same name as a class");
+    CHECK(firstError(*analyze("<define>\nenum E { B }\nfn E() { }\n<!define>\nreturn 0;", "enum_function"))
+          == "Function 'E' has the same name as an enum");
+}
