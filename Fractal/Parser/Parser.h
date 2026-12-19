@@ -28,12 +28,22 @@ namespace Fractal {
 		// Updates the index and current token
 		void advance();
 		const Token& peek(uint32_t depth = 1) const;
+		// The token before the current one (the last token consumed).
+		const Token& previous() const;
+		// True at a `<!define>` or `<!external>` marker.
+		bool atSectionEnd() const;
+		// True at `<define>` / `<external>`; sets `external` to which.
+		bool atSectionStart(bool& external) const;
 
 		// Return if current token is of the given type
 		bool match(TokenType type);
 
 		// If current token matches the given type, advance, else throw error
 		void consume(TokenType type, const std::string& errorMessage);
+
+		// -- Error recovery --
+		void reportError(const Error& error);
+		void synchronize();
 
 		// Is able to return basic types, pointers, arrays etc
 		TypePtr parseType();
@@ -53,13 +63,15 @@ namespace Fractal {
 		ExpressionPtr expressionGroup(const Token& token);
 		ExpressionPtr expressionIdentifier(const Token& token);
 		ExpressionPtr expressionCall(const Token& token);
-		ExpressionPtr expressionDereference();
-		ExpressionPtr expressionAddressOf();
-		ExpressionPtr expressionArray();
+		ExpressionPtr expressionDereference(const Token& token);
+		ExpressionPtr expressionAddressOf(const Token& token);
+		bool parseInteger(const Token& token, int64_t& out);
+		ExpressionPtr expressionArray(const Token& token);
 
 		// -- STATEMENTS --
 
 		StatementPtr parseStatement();
+		StatementPtr parseStatementAt();
 		StatementPtr statementNull();
 		StatementPtr statementReturn();
 		StatementPtr statementExpression();
@@ -72,10 +84,19 @@ namespace Fractal {
 
 		// -- DEFINITIONS --
 
-		void handleDefinitions();
+		// A `<define>` or `<external>` section; every definition in an
+		// `<external>` one is a declaration marked @external.
+		void handleDefinitions(bool external);
+		DefinitionPtr markExternal(DefinitionPtr definition);
+		// Parses `expects(...)[: type];` (the current token is 'expects').
+		std::unique_ptr<ExpectsClause> parseExpects();
 		DefinitionPtr parseDefinition();
+		DefinitionPtr parseDefinitionAt();
 		DefinitionPtr parseDecoratedDefinition();
 		DefinitionPtr definitionFunction();
+		DefinitionPtr functionAfterKeyword();
+		ExpressionPtr expressionObject(const Token& classToken);
+		DefinitionPtr classMember();
 		DefinitionPtr definitionVariable(bool isGlobal = true);
 		DefinitionPtr definitionClass();
 	private:
@@ -84,6 +105,9 @@ namespace Fractal {
 		TokenList m_tokenList{};
 
 		ProgramFile m_programFile{};
+
+		// True between a reported error and the next synchronize().
+		bool m_panicMode{ false };
 
 		ErrorHandler* m_errorHandler{ nullptr };
 	};

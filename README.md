@@ -15,8 +15,8 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-win` — Windows x86_64
 - `x86_64-intel-mac` — macOS x86_64
 
-Several language features are parsed but not yet fully lowered (classes,
-floating-point arithmetic, strings, arrays). See [Language Reference](#language-reference)
+Several language features are parsed but not yet fully lowered (e.g.
+floating-point arithmetic). See [Language Reference](#language-reference)
 for the current support matrix.
 
 ---
@@ -78,7 +78,82 @@ Fractal create <project_name>      Create a new Fractal project in the cwd
 Fractal build                      Build the project in the cwd
 Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
+
+Options:
+  -v, --verbose          Print tokens, AST, IR, register assignment and asm
+  --no-regalloc          Keep every value in memory (debugging)
+  --no-bounds-checks     Don't check array indexes at runtime
+  --diagnostics-format <text|json>
+                         How errors and warnings are reported (default text)
+  --json                 Same as --diagnostics-format json
+  --check                Only report errors and warnings: write no files,
+                         don't assemble or link (for editors)
 ```
+
+### Diagnostics
+
+By default errors and warnings go to stderr as text, located as
+`file:line:column` (1-based), with the line and the offending range
+underlined, any notes (e.g. where a duplicate name was first defined) and a
+summary line. Colors are used only on a terminal.
+
+#### Machine-readable diagnostics (JSON)
+
+With `--json` (or `--diagnostics-format json`) the compiler prints exactly
+one JSON document on stdout when it finishes, whether the build succeeded or
+not; everything else it would print on stdout (e.g. `-v` dumps) goes to
+stderr instead. The exit code is still 0 on success and 1 on failure.
+
+```json
+{
+  "version": 1,
+  "success": false,
+  "errorCount": 1,
+  "warningCount": 0,
+  "output": null,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "stage": "analyzer",
+      "message": "Variable 'x' is already defined in local scope",
+      "file": "/abs/path/src/main.frc",
+      "range": {
+        "start": { "line": 4, "column": 9, "offset": 49 },
+        "end":   { "line": 4, "column": 10, "offset": 50 }
+      },
+      "sourceLine": "    let x = 2;",
+      "notes": [
+        {
+          "message": "'x' was first defined here",
+          "file": "/abs/path/src/main.frc",
+          "range": {
+            "start": { "line": 3, "column": 9, "offset": 34 },
+            "end":   { "line": 3, "column": 10, "offset": 35 }
+          },
+          "sourceLine": "    let x = 1;"
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | Format version; bumped only for incompatible changes. |
+| `success` | `true` if an executable was produced. |
+| `output` | Absolute path of the produced executable, or `null`. |
+| `diagnostics` | Sorted: diagnostics without a file first, then by file and position. |
+| `severity` | `"error"` or `"warning"`. |
+| `stage` | Which pass reported it: `lexer`, `parser`, `analyzer`, `codegen` or `build` (configuration, missing files, `nasm`/`gcc`). |
+| `file` | Absolute path, or `null` when the diagnostic has no location. Usually the source file; configuration errors point into `build_config.json`. |
+| `range` | `null` or `start`/`end`. `line` and `column` are 1-based; `offset` is a 0-based byte offset into the file. `end` is exclusive, so the range covers bytes `[start.offset, end.offset)`; it can be empty (e.g. "expected ';'" at end of file). Columns count bytes, and a tab counts as one. |
+| `sourceLine` | The whole line `range.start` is on, without its line ending. |
+| `notes` | Related locations, each with `message`, `file`, `range`, `sourceLine`. |
+| `detail` | Present only when there is more to say than the message, e.g. the output of a failed `nasm`/`gcc` run, or the accepted values of a config key. |
+
+For editors using the Language Server Protocol, subtract 1 from `line` and
+`column` to get LSP's 0-based positions (exact for ASCII source).
 
 ### Quick start — your first project
 
@@ -99,8 +174,10 @@ hello/
 └── build/               # populated on `Fractal build`
 ```
 
-The file `src/<project>.frc` is the **main file** — statements outside the
-`<define>...<!define>` block run at program start, equivalent to a `main()`.
+The file `src/<project>.frc` is the **main file**: its code outside
+`<define>` / `<external>` is the program, run from the top. Every other `.frc`
+file under `src/` (subfolders included) is part of the program too; see
+[Programs with several files](#programs-with-several-files).
 
 ---
 
@@ -120,7 +197,7 @@ The file `src/<project>.frc` is the **main file** — statements outside the
 | Field          | Description                                                 |
 | -------------- | ----------------------------------------------------------- |
 | `Name`         | Project name. The main source file must be `<Name>.frc`.    |
-| `SourcePath`   | Directory holding `.frc` sources, relative to project root. |
+| `SourcePath`   | Directory holding `.frc` sources, relative to project root. Every `.frc` file in it, subfolders included, is compiled. |
 | `BuildPath`    | Output directory for intermediate `.asm`/`.o` and binaries. |
 | `Architecture` | `x86_64-intel-win` or `x86_64-intel-mac`.                   |
 
@@ -131,31 +208,32 @@ The file `src/<project>.frc` is the **main file** — statements outside the
 ### Sample
 
 ```frc
-/* Statements above <define> are not allowed.
-   Definitions go inside <define>...<!define>.
-   Statements below <!define> form the program's main body. */
+/* Definitions go inside <define>...<!define>; C functions inside
+   <external>...<!external>. The code outside them runs from the top. */
+
+<external>
+fn printf(fmt: str, value: i32): i32;
+<!external>
 
 <define>
+let counter: i32 = 10;      // global; initializer must be an integer constant
 
 fn add(a: i32, b: i32): i32 {
     return a + b;
 }
-
-@external
-fn printf(fmt: i32): i32;
-
 <!define>
 
 let result: i32 = add(2, 3);
 
 let p: (i32) = &result;     // (T) is a pointer to T
-let v:  i32  = @p;           // @ dereferences a pointer
+let v:  i32  = @p;          // @ dereferences a pointer
 
 if v == 5 => {
-    printf(v);
+    printf("v = %d\n", v);
 } else {
-    printf(0);
+    printf("unexpected %d\n", v);
 }
+return 0;                   // the exit code; without it the program exits with 0
 ```
 
 ### Source files
@@ -167,16 +245,62 @@ if v == 5 => {
 
 ### File structure
 
-Each source file has two sections:
+A source file has up to three parts, in any order and any number of times:
 
 ```
 <define>
     // definitions: fn, let, const, class, decorated definitions
 <!define>
-    // statements: executed top-to-bottom when the file is "called"
+
+<external>
+    // declarations of C functions and variables; each is @external
+<!external>
+
+// code: statements, run from the top
 ```
 
-For the project's main file, the statements section acts as `main()`.
+- **The main file's code is the program.** It is compiled as `main(): i32`:
+  `return n;` sets the exit code; `return;` or reaching the end exits with 0.
+  A program can instead define `fn main(): i32` in `<define>` and have no
+  top-level code (the older style); having both is an error.
+- **Everything in `<external>` is `@external`**: functions are declared with
+  `;` instead of a body (`fn puts(s: str): i32;`). Writing `@external` there
+  is allowed but redundant; bodies, classes and `@internal` are errors.
+
+### Programs with several files
+
+In a project every `.frc` file under `SourcePath` is compiled into one
+program. No imports are needed: every definition (`<define>` and
+`<external>`) in any file can be used in every other file.
+
+The code of a file other than the main file becomes a function named after
+the file (`src/square.frc` → `square`), which any file can call. Its
+parameters and return type come from an `expects` line before the code:
+
+```frc
+// src/square.frc
+expects(x: i32): i32;
+return x * x;
+```
+
+```frc
+// src/app.frc (the main file)
+let n: i32 = square(7);     // 49
+```
+
+- `expects(name: type, ...)` uses the same parameter syntax as `fn`, including
+  array parameters (`expects(values: [i32]): i64;`). `: type` is the return
+  type; without it the file returns nothing (`return;` leaves early).
+- Without `expects`, a file's code takes no parameters and returns nothing.
+- A file with neither code nor `expects` only contributes its definitions.
+- `expects` must come before the file's code (definitions may come first),
+  once per file, and not in the main file.
+- The file name must be a valid identifier that is not a keyword, and two
+  files with code can't share a name even in different folders.
+- Variables declared in a file's code are local to that call, like in any
+  function; to share state, use globals in `<define>`.
+
+`Fractal -f file.frc` compiles a single file; that file is the main file.
 
 ### Types
 
@@ -185,13 +309,15 @@ For the project's main file, the statements section acts as `main()`.
 | `i8` / `i16`  | 8/16-bit signed integers         | parsed; widened to i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | parsed         |
+| `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
 | `f32` / `f64` | floating-point                   | parsed         |
 | `bool`        | boolean                          | parsed (treated as i32) |
-| `null`        | unit type                        | parsed         |
-| `(T)`         | pointer to `T`                   | full           |
-| `[T]`         | array of `T`                     | parsed         |
-| user-defined  | classes                          | parsed         |
+| `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
+| `null`        | no value (function without a return type) | full  |
+| `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
+| `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
+| `[T]`         | array parameter of any length    | full; passed as (pointer, size) |
+| user-defined  | classes                          | fields and methods (locals, globals, arrays of objects, pointers) |
 
 ### Definitions
 
@@ -205,20 +331,127 @@ fn foo(x: i32, y: i32): i32 {
     return x + y;
 }
 
-// Classes
+// Classes: fields are `name: type`, methods `name(params): type { ... }`,
+// each after `public` or `private` (no `let` / `fn`).
 class Point {
     public  x: i32;
     public  y: i32;
     private id: i32;
+    public  len(): i32 { return x + y; }       // x is this->x
 }
 
 // Decorators
 @external                   // links against a symbol provided elsewhere (libc, etc.)
-fn printf(fmt: i32): i32;
+fn printf(fmt: str, value: i32): i32;
 
 @internal                   // marks a definition as module-private
 fn helper(): i32 { return 0; }
 ```
+
+### Classes
+
+A class lays out its fields in memory like a C struct: in order, each
+aligned to its own size, the whole rounded up to its largest alignment.
+
+```frc
+class Vec { public x: i32 = 0; public y: i32 = 0; }   // 8 bytes
+class Body { public pos: Vec; public mass: i64 = 1; public next: (Body) = &null; }
+
+let b: Body;                  // a local object (on the stack)
+b.pos.x = 3;                  // `.` on an object
+let p: (Body) = &b;
+p->mass = 10;                 // `->` through a pointer
+let list: [Body, 4];          // arrays of objects: list[i].pos.y
+let c = b;                    // a copy
+c = list[2];                  // copied again
+let v = Vec { x: 3 };         // an object literal: y gets its initial value
+if c == b => ...              // field by field
+```
+
+- Fields: `public name: type;` or `private name: type;`. Any type except
+  `null` and `[T]`; a class can contain another class, but not itself
+  (use a pointer: `next: (Body)`).
+- **Initial values:** `public mass: i64 = 1;` gives the field that value in
+  every new object: locals, globals, array elements and objects inside
+  objects. It must be an integer constant (or `&null`); an array field
+  takes an array literal of constants. Fields without one start at zero in
+  globals and undefined in locals, like other variables.
+- `.` reaches a member of an object, `->` a member through a pointer.
+  Fields can be read, assigned, and have their address taken (`&b.pos.x`).
+- `private` members can be used only inside the class's own methods.
+- **Object literals:** `Vec { x: 3, y: 4 }` makes an object; fields not
+  given get their initial value, or zero. Any expression can be a field's
+  value (`Body { pos: Vec { x: k }, tags: [1, 2, 3] }`), and a literal can be
+  used anywhere an object can: `let`, assignment, arguments, `return`,
+  array literals, and even `Vec { x: 1 }.x`. Private fields can only be
+  given inside the class's methods. A global's literal must be constant.
+- **Objects are values:** `let c = b;` and `c = b;` copy every byte,
+  objects are passed to functions as copies (changes inside don't reach the
+  caller), and functions can return them. Use a pointer `(Body)` to share
+  one object instead.
+- **Comparing:** `a == b` and `a != b` compare two objects of the same class
+  field by field (nested objects and array fields included; padding is
+  ignored). Other operators don't apply to objects.
+- **C functions** (`@external` / `<external>`) take and return objects by
+  value following the platform's C rules, so a class whose fields match a C
+  struct can be passed to C directly (integer and pointer fields only).
+- Classes from every file of a project are visible everywhere.
+
+#### Methods
+
+```frc
+class Counter {
+    private count: i64 = 0;
+    public step: i64 = 1;
+
+    public add(n: i64): i64 {
+        count = count + n * step;     // this->count, this->step
+        return count;
+    }
+    public get(): i64 { return count; }
+    public addTwice(n: i64): i64 {
+        add(n);                       // this->add(n)
+        return this->add(n);          // the same, written out
+    }
+}
+
+let c: Counter;
+c.step = 2;
+c.add(5);                     // on an object
+let p: (Counter) = &c;
+p->add(1);                    // through a pointer
+```
+
+- A method is `public name(params): type { ... }` (or `private`). Inside
+  it, `this` is a pointer to the object it was called on, and a member's
+  name alone means that member of `this`: `count` is `this->count`,
+  `add(n)` is `this->add(n)`. Locals and parameters come first, then the
+  class's members, then globals: a parameter `x` hides the field `x`
+  (still reachable as `this->x`). `this` can't be reassigned.
+- A method is compiled as an ordinary function named `Class.method` with
+  `this` as a hidden first parameter: `c.add(5)` is `Counter.add(&c, 5)`,
+  `p->add(1)` is `Counter.add(p, 1)`. The name shows up in `-v` output and
+  the assembly (`_Counter.add` on macOS); no source function can have it.
+- Fields and methods share one namespace per class. A method may have the
+  same name as a function or another class's method.
+- Methods can take and return objects like functions: `public add(o: Vec): Vec`.
+
+#### How objects are passed
+
+Between Fractal functions: an object argument is copied by the caller into
+a temporary and its address is passed; a function returning an object
+receives, as a hidden first parameter, the address to build the result at.
+`let v = make();` and `let v = Vec { ... };` build straight into `v`, without
+a copy.
+
+To C functions, the platform's rules:
+
+| | System V (macOS, Linux) | Windows x64 |
+|---|---|---|
+| argument up to 16 bytes | in one or two integer registers (8 bytes each), or on the stack if not enough are left | 4 or 8 bytes: in a register |
+| larger argument | copied onto the stack | the address of a copy |
+| result up to 16 bytes | `rax` (and `rdx`) | 4 or 8 bytes: `rax` |
+| larger result | built at an address passed as a hidden first argument | the same |
 
 ### Statements
 
@@ -240,19 +473,69 @@ expr;
 
 ### Expressions
 
-| Category       | Operators                                                  |
-| -------------- | ---------------------------------------------------------- |
-| Arithmetic     | `+`  `-`  `*`  `/`  `%`                                    |
-| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`                           |
-| Logical        | `and`  `or`  `!`                                           |
-| Bitwise        | `&`  `\|`  `^`  `~`                                        |
-| Assignment     | `=`  `+=`  `-=`  `*=`  `/=`                                |
-| Member access  | `.` (value)  `->` (through pointer)                        |
-| Address / Deref | `&expr` (address-of)  `@expr` (dereference)               |
-| Grouping       | `(expr)`                                                   |
-| Calls          | `name(arg, arg, ...)`                                      |
-| Literals       | `42`  `3.14`  `"string"`  `'c'`  `true`  `false`  `null`   |
-| Arrays         | `[1, 2, 3]`                                                |
+| Category       | Operators                                   | Status |
+| -------------- | ------------------------------------------- | ------ |
+| Arithmetic     | `+`  `-`  `*`  `/`                          | full (integers) |
+| Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
+| Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `i32` 0/1 |
+| Logical        | `and`  `or`  `!`                            | full; any non-zero value is true |
+| Unary          | `-x`  `~x`                                  | full (integers) |
+| Assignment     | `=`                                         | full |
+| Array size     | `a.size`                                    | full; `i64`, read-only |
+| Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
+| Address / Deref | `&name` (address-of)  `@expr` (dereference) | full |
+| Null pointer   | `&null`                                     | full; converts to any pointer type |
+| Indexing       | `a[i]`  `p[i]`                              | full; on arrays and pointers, readable and assignable |
+| Grouping       | `(expr)`                                    | full |
+| Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
+| Literals       | `42`  `"string"`                            | full; integers beyond 32 bits are `i64` |
+| Literals       | `3.14`  `'c'`                               | parsed |
+| Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
+
+Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
+`true` / `false`.
+
+### Semantic rules
+
+- Functions and classes may be used before they are defined.
+- Variables (local and global) must be defined before use.
+- `const` variables must be initialized and cannot be assigned to.
+- A function with a return type must `return` on every path; falling off the
+  end is an error. (`loop` without a `break` counts as never ending.)
+- Global variables are initialized with an integer constant (or `&null`).
+- `if` / `while` conditions, `and`, `or` and `!` take numbers or pointers.
+- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
+  Pointers allow only the pointer arithmetic listed above.
+- A function call is not assignable (`f() = 1` is an error).
+- Arrays: `let a: [i32, 3] = [1, 2, 3];`, `let a = [1, 2, 3];` (size and
+  type inferred) or `let a: [i32] = [1, 2, 3];` (size inferred). Without an
+  initializer the size is required; locals are uninitialized, globals are
+  zero-filled.
+- Array parameters receive the caller's array as (pointer, size), like a
+  `std::span`: `fn sum(a: [i32])` takes an array of any length,
+  `fn f(a: [i32, 3])` exactly 3 elements (checked at compile time). Inside,
+  `a.size` is the element count and writes go to the caller's array. A `[T]`
+  parameter can be passed on to another `[T]` parameter or converted to a
+  pointer, but not to a `[T, N]` parameter.
+- An array converts to a pointer to its first element: pass `a` where a
+  `(i32)` is expected. Arrays are copied by `let b = a;` and `a = b;` (sizes
+  must match; a `[T]` parameter, whose size is only known at run time, can't
+  be copied), and `a = [1, 2, 3];` assigns a literal. Arrays can't be return
+  values (wrap one in a class to return it).
+- `a[i]` is `@(a + i)`: `i` is any integer, counted in elements. A constant
+  index outside a sized array is a compile-time error. Every other array
+  index is checked at runtime: an index outside the array prints
+  `file.frc:line:col: index 5 is out of bounds for an array of 3 elements` to
+  stderr and exits with code 101. Pointer indexing (`p[i]`) is not checked;
+  `--no-bounds-checks` turns the checks off. Checks the code already
+  guarantees are removed at compile time, e.g. counting up
+  (`let i: i64 = 0; while i < a.size => { … a[i] … i = i + 1; }`, also with
+  `i <= a.size - 1`) or down (`let i: i64 = a.size - 1;
+  while i >= 0 => { … a[i] … i = i - 1; }`).
+- `return;` (no value) leaves a function without a return type; in a function
+  with one, every `return` needs a value.
+- After a syntax error the parser skips to the next statement and continues,
+  so one compile reports several independent errors.
 
 Operator precedence (highest first): member access → unary → `* /` → `+ -` →
 relational → equality → `and` → `or` → assignment.
@@ -276,8 +559,11 @@ Parser           Fractal/Parser/        AST (definitions + statements)
 SemanticAnalyzer Fractal/Analysis/      typed AST, scope resolution, casts
    │
    ▼
-CodeGenerator    Fractal/CodeGeneration/ Intel-style IR (3-address-ish)
+IRBuilder        Fractal/IR/            three-address IR (virtual registers)
    │
+   ▼
+CodeGenerator    Fractal/CodeGeneration/ x86_64 instructions: calling
+   │                                    convention, stack frame, legalization
    ▼
 IntelCodeEmission Fractal/CodeEmission/ NASM-syntax x86_64 assembly
    │
@@ -288,14 +574,87 @@ nasm + gcc       (shelled out by Sequence)
 native executable
 ```
 
+### The IR
+
+Code generation is split in two. `IRBuilder` turns the typed AST into a
+three-address IR: each instruction does one operation and writes at most one
+result into a *temp* (an unlimited virtual register with a fixed size).
+`CodeGenerator` then lowers the IR to x86-64. A register allocator first
+places temps in registers, preferring temps used inside loops: temps not
+needed across a call can use the caller-saved `rcx`, `rsi`, `rdi`, `r8`,
+`r9` (Windows: `rcx`, `r8`, `r9`); the rest use the callee-saved `rbx`,
+`r12`-`r15` (plus `rsi`/`rdi` on Windows). Temps that do not fit, and any
+variable whose address is taken, get stack slots. Run
+`Fractal -v -f file.frc` to see the IR and the register assignment, and
+`Fractal --no-regalloc ...` to compile with every temp in memory (for
+debugging). The IR:
+
+```
+fn sum(t0.p:i64, t1.n:i32):
+    ; line 3 main.frc
+    t2.total:i32 = 0
+    ; line 4 main.frc
+    t3.i:i32 = 0
+    ; line 5 main.frc
+.While1:
+    t4:i32 = t3.i < t1.n
+    if t4 == 0 goto .EndWhile2
+    ; line 6 main.frc
+    t5:i64 = sext t3.i
+    t6:i64 = t5 * 4
+    t7:i64 = t0.p + t6
+    t8:i32 = *t7
+    t9:i32 = t2.total + t8
+    t2.total:i32 = t9
+    ...
+```
+
+Temps named after a variable (`t2.total`) are that variable; `stack0[8]` is
+byte 8 of a local array; `@name` is a global.
+
+#### Source line markers
+
+Every IR instruction records the line of the statement it came from. The IR
+listing and the generated assembly show `; line N file` wherever the line
+changes, so a tool (or a person) can match instructions to source lines:
+
+```nasm
+_sum:
+    ; line 2 lib/math.frc     ; the definition: prologue and parameter moves
+    push rbp
+    ...
+    ; line 5 lib/math.frc
+.While1:
+    cmp rcx, rbx
+    jge .EndWhile2
+    ; line 6 lib/math.frc
+    ...
+```
+
+The file is the path relative to the project's `SourcePath`, with `/`
+separators (for `Fractal -f file.frc`, just the file name); everything after
+the line number and one space is the path. Each function's code comes from
+one file, so a marker's file only changes between functions.
+
+A statement's line is where it starts. Code a statement emits after its
+body belongs to the statement again: a `while` loop's jump back and an
+`if`'s end label show the `while` / `if` line. Generated code without a
+source line (the bounds-check error handler) has no markers.
+
 ### Sequence (build system)
 
 `Sequence` (`Fractal/Sequence/`) is the project layer that:
 
-1. Reads `build_config.json`
-2. Drives lexer → parser → analyzer → codegen → emitter
-3. Writes `<BuildPath>/intermediate/<Name>.asm`
-4. Shells out to `nasm -f {elf64|macho64}` then `gcc` to assemble and link
+1. Reads `build_config.json` and finds every `.frc` file under `SourcePath`
+2. Lexes and parses each file on its own, then `combineFiles`
+   (`Fractal/Parser/CombineFiles.cpp`) merges them into one program and turns
+   each file's top-level code into a function (`main` for the main file)
+3. Drives analyzer → codegen → emitter on that program
+4. Writes `<BuildPath>/intermediate/<Name>.asm`
+5. Shells out to `nasm -f {elf64|macho64}` then `gcc` to assemble and link
+6. Collects every diagnostic, including failed `nasm`/`gcc` runs (their
+   output becomes the error's `detail`), and prints them once at the end as
+   text or JSON
 
 ---
 

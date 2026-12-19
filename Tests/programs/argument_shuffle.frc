@@ -1,0 +1,23 @@
+<define>
+
+// Parameters are passed on in a different order, so argument registers must
+// be filled as a parallel move (including cycles such as rdi <-> rsi).
+fn digits(a: i32, b: i32, c: i32): i32 {
+    return a * 100 + b * 10 + c;
+}
+
+fn rotate(a: i32, b: i32, c: i32): i32 {
+    return digits(c, a, b);
+}
+
+fn swap(a: i32, b: i32, c: i32): i32 {
+    return digits(b, a, c);
+}
+
+fn main(): i32 {
+    let r: i32 = rotate(1, 2, 3);   // digits(3, 1, 2) = 312
+    let s: i32 = swap(4, 5, 6);     // digits(5, 4, 6) = 546
+    return r + s - 800;             // 58
+}
+
+<!define>

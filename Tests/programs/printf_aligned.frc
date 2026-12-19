@@ -1,0 +1,14 @@
+<define>
+
+// Calling into libc requires a 16-byte aligned stack and al = 0.
+@external
+fn printf(fmt: str, value: i32): i32;
+fn main(): i32 {
+    let a: i32 = 1;
+    let b: i32 = 2;
+    let c: i32 = 3;
+    let n: i32 = printf("%d\n", a + b + c);
+    return n;
+}
+
+<!define>

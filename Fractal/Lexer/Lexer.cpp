@@ -25,7 +25,7 @@ namespace Fractal {
 		int currentLine = -1;
 		for (auto& token : tokens) {
 			// Output 'Repeating' Symbol '|' if the line did not change since the previous token
-			if (token.position.line != currentLine) {
+			if ((int)token.position.line != currentLine) {
 				currentLine = token.position.line;
 				std::cout << std::to_string(currentLine);
 			}
@@ -40,7 +40,7 @@ namespace Fractal {
 		// to the one of the source string at the new index, else set it to a null character, indicating End of File
 		for (uint32_t i = 0; i < times; i++) {
 			m_currentSourceIndex++;
-			if (m_currentSourceIndex < m_sourceCode.size())
+			if ((size_t)m_currentSourceIndex < m_sourceCode.size())
 				m_currentCharacter = m_sourceCode[m_currentSourceIndex];
 			else
 				m_currentCharacter = '\0';
@@ -136,7 +136,9 @@ namespace Fractal {
 
 		Position position = m_currentPosition;
 
-		// Position that has the end index increased, in case the Token will be of double characters
+		// Token positions use an exclusive end index: [startIndex, endIndex).
+		// `position` spans one character, `nextPosition` two.
+		position.endIndex = position.startIndex + 1;
 		Position nextPosition = position;
 		nextPosition.endIndex++;
 
@@ -183,7 +185,9 @@ namespace Fractal {
 
 		// If this part of the code is reached, then the current character does not match any known one, so an adequate error is reported.
 
-		m_errorHandler->reportError({ "Unkown Character '" + std::string(1, currentCharacter()) + "'", position });
+		m_errorHandler->reportError({ "Unknown character '" + std::string(1, currentCharacter()) + "'", position });
+		// Skip it and keep lexing, so every bad character is reported at once.
+		advance();
 		return Token{ SPECIAL_ERROR, "", position };
 	}
 
@@ -199,8 +203,10 @@ namespace Fractal {
 			if (currentCharacter() == '.') {
 				// If there was already a dot in this number, report an unexpected dot error
 				if (isFloatingPoint) {
-					m_errorHandler->reportError(Error{ "Unexpected '.'", m_currentPosition });
-					return Token{ SPECIAL_ERROR, "Unexpected '.'", m_currentPosition };
+					Position dot = m_currentPosition;
+					dot.endIndex = dot.startIndex + 1;
+					m_errorHandler->reportError(Error{ "Unexpected '.' in number", dot });
+					return Token{ SPECIAL_ERROR, "Unexpected '.'", dot };
 				}
 				else {
 					isFloatingPoint = true;
@@ -214,7 +220,7 @@ namespace Fractal {
 			}
 		}
 
-		position.endIndex = m_currentSourceIndex - 1;
+		position.endIndex = m_currentSourceIndex;
 
 		return isFloatingPoint ? Token{ TYPE_FLOAT, numberValue, position } : Token{ TYPE_INTEGER, numberValue, position };
 	}
@@ -260,7 +266,11 @@ namespace Fractal {
 					case '\'': string += '\''; break;
 					case '0':  string += '\0'; break;
 					default:
-						m_errorHandler->reportError({"Unknown escape '\\" + std::string(1, currentCharacter()) + "'", lastPos});
+					{
+						Position escape = lastPos; // underline the backslash and the character
+						escape.endIndex = lastPos.startIndex + 2;
+						m_errorHandler->reportError({"Unknown escape sequence '\\" + std::string(1, currentCharacter()) + "'", escape});
+					}
 				}
 				advance();
 				continue;
@@ -270,16 +280,23 @@ namespace Fractal {
 			advance();
 		}
 
-		if (currentCharacter() != character) m_errorHandler->reportError({ "Unterminated string or character literal", lastPos });
+		bool terminated = currentCharacter() == character;
+		if (!terminated) {
+			// Underline the literal from its opening quote to where it stops.
+			Position literal = position;
+			literal.endIndex = m_currentSourceIndex;
+			m_errorHandler->reportError({ "Unterminated string or character literal", literal });
+		}
 
-		position.endIndex = m_currentSourceIndex;
+		// Include the closing quote in the token's range.
+		position.endIndex = m_currentSourceIndex + (terminated ? 1 : 0);
 		advance();
 		return character == '"' ? Token{STRING_LITERAL, string, position} : Token{CHARACTER_LITERAL, string, position};
 	}
 
 	bool Lexer::analyze(const std::filesystem::path& filepath) {
 		if (!std::filesystem::exists(filepath)) {
-			m_errorHandler->reportError(Error("No valid file specified.", {}));
+			m_errorHandler->reportError(Error("Source file '" + filepath.string() + "' does not exist", {}));
 			return false;
 		}
 
@@ -297,7 +314,7 @@ namespace Fractal {
 		advance();
 
 		// Lex until End of File
-		while (currentCharacter() != '\0' && !m_errorHandler->hasErrors())
+		while (currentCharacter() != '\0')
 			m_tokens.push_back(lex());
 
 		// Always terminate the stream with an EOF token so downstream

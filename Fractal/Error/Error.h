@@ -22,13 +22,38 @@ namespace Fractal {
 		Reset
 	};
 
+	// A secondary location attached to a diagnostic, e.g. where a name was
+	// first defined.
+	struct Note {
+		std::string message;
+		Position position;
+	};
+
+	// The compiler stage that reported a diagnostic. Stamped by ErrorHandler
+	// (see setStage) so reporting sites do not have to say where they are.
+	enum class Stage {
+		Build,     // build system: config, missing files, nasm/gcc
+		Lexer,
+		Parser,
+		Analyzer,
+		CodeGen
+	};
+	const char* stageName(Stage stage);
+
 	class Error {
 	public:
 		Error(const std::string& message, const Position& position) : message{ message }, position{ position } {}
+		Error(const std::string& message, const Position& position, std::vector<Note> notes)
+			: message{ message }, position{ position }, notes{ std::move(notes) } {}
 
 	public:
 		std::string message;
 		Position position;
+		std::vector<Note> notes{};
+		// Extra text that does not fit the one-line message, e.g. the output
+		// of a failed assembler or linker run.
+		std::string detail{};
+		Stage stage{ Stage::Build };
 	};
 
 	enum class ErrorType {
@@ -42,14 +67,28 @@ namespace Fractal {
 
 		void reportError(const Error& error);
 		void reportWarning(const Error& error);
+		// Stage stamped on every diagnostic reported from now on.
+		void setStage(Stage stage) { m_stage = stage; }
 		void outputErrors() const;
 		void outputWarnings() const;
+		// Prints "N errors and M warnings generated." (nothing if both are 0).
+		void outputSummary() const;
 		bool hasErrors() const;
+		size_t errorCount() const { return m_errorList.size(); }
+		size_t warningCount() const { return m_warningList.size(); }
+		const std::vector<Error>& errors() const { return m_errorList; }
+		const std::vector<Error>& warnings() const { return m_warningList; }
 		void clearErrors();
+
+		// Every diagnostic as one JSON document, for editors and tools; see
+		// "Machine-readable diagnostics" in the README for the format.
+		// `output` is the produced executable, or empty if none was produced.
+		std::string toJson(const std::filesystem::path& output = {}) const;
 	private:
 		void print(const Error& error, ErrorType type) const;
 	private:
 		std::vector<Error> m_errorList{};
 		std::vector<Error> m_warningList{};
+		Stage m_stage{ Stage::Build };
 	};
 }

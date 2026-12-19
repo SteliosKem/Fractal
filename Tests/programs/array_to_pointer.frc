@@ -1,0 +1,28 @@
+<define>
+
+// An array converts to a pointer to its first element; pointers index too.
+fn sum(p: (i32), n: i32): i32 {
+    let total: i32 = 0;
+    let i: i32 = 0;
+    while i < n => {
+        total = total + p[i];
+        i = i + 1;
+    }
+    return total;
+}
+fn fill(p: (i32), n: i32, value: i32): i32 {
+    let i: i32 = 0;
+    while i < n => {
+        p[i] = value;
+        i = i + 1;
+    }
+    return 0;
+}
+fn main(): i32 {
+    let a: [i32, 4] = [1, 2, 3, 4];
+    let before: i32 = sum(a, 4);
+    fill(a, 2, 7);
+    return before * 10 + a[0] + a[1] - a[3];
+}
+
+<!define>

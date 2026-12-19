@@ -28,7 +28,9 @@ class IntegerLiteral;
 class FloatLiteral;
 class StringLiteral;
 class CharacterLiteral;
+class NullPointer;
 class ArrayList;
+class ObjectLiteral;
 class BinaryOperation;
 class UnaryOperation;
 class Identifier;
@@ -38,6 +40,7 @@ class MemberAccess;
 class CastExpression;
 class DereferenceExpression;
 class AddressOfExpression;
+class IndexExpression;
 
 // Statements
 class NullStatement;
@@ -64,7 +67,9 @@ public:
     virtual void visit(FloatLiteral &) = 0;
     virtual void visit(StringLiteral &) = 0;
     virtual void visit(CharacterLiteral &) = 0;
+    virtual void visit(NullPointer &) = 0;
     virtual void visit(ArrayList &) = 0;
+    virtual void visit(ObjectLiteral &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
     virtual void visit(Identifier &) = 0;
@@ -74,6 +79,7 @@ public:
     virtual void visit(CastExpression &) = 0;
     virtual void visit(DereferenceExpression &) = 0;
     virtual void visit(AddressOfExpression &) = 0;
+    virtual void visit(IndexExpression &) = 0;
 };
 
 class StatementVisitor {

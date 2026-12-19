@@ -33,6 +33,8 @@ Fractal::TokenList lexSource(const std::string &source, const std::string &name,
 struct ParseResult {
     bool ok;
     Fractal::ProgramFile program;
+    size_t errorCount;
+    std::vector<Fractal::Error> errors;
 };
 
 ParseResult parse(const std::string &source, const std::string &name = "anon") {
@@ -40,7 +42,7 @@ ParseResult parse(const std::string &source, const std::string &name = "anon") {
     auto tokens = lexSource(source, name, eh);
     Fractal::Parser parser(&eh);
     bool ok = parser.parse(tokens);
-    return ParseResult{ok, std::move(parser.program())};
+    return ParseResult{ok, std::move(parser.program()), eh.errorCount(), eh.errors()};
 }
 
 // Test-only cast helper: with unique_ptr AST nodes we can no longer use
@@ -154,4 +156,219 @@ TEST_CASE("parser: <define> block accepts multiple definitions") {
     auto r = parse(src, "multi_def");
     CHECK(r.ok);
     CHECK_EQ(r.program.definitions.size(), size_t{2});
+}
+
+// Panic-mode recovery: after an error the parser skips to the next statement
+// and keeps going, so independent errors in one file are all reported.
+TEST_CASE("parser: recovers after an error and reports later errors too") {
+    auto r = parse(
+        "<define>\n"
+        "fn a(): i32 { let x: i32 = ; return 1; }\n"
+        "fn b(): i32 { return 2 }\n"
+        "fn main(): i32 { return 0; }\n"
+        "<!define>",
+        "recover");
+    CHECK(!r.ok);
+    CHECK_EQ(r.errorCount, size_t{2});
+}
+
+TEST_CASE("parser: integer literal too large for 64 bits is an error, not a crash") {
+    auto r = parse("<define> fn main(): i32 { return 99999999999999999999; } <!define>",
+                   "huge_literal");
+    CHECK(!r.ok);
+}
+
+TEST_CASE("parser: array size must be an integer") {
+    auto r = parse("<define> fn main(): i32 { let a: [i32, x]; return 0; } <!define>",
+                   "array_size");
+    CHECK(!r.ok);
+}
+
+// -- Diagnostics: messages and locations -----------------------------------
+
+TEST_CASE("parser: 'expected an expression' points at the offending token") {
+    std::string src = "<define> fn main(): i32 { return 1 + ; } <!define>";
+    auto r = parse(src, "expr_pos");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("found ';'") != std::string::npos);
+    CHECK_EQ(r.errors[0].position.startIndex, (uint32_t)src.find(';'));
+}
+
+TEST_CASE("parser: missing '}' is reported as such, once") {
+    auto r = parse("<define>\nfn main(): i32 {\n    return 0;\n<!define>", "missing_brace");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("to close the block opened on line 2") != std::string::npos);
+    CHECK(r.errors[0].message.find("'<!define>'") != std::string::npos);
+}
+
+TEST_CASE("parser: missing ';' points just after the previous token") {
+    std::string src = "<define>\nfn main(): i32 {\n    let x: i32 = 1\n    return x;\n}\n<!define>";
+    auto r = parse(src, "missing_semi_pos");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK_EQ(r.errors[0].position.line, uint32_t{3});
+    CHECK_EQ(r.errors[0].position.startIndex, (uint32_t)(src.find("= 1") + 3));
+}
+
+TEST_CASE("parser: a definition outside <define> gives one clear error") {
+    auto r = parse("fn main(): i32 { return 0; }", "fn_outside");
+    REQUIRE_EQ(r.errors.size(), size_t{1});
+    CHECK(r.errors[0].message.find("must be inside <define>") != std::string::npos);
+}
+
+TEST_CASE("parser: unknown decorator does not cascade") {
+    auto r = parse("<define> @foo fn f(): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
+                   "bad_decorator");
+    CHECK_EQ(r.errors.size(), size_t{1});
+}
+
+TEST_CASE("parser: the index is a full expression (a[i + 1])") {
+    auto r = parse("<define> fn main(): i32 { return a[i + 1]; } <!define>", "index_expr");
+    CHECK(r.ok);
+}
+
+TEST_CASE("parser: `return;` without a value parses") {
+    auto r = parse("<define> fn f() { return; } <!define>", "bare_return");
+    CHECK(r.ok);
+}
+
+// -- Files: expects and <external> --------------------------------------------
+
+TEST_CASE("parser: expects records parameters and return type") {
+    auto r = parse("expects(a: i32, b: (i64)): i64;\nreturn a;", "expects_ok");
+    CHECK(r.ok);
+    REQUIRE(r.program.expects != nullptr);
+    REQUIRE(r.program.expects->parameters.size() == 2);
+    CHECK(r.program.expects->parameters[0]->nameToken.value == "a");
+    CHECK(r.program.expects->parameters[1]->nameToken.value == "b");
+    CHECK(r.program.expects->returnType->typeName() == "i64");
+    CHECK_EQ(r.program.statements.size(), size_t{1});
+    CHECK_EQ(r.program.codePosition.line, (uint32_t)1);
+}
+
+TEST_CASE("parser: expects without a return type returns nothing") {
+    auto r = parse("expects();", "expects_empty");
+    CHECK(r.ok);
+    REQUIRE(r.program.expects != nullptr);
+    CHECK(r.program.expects->parameters.empty());
+    CHECK(r.program.expects->returnType->typeName() == "null");
+}
+
+TEST_CASE("parser: expects may follow definitions but not code") {
+    auto ok = parse("<define> fn f(): i32 { return 1; } <!define>\nexpects(a: i32);\nreturn;",
+                    "expects_after_define");
+    CHECK(ok.ok);
+    auto late = parse("let x = 1;\nexpects(a: i32);", "expects_late");
+    CHECK(!late.ok);
+    CHECK(late.errors[0].message.find("must come before") != std::string::npos);
+    auto twice = parse("expects(a: i32);\nexpects(b: i32);", "expects_twice");
+    CHECK(!twice.ok);
+    CHECK(twice.errors[0].message.find("only have one 'expects'") != std::string::npos);
+}
+
+TEST_CASE("parser: expects is rejected inside blocks and functions") {
+    auto block = parse("if 1 => { expects(a: i32); }", "expects_block");
+    CHECK(!block.ok);
+    CHECK(block.errors[0].message.find("top-level code") != std::string::npos);
+    auto fn = parse("<define> fn f() { expects(a: i32); } <!define>", "expects_fn");
+    CHECK(!fn.ok);
+}
+
+TEST_CASE("parser: <external> marks every declaration external") {
+    auto r = parse("<external>\nfn puts(s: str): i32;\nfn abs(x: i32): i32;\n<!external>",
+                   "external_ok");
+    CHECK(r.ok);
+    REQUIRE(r.program.definitions.size() == 2);
+    for (auto &definition : r.program.definitions) {
+        auto *decorated = dynamic_cast<Fractal::DecoratedDefinition *>(definition.get());
+        REQUIRE(decorated != nullptr);
+        CHECK(decorated->decorator == Fractal::Decorator::External);
+    }
+}
+
+TEST_CASE("parser: <external> keeps an explicit @external and rejects bodies") {
+    auto explicitDecorator = parse("<external> @external fn abs(x: i32): i32; <!external>",
+                                   "external_explicit");
+    CHECK(explicitDecorator.ok);
+    auto body = parse("<external> fn f(): i32 { return 1; } <!external>", "external_body");
+    CHECK(!body.ok);
+    CHECK(body.errors[0].message.find("instead of a body") != std::string::npos);
+    auto internal = parse("<external> @internal fn f(): i32; <!external>", "external_internal");
+    CHECK(!internal.ok);
+    auto cls = parse("<external> class C { } <!external>", "external_class");
+    CHECK(!cls.ok);
+}
+
+TEST_CASE("parser: sections must be closed by their own marker") {
+    auto r = parse("<external> fn abs(x: i32): i32; <!define>", "external_mismatch");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("'<!external>'") != std::string::npos);
+}
+
+// -- Classes ----------------------------------------------------------------
+
+TEST_CASE("parser: class fields and methods are written without let / fn") {
+    auto r = parse("<define> class P { public x: i32; private y: (P); public len(a: i32): i32 { return a; } } <!define>",
+                   "class_members");
+    CHECK(r.ok);
+    REQUIRE(r.program.definitions.size() == 1);
+    auto *cls = dynamic_cast<Fractal::ClassDefinition *>(r.program.definitions[0].get());
+    REQUIRE(cls != nullptr);
+    REQUIRE(cls->definitions.size() == 3);
+    auto *x = dynamic_cast<Fractal::VariableDefinition *>(cls->definitions[0].first.get());
+    REQUIRE(x != nullptr);
+    CHECK(x->nameToken.value == "x");
+    CHECK(cls->definitions[0].second == Fractal::ClassDecoration::Public);
+    CHECK(cls->definitions[1].second == Fractal::ClassDecoration::Private);
+    auto *len = dynamic_cast<Fractal::FunctionDefinition *>(cls->definitions[2].first.get());
+    REQUIRE(len != nullptr);
+    CHECK(len->nameToken.value == "len");
+    CHECK_EQ(len->parameterList.size(), size_t{1});
+}
+
+TEST_CASE("parser: let / fn in a class point to the new syntax") {
+    auto field = parse("<define> class P { public let x: i32; } <!define>", "class_old_field");
+    CHECK(!field.ok);
+    REQUIRE(field.errorCount == 1);
+    CHECK(field.errors[0].message.find("without 'let'") != std::string::npos);
+    auto method = parse("<define> class P { private fn f() { } } <!define>", "class_old_method");
+    CHECK(!method.ok);
+    REQUIRE(method.errorCount == 1);
+    CHECK(method.errors[0].message.find("without 'fn'") != std::string::npos);
+}
+
+TEST_CASE("parser: fields can have initial values") {
+    auto r = parse("<define> class P { public x: i32 = 3; public xs: [i32, 2] = [1, 2]; } <!define>",
+                   "class_field_init");
+    CHECK(r.ok);
+    auto *cls = dynamic_cast<Fractal::ClassDefinition *>(r.program.definitions[0].get());
+    REQUIRE(cls != nullptr);
+    auto *x = dynamic_cast<Fractal::VariableDefinition *>(cls->definitions[0].first.get());
+    REQUIRE(x != nullptr);
+    CHECK(x->initializer != nullptr);
+}
+
+TEST_CASE("parser: this is an expression") {
+    auto r = parse("<define> class P { public x: i32; public f(): i32 { return this->x; } } <!define>", "this_expr");
+    CHECK(r.ok);
+}
+
+TEST_CASE("parser: object literals") {
+    auto r = parse("let v = Vec { x: 1, y: f(2) }; let e = Vec { }; let w = Vec {x: 1,};", "object_literal");
+    CHECK(r.ok);
+    REQUIRE(r.program.statements.size() == 3);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *literal = dynamic_cast<Fractal::ObjectLiteral *>(let->initializer.get());
+    REQUIRE(literal != nullptr);
+    CHECK(literal->classToken.value == "Vec");
+    REQUIRE(literal->fields.size() == 2);
+    CHECK(literal->fields[1].name.value == "y");
+}
+
+TEST_CASE("parser: a name before a block is not an object literal") {
+    // `x {` without `field:` after it stays a name (here: a syntax error
+    // about the missing `=>`, not about an object literal).
+    auto r = parse("if x { y = 1; }", "not_object_literal");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("object") == std::string::npos);
 }

@@ -23,6 +23,14 @@ namespace Fractal {
     struct BuildOptions {
         bool verbose{ false };   // dump tokens, AST, IR, and asm to stdout
         bool keepAsm{ true };    // keep <name>.asm in intermediate/
+        bool registerAllocation{ true }; // false: every temp in a stack slot
+        bool boundsChecks{ true };       // check array indexes at runtime
+        // Print every diagnostic as one JSON document on stdout instead of
+        // text on stderr (all other stdout output moves to stderr).
+        bool jsonDiagnostics{ false };
+        // Stop after code generation: report errors and warnings, but write
+        // no files and run neither the assembler nor the linker (editors).
+        bool checkOnly{ false };
     };
 
     // Returns a default architecture string for the host machine.

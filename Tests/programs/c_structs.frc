@@ -1,0 +1,45 @@
+<define>
+
+// Calls into Tests/programs/c_structs.c, which the test compiles and links
+// in. Each class matches a C struct's layout.
+
+class S4 { public a: i32; }
+class S8 { public a: i32; public b: i32; }
+class S12 { public a: i32; public b: i32; public c: i32; }
+class S16 { public a: i64; public b: i64; }
+class S24 { public a: i64; public b: i64; public c: i64; }
+class SP { public v: i64; public p: (i32); }
+
+<!define>
+
+<external>
+fn c_s4(s: S4, k: i32): S4;
+fn c_s8(s: S8): S8;
+fn c_s12(s: S12, k: i64): S12;
+fn c_s16(s: S16): S16;
+fn c_s24(s: S24, k: i64): S24;
+fn c_crowded(a: i64, b: i64, c: i64, d: i64, e: i64, s: S16, last: i64): i64;
+fn c_sp(s: SP): i64;
+<!external>
+
+let r4 = c_s4(S4 { a: 7 }, 3);
+if r4.a != 21 => return 1;
+
+let r8 = c_s8(S8 { a: 1, b: 2 });
+if r8.a != 2 or r8.b != 1 => return 2;
+
+let r12 = c_s12(S12 { a: 1, b: 2, c: 3 }, 10);
+if r12.a != 11 or r12.b != 12 or r12.c != 13 => return 3;
+
+let r16 = c_s16(S16 { a: 5, b: 6 });
+if r16.a != 12 or r16.b != 15 => return 4;
+
+let r24 = c_s24(S24 { a: 1, b: 2, c: 3 }, 4);
+if r24.a != 4 or r24.b != 8 or r24.c != 12 => return 5;
+
+if c_crowded(1, 2, 3, 4, 5, S16 { a: 6, b: 7 }, 8) != 15 + 600 + 7000 + 80000 => return 6;
+
+let n: i32 = 5;
+if c_sp(SP { v: 37, p: &n }) != 42 => return 7;
+
+return 42;

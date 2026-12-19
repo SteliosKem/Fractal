@@ -1,0 +1,240 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Fractal",
+  "scopeName": "source.fractal",
+  "fileTypes": ["frc"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#define-block" },
+    { "include": "#decorators" },
+    { "include": "#function-definition" },
+    { "include": "#class-definition" },
+    { "include": "#enum-definition" },
+    { "include": "#strings" },
+    { "include": "#characters" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#operators" },
+    { "include": "#punctuation" },
+    { "include": "#function-call" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.fractal",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.fractal",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "captures": {
+            "0": { "name": "punctuation.definition.comment.fractal" }
+          }
+        }
+      ]
+    },
+    "define-block": {
+      "patterns": [
+        {
+          "name": "keyword.control.define.fractal",
+          "match": "<!?define>"
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "meta.decorator.fractal",
+          "match": "(@)(external|internal|global|private|public)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.decorator.fractal" },
+            "2": { "name": "entity.name.tag.decorator.fractal" }
+          }
+        }
+      ]
+    },
+    "function-definition": {
+      "begin": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "beginCaptures": {
+        "1": { "name": "storage.type.function.fractal" },
+        "2": { "name": "entity.name.function.fractal" },
+        "3": { "name": "punctuation.section.parens.begin.fractal" }
+      },
+      "end": "(\\))",
+      "endCaptures": {
+        "1": { "name": "punctuation.section.parens.end.fractal" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#types" },
+        { "include": "#keywords" },
+        { "include": "#numbers" },
+        { "include": "#strings" },
+        { "include": "#operators" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": { "name": "variable.parameter.fractal" },
+            "2": { "name": "punctuation.separator.type.fractal" }
+          }
+        },
+        { "include": "#identifiers" }
+      ]
+    },
+    "class-definition": {
+      "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "storage.type.class.fractal" },
+        "2": { "name": "entity.name.type.class.fractal" }
+      }
+    },
+    "enum-definition": {
+      "match": "\\b(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "storage.type.enum.fractal" },
+        "2": { "name": "entity.name.type.enum.fractal" }
+      }
+    },
+    "strings": {
+      "name": "string.quoted.double.fractal",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.fractal" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.fractal" }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.fractal",
+          "match": "\\\\(n|t|r|0|\\\\|\"|')"
+        }
+      ]
+    },
+    "characters": {
+      "name": "string.quoted.single.fractal",
+      "begin": "'",
+      "end": "'",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.string.begin.fractal" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.string.end.fractal" }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.fractal",
+          "match": "\\\\(n|t|r|0|\\\\|\"|')"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.fractal",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.fractal",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.fractal",
+          "match": "\\b(if|else|while|loop|for|do|return|break|continue|match)\\b"
+        },
+        {
+          "name": "storage.type.fractal",
+          "match": "\\b(let|fn|class|enum|const)\\b"
+        },
+        {
+          "name": "storage.modifier.fractal",
+          "match": "\\b(external|internal|global|private|public)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.fractal",
+          "match": "\\b(and|or)\\b"
+        },
+        {
+          "name": "variable.language.this.fractal",
+          "match": "\\b(this)\\b"
+        }
+      ]
+    },
+    "types": {
+      "name": "support.type.primitive.fractal",
+      "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str)\\b"
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.fractal",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.fractal",
+          "match": "\\b(null)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.fractal",
+          "match": "->|=>"
+        },
+        {
+          "name": "keyword.operator.comparison.fractal",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.assignment.fractal",
+          "match": "\\+=|-=|\\*=|/=|="
+        },
+        {
+          "name": "keyword.operator.arithmetic.fractal",
+          "match": "\\+|-|\\*|/|%|\\^"
+        },
+        {
+          "name": "keyword.operator.bitwise.fractal",
+          "match": "&|\\||~"
+        },
+        {
+          "name": "keyword.operator.logical.fractal",
+          "match": "!"
+        },
+        {
+          "name": "keyword.operator.dereference.fractal",
+          "match": "@"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.terminator.fractal",       "match": ";" },
+        { "name": "punctuation.separator.comma.fractal",   "match": "," },
+        { "name": "punctuation.separator.colon.fractal",   "match": ":" },
+        { "name": "punctuation.accessor.fractal",          "match": "\\." }
+      ]
+    },
+    "function-call": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.call.fractal" }
+      }
+    },
+    "identifiers": {
+      "name": "variable.other.fractal",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+    }
+  }
+}

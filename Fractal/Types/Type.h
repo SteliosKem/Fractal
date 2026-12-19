@@ -5,6 +5,11 @@
 #pragma once
 #include <variant>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+#include <functional>
+#include "Common.h"
 
 namespace Fractal {
 	enum class BasicType {
@@ -34,12 +39,12 @@ namespace Fractal {
 		Empty,
 	};
 
-	struct FunctionType;
+	class FunctionType;
 
 	inline std::string getBasicType(BasicType type) {
 		switch (type)
 		{
-		case BasicType::Null: return "Null";
+		case BasicType::Null: return "null";
 		case BasicType::I8: return "i8";
 		case BasicType::I16: return "i16";
 		case BasicType::I32: return "i32";
@@ -50,8 +55,8 @@ namespace Fractal {
 		case BasicType::U64: return "u64";
 		case BasicType::F32: return "f32";
 		case BasicType::F64: return "f64";
-		case BasicType::String: return "String";
-		case BasicType::Character: return "Char";
+		case BasicType::String: return "str";
+		case BasicType::Character: return "char";
 		default:
 			return "";
 		}
@@ -82,9 +87,77 @@ namespace Fractal {
 		BasicType type;
 	};
 
+	// Fundamental types are immutable, so one shared instance per BasicType is
+	// enough. Use this instead of std::make_shared<FundamentalType>(...).
+	inline TypePtr fundamental(BasicType type) {
+		static const std::shared_ptr<const FundamentalType> cache[] = {
+			std::make_shared<FundamentalType>(BasicType::None),
+			std::make_shared<FundamentalType>(BasicType::Null),
+			std::make_shared<FundamentalType>(BasicType::I8),
+			std::make_shared<FundamentalType>(BasicType::I16),
+			std::make_shared<FundamentalType>(BasicType::I32),
+			std::make_shared<FundamentalType>(BasicType::I64),
+			std::make_shared<FundamentalType>(BasicType::U8),
+			std::make_shared<FundamentalType>(BasicType::U16),
+			std::make_shared<FundamentalType>(BasicType::U32),
+			std::make_shared<FundamentalType>(BasicType::U64),
+			std::make_shared<FundamentalType>(BasicType::F32),
+			std::make_shared<FundamentalType>(BasicType::F64),
+			std::make_shared<FundamentalType>(BasicType::User),
+			std::make_shared<FundamentalType>(BasicType::String),
+			std::make_shared<FundamentalType>(BasicType::Character),
+		};
+		return cache[(size_t)type];
+	}
+
+	// The memory layout of a class: its fields in order, each at a byte
+	// offset, with C's alignment rules. Owned by the ClassDefinition node and
+	// filled in by the SemanticAnalyzer.
+	struct StructField {
+		std::string name;
+		std::shared_ptr<const Type> type;
+		int64_t offset = 0;
+		bool isPrivate = false;
+		// The field's initial value, if it has one: its scalars in memory
+		// order (one for a scalar field, every element for an array field),
+		// each the size of the field's innermost element type.
+		std::vector<int64_t> initial;
+	};
+
+	// A method is compiled as the function `symbol` ("Class.method"), whose
+	// first parameter is the hidden `this` pointer.
+	struct StructMethod {
+		std::string name;
+		std::string symbol;
+		bool isPrivate = false;
+	};
+
+	struct StructLayout {
+		enum class State { Pending, InProgress, Done };
+
+		std::string name;
+		std::vector<StructField> fields;
+		std::vector<StructMethod> methods;
+		int64_t size = 0;
+		int64_t alignment = 1;
+		State state = State::Pending;
+
+		const StructField* find(const std::string& fieldName) const {
+			for (const auto& field : fields)
+				if (field.name == fieldName) return &field;
+			return nullptr;
+		}
+		const StructMethod* findMethod(const std::string& methodName) const {
+			for (const auto& method : methods)
+				if (method.name == methodName) return &method;
+			return nullptr;
+		}
+	};
+
 	class UserDefinedType : public Type {
 	public:
-		UserDefinedType(std::string name) : name{ name } {}
+		UserDefinedType(const std::string& name, const StructLayout* layout = nullptr)
+			: name{ name }, layout{ layout } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::UserDefined; }
 		std::string typeName() const override {
@@ -92,11 +165,15 @@ namespace Fractal {
 		}
 	public:
 		std::string name;
+		// Set once the analyzer resolves the name to its class; null in types
+		// fresh from the parser.
+		const StructLayout* layout;
 	};
 
 	class FunctionType : public Type {
 	public:
-		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) : returnType{ returnType }, parameterTypes{ parameterTypes } {}
+		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes) 
+			: returnType{ returnType }, parameterTypes{ parameterTypes } {}
 
 		TypeInfo typeInfo() const override { return TypeInfo::Function; }
 		std::string typeName() const override {
@@ -125,14 +202,17 @@ namespace Fractal {
 
 	class ArrayType : public Type {
 	public:
-		ArrayType(TypePtr arrayType) : arrayType{ arrayType } {}
+		ArrayType(TypePtr arrayType, size_t size) : arrayType{ arrayType }, size{ size } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::Array; }
 		std::string typeName() const override {
-			return "[" + arrayType->typeName() + "]";
+			// Size 0 is an array parameter of any length: [T].
+			return size ? "[" + arrayType->typeName() + ", " + std::to_string(size) + "]"
+			            : "[" + arrayType->typeName() + "]";
 		}
 	public:
 		TypePtr arrayType;
+		size_t size;
 	};
 
 	class EmptyType : public Type {
@@ -149,7 +229,11 @@ namespace Fractal {
 		switch (a->typeInfo()) {
 			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type;
 			case TypeInfo::UserDefined: return static_pointer_cast<const UserDefinedType>(a)->name == static_pointer_cast<const UserDefinedType>(b)->name;
-			case TypeInfo::Array: return sameType(static_pointer_cast<const ArrayType>(a)->arrayType, static_pointer_cast<const ArrayType>(b)->arrayType);
+			case TypeInfo::Array: {
+				auto a_ = static_pointer_cast<const ArrayType>(a);
+				auto b_ = static_pointer_cast<const ArrayType>(b);
+				return a_->size == b_->size && sameType(a_->arrayType, b_->arrayType);
+			}
 			case TypeInfo::Pointer: return sameType(static_pointer_cast<const PointerType>(a)->pointingType, static_pointer_cast<const PointerType>(b)->pointingType);
 			case TypeInfo::Function: {
 				std::shared_ptr<const FunctionType> a_ = static_pointer_cast<const FunctionType>(a);
@@ -165,7 +249,7 @@ namespace Fractal {
 	}
 
 	inline Size isNumType(TypePtr type) {
-		if(type->typeInfo() != TypeInfo::Fundamental) return Size::None;
+		if(!type || type->typeInfo() != TypeInfo::Fundamental) return Size::None;
 		std::shared_ptr<const FundamentalType> funType = static_pointer_cast<const FundamentalType>(type);
 		switch (funType->type)
 		{
@@ -179,5 +263,142 @@ namespace Fractal {
 			return Size::None;
 			break;
 		}
+	}
+
+	inline bool isPointerType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Pointer;
+	}
+
+	inline bool isFundamental(TypePtr type, BasicType basic) {
+		return type && type->typeInfo() == TypeInfo::Fundamental
+			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
+	}
+
+	// A value usable as a condition: any integer or any pointer.
+	inline bool isScalarType(TypePtr type) {
+		return type && ((bool)isNumType(type) || isPointerType(type));
+	}
+
+	inline bool isArrayType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Array;
+	}
+
+	// An object of a class (not a pointer to one).
+	inline bool isStructType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::UserDefined;
+	}
+
+	inline const StructLayout* structLayout(TypePtr type) {
+		return isStructType(type) ? static_pointer_cast<const UserDefinedType>(type)->layout : nullptr;
+	}
+
+	// Values that live in memory and are reached through their address:
+	// arrays and class objects.
+	inline bool isAggregateType(TypePtr type) {
+		return isArrayType(type) || isStructType(type);
+	}
+
+	// Storage size of a value of `type`, shared by the analyzer (pointer
+	// arithmetic scaling) and the code generator (stack slots, registers).
+	inline Size typeSize(TypePtr type) {
+		if (!type) return Size::DWord;
+		switch (type->typeInfo()) {
+		case TypeInfo::Fundamental:
+			switch (static_pointer_cast<const FundamentalType>(type)->type) {
+			case BasicType::I64:
+			case BasicType::U64:
+			case BasicType::F64:
+			case BasicType::String: // a pointer into .rodata
+				return Size::QWord;
+			default:
+				return Size::DWord;
+			}
+		case TypeInfo::Pointer:
+		case TypeInfo::Array:
+		case TypeInfo::Function:
+			return Size::QWord;
+		default:
+			return Size::DWord;
+		}
+	}
+
+	// Size in bytes of a value of `type` in memory. Same as typeSize() for
+	// scalars; an array [T, N] takes N elements of T laid out contiguously.
+	inline int64_t typeByteSize(TypePtr type) {
+		if (isArrayType(type)) {
+			auto array = static_pointer_cast<const ArrayType>(type);
+			return (int64_t)array->size * typeByteSize(array->arrayType);
+		}
+		if (isStructType(type)) {
+			const StructLayout* layout = structLayout(type);
+			return layout ? layout->size : 0;
+		}
+		return (int64_t)typeSize(type);
+	}
+
+	// Alignment in bytes: a scalar aligns to its size, an array to its
+	// element, a class to its strictest field.
+	inline int64_t typeAlignment(TypePtr type) {
+		if (isArrayType(type))
+			return typeAlignment(static_pointer_cast<const ArrayType>(type)->arrayType);
+		if (isStructType(type)) {
+			const StructLayout* layout = structLayout(type);
+			return layout ? layout->alignment : 1;
+		}
+		return (int64_t)typeSize(type);
+	}
+
+	// The innermost non-array element type: i32 for [[i32, 3], 2].
+	inline TypePtr leafElementType(TypePtr type) {
+		while (isArrayType(type))
+			type = static_pointer_cast<const ArrayType>(type)->arrayType;
+		return type;
+	}
+
+	// A scalar at a byte offset inside a constant object image.
+	struct ConstantPiece {
+		int64_t offset;
+		Size size;
+		int64_t value;
+	};
+
+	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value)>;
+
+	// Calls `fn` for every scalar with an initial value inside an object (or
+	// array of objects) of `type` placed at byte `base`, in memory order.
+	inline void forEachInitialValue(const TypePtr& type, int64_t base, const InitialValueFn& fn) {
+		if (isArrayType(type)) {
+			auto array = static_pointer_cast<const ArrayType>(type);
+			if (!isStructType(leafElementType(array->arrayType))) return;
+			int64_t elementBytes = typeByteSize(array->arrayType);
+			for (size_t k = 0; k < array->size; k++)
+				forEachInitialValue(array->arrayType, base + (int64_t)k * elementBytes, fn);
+			return;
+		}
+		const StructLayout* layout = structLayout(type);
+		if (!layout) return;
+		for (const auto& field : layout->fields) {
+			if (!field.initial.empty()) {
+				Size size = typeSize(leafElementType(field.type));
+				for (size_t k = 0; k < field.initial.size(); k++)
+					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+			} else {
+				forEachInitialValue(field.type, base + field.offset, fn);
+			}
+		}
+	}
+
+	inline std::optional<TypePtr> getCommonPointerType(TypePtr a, TypePtr b) {
+		TypePtr aIn = static_pointer_cast<const PointerType>(a)->pointingType;
+		TypePtr bIn = static_pointer_cast<const PointerType>(b)->pointingType;
+		if(sameType(aIn, bIn))
+			return a;
+		bool isNullA = aIn->typeInfo() == TypeInfo::Fundamental
+				&& static_pointer_cast<const FundamentalType>(aIn)->type == BasicType::Null;
+		if(isNullA) return b;
+		bool isNullB = bIn->typeInfo() == TypeInfo::Fundamental
+				&& static_pointer_cast<const FundamentalType>(bIn)->type == BasicType::Null;
+		if(isNullB) return a;
+		return std::nullopt;
 	}
 }

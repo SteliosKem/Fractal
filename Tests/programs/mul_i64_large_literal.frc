@@ -1,0 +1,13 @@
+<define>
+
+// Literals above 32 bits become i64; 64-bit multiply must not truncate.
+fn main(): i32 {
+    let a: i64 = 3000000000;
+    let b: i64 = 2;
+    let c: i64 = a * b;
+    let d: i64 = c - 5999999990;
+    let r: i32 = d;
+    return r;
+}
+
+<!define>

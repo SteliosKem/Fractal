@@ -1,0 +1,17 @@
+<define>
+
+// `return;` leaves a function without a return type early.
+fn bump(p: (i32), x: i32) {
+    if x < 0 => return;
+    @p = @p + x;
+}
+
+fn main(): i32 {
+    let total: i32 = 0;
+    bump(&total, -5);
+    bump(&total, 7);
+    bump(&total, 3);
+    return total;   // 10
+}
+
+<!define>

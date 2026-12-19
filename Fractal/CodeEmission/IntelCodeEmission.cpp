@@ -5,6 +5,8 @@
 #include "IntelCodeEmission.h"
 
 namespace Fractal {
+    std::string getSizeMemory(Size size);
+
     // Renders a byte string as a NASM `db` operand list: printable ASCII goes
     // into quoted chunks, everything else (newlines, quotes, NULs, high bytes)
     // becomes a comma-separated decimal byte. Example:
@@ -54,11 +56,12 @@ namespace Fractal {
         m_instructions = instructions;
         m_externals = codeGenObjects.externals;
         m_stringMap = codeGenObjects.strings;
+        m_output.clear();
 
         if (!m_externals->empty()) {
             std::string writeExt = "extern ";
-            for (const auto& str : *m_externals)
-                writeExt += mangle(str) + ", ";
+            for (size_t i = 0; i < m_externals->size(); i++)
+                writeExt += (i ? ", " : "") + mangle((*m_externals)[i]);
 
             writeLine(writeExt);
         }
@@ -79,6 +82,24 @@ namespace Fractal {
             std::string payload = content;
             payload.push_back('\0');
             writeLine(label + ": db " + nasmDbLiteral(payload));
+        }
+
+        // Global variables, with the constant value the analyzer folded.
+        if (codeGenObjects.globals) {
+            for (const auto& global : *codeGenObjects.globals) {
+                writeLine("align 8");
+                if (global.values.empty()) {
+                    // Zero-initialized array.
+                    writeLine(mangle(global.name) + ": times " + std::to_string(global.zeroBytes)
+                              + " db 0");
+                    continue;
+                }
+                std::string line = mangle(global.name) + ": "
+                                 + (global.elementSize == Size::QWord ? "dq " : "dd ");
+                for (size_t i = 0; i < global.values.size(); i++)
+                    line += (i ? ", " : "") + std::to_string(global.values[i]);
+                writeLine(line);
+            }
         }
 
         return m_output;
@@ -133,7 +154,7 @@ namespace Fractal {
             emitMul(instruction);
             return;
         case InstructionType::Cdq:
-            emitCdq();
+            emitCdq(instruction);
             return;
         case InstructionType::Divide:
             emitIdiv(instruction);
@@ -160,6 +181,11 @@ namespace Fractal {
         case InstructionType::Push:
             emitPush(instruction);
             return;
+        case InstructionType::SourceLine: {
+            const auto* marker = static_cast<const SourceLineInstruction*>(instruction);
+            writeILine(sourceLineMarker(marker->line, marker->file));
+            return;
+        }
         default:
             return;
         }
@@ -171,6 +197,8 @@ namespace Fractal {
         const std::string sym = mangle(functionDefinition->name);
         writeLine("global " + sym);
         label(sym);
+        if (functionDefinition->line)
+            writeILine(sourceLineMarker(functionDefinition->line, functionDefinition->file));
 
         emitFunctionPrologue(functionDefinition->stackAlloc);
 
@@ -181,7 +209,8 @@ namespace Fractal {
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {
         writeILine("push rbp");
         writeILine("mov rbp, rsp");
-        writeILine("sub rsp, " + std::to_string(stackAlloc));
+        if (stackAlloc)   // leaf functions in registers need no frame space
+            writeILine("sub rsp, " + std::to_string(stackAlloc));
     }
 
     void IntelCodeEmission::emitFunctionEpilogue() {
@@ -247,8 +276,9 @@ namespace Fractal {
                    getOperandStr(mulInstruction->other));
     }
 
-    void IntelCodeEmission::emitCdq() {
-        writeILine("cdq");
+    void IntelCodeEmission::emitCdq(const Instruction* instruction) {
+        auto* cdq = static_cast<const CdqInstruction*>(instruction);
+        writeILine(cdq->size == Size::QWord ? "cqo" : "cdq");
     }
 
     void IntelCodeEmission::emitIdiv(const Instruction* instruction) {
@@ -301,67 +331,30 @@ namespace Fractal {
     std::string IntelCodeEmission::getRegister(OperandPtr operand, Size externalSize) {
         auto* reg = static_cast<const RegisterOperand*>(operand.get());
         Size s = ((bool)externalSize ? externalSize : reg->size);
-        std::string toRet = "";
-        if ((uint8_t)reg->reg < 8) {
-            switch (s) {
-            case Size::QWord:
-                toRet = "r";
-                break;
-            case Size::DWord:
-                toRet = "e";
-                break;
-            }
-        }
-        switch (reg->reg) {
-        case Register::AX:
-            toRet += "ax";
-            break;
-        case Register::BX:
-            toRet += "bx";
-            break;
-        case Register::CX:
-            toRet += "cx";
-            break;
-        case Register::DX:
-            toRet += "dx";
-            break;
-        case Register::DI:
-            toRet += "di";
-            break;
-        case Register::SI:
-            toRet += "si";
-            break;
-        case Register::BP:
-            toRet += "bp";
-            break;
-        case Register::SP:
-            toRet += "sp";
-            break;
-        case Register::R8:
-            toRet += "r8";
-            break;
-        case Register::R9:
-            toRet += "r9";
-            break;
-        case Register::R10:
-            toRet += "r10";
-            break;
-        case Register::R11:
-            toRet += "r11";
-            break;
-        default:
-            return "";
-        }
+
+        // r8-r11: size is a suffix (r8b, r8w, r8d, r8).
         if ((uint8_t)reg->reg >= 8) {
+            std::string base = "r" + std::to_string((int)reg->reg);
             switch (s) {
-            case Size::QWord:
-                break;
-            case Size::DWord:
-                toRet += "d";
-                break;
+            case Size::Byte:  return base + "b";
+            case Size::Word:  return base + "w";
+            case Size::DWord: return base + "d";
+            default:          return base;
             }
         }
-        return toRet;
+
+        // Legacy registers: {8-bit, 16-bit} names; 32/64-bit add e/r prefix.
+        static const char* names[8][2] = {
+            {"al", "ax"}, {"bl", "bx"}, {"cl", "cx"}, {"dl", "dx"},
+            {"dil", "di"}, {"sil", "si"}, {"bpl", "bp"}, {"spl", "sp"},
+        };
+        const auto& name = names[(uint8_t)reg->reg];
+        switch (s) {
+        case Size::Byte:  return name[0];
+        case Size::Word:  return name[1];
+        case Size::QWord: return std::string("r") + name[1];
+        default:          return std::string("e") + name[1];
+        }
     }
 
     std::string IntelCodeEmission::getOperandStr(OperandPtr operand, Size externalSize) {
@@ -376,6 +369,11 @@ namespace Fractal {
             return getTemp(operand, externalSize);
         case OperandType::Indirect:
             return getIndirect(operand, externalSize);
+        case OperandType::Global: {
+            auto* global = static_cast<const GlobalOperand*>(operand.get());
+            return getSizeMemory((bool)externalSize ? externalSize : global->size) + " [rel "
+                 + mangle(global->symbol) + "]";
+        }
         default:
             return "";
         }
@@ -398,9 +396,9 @@ namespace Fractal {
 
     std::string IntelCodeEmission::getTemp(OperandPtr operand, Size externalSize) {
         auto* temp = static_cast<const TempOperand*>(operand.get());
-        std::string sign = temp->stackOffest < 0 ? "+" : "-";
+        std::string sign = temp->stackOffset < 0 ? "+" : "-";
         return getSizeMemory((bool)externalSize ? externalSize : temp->size) + " [rbp " + sign +
-               " " + std::to_string(abs(temp->stackOffest)) + "]";
+               " " + std::to_string(std::llabs(temp->stackOffset)) + "]";
     }
 
     // Render `[reg]` with the appropriate size prefix. The base register is
@@ -427,6 +425,10 @@ namespace Fractal {
             return "l";
         case ComparisonType::LessEqual:
             return "le";
+        case ComparisonType::Below:
+            return "b";
+        case ComparisonType::AboveEqual:
+            return "ae";
         case ComparisonType::None:
             return "mp";
         }

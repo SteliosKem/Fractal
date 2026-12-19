@@ -7,6 +7,7 @@
 #include "Analysis/SemanticAnalyzer.h"
 #include "Error/Error.h"
 #include "Lexer/Lexer.h"
+#include "Parser/CombineFiles.h"
 #include "Parser/Parser.h"
 #include "Utilities.h"
 
@@ -47,13 +48,26 @@ std::shared_ptr<AnalyzeResult> analyze(const std::string &source,
         return r;
     }
 
-    r->program = std::move(parser.program());
+    // As in the compiler: the file's top-level code becomes `main`.
+    std::vector<Fractal::ProgramFile> files;
+    files.push_back(std::move(parser.program()));
+    files.back().sourcePath = path;
+    if (!Fractal::combineFiles(files, 0, r->program, &r->eh)) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        r->analyzeOk = false;
+        return r;
+    }
     Fractal::SemanticAnalyzer sema(&r->eh);
     r->analyzeOk = sema.analyze(&r->program);
 
     std::error_code ec;
     std::filesystem::remove(path, ec);
     return r;
+}
+
+std::string firstError(const AnalyzeResult &r) {
+    return r.eh.errors().empty() ? "" : r.eh.errors()[0].message;
 }
 
 } // namespace
@@ -113,11 +127,12 @@ TEST_CASE("analyzer: continue outside loop reports an error") {
     CHECK(r->eh.hasErrors());
 }
 
-TEST_CASE("analyzer: return outside function reports an error") {
+// Top-level code is the body of `main`, so `return` there sets the exit code.
+TEST_CASE("analyzer: return in top-level code returns from main") {
     auto r = analyze("return 1;", "ret_out");
     CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
-    CHECK(r->eh.hasErrors());
+    CHECK(r->analyzeOk);
+    CHECK(!r->eh.hasErrors());
 }
 
 TEST_CASE("analyzer: while inside function with break is OK") {
@@ -164,4 +179,832 @@ TEST_CASE("analyzer: assignment to same-typed variable analyzes cleanly") {
     CHECK(r->parseOk);
     CHECK(r->analyzeOk);
     CHECK(!r->eh.hasErrors());
+}
+
+// -- Regression tests for the semantic rules added with the bug-fix pass ----
+
+TEST_CASE("analyzer: const variable cannot be assigned") {
+    auto r = analyze("<define> fn main(): i32 { const x: i32 = 1; x = 2; return x; } <!define>", "rule_0");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: const variable must be initialized") {
+    auto r = analyze("<define> fn main(): i32 { const x: i32; return 0; } <!define>", "rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: assigning to a call result is an error") {
+    auto r = analyze("<define> fn f(): i32 { return 1; } fn main(): i32 { f() = 3; return 0; } <!define>", "rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: missing return on some path is an error") {
+    auto r = analyze("<define> fn f(x: i32): i32 { if x > 0 => return 1; } fn main(): i32 { return f(1); } <!define>", "rule_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: if/else returning on both paths is OK") {
+    auto r = analyze("<define> fn f(x: i32): i32 { if x > 0 => return 1; else return 2; } fn main(): i32 { return f(1); } <!define>", "rule_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: loop without break counts as returning") {
+    auto r = analyze("<define> fn main(): i32 { let i: i32 = 0; loop { i = i + 1; if i == 5 => return i; } } <!define>", "rule_5");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: loop with break does not count as returning") {
+    auto r = analyze("<define> fn main(): i32 { loop { break; } } <!define>", "rule_6");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: function may be called before its definition") {
+    auto r = analyze("<define> fn main(): i32 { return later(); } fn later(): i32 { return 5; } <!define>", "rule_7");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: unknown type name is an error") {
+    auto r = analyze("<define> fn main(): i32 { let x: Foo; return 0; } <!define>", "rule_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: class name is a known type") {
+    auto r = analyze("<define> class Foo { } fn main(): i32 { let p: (Foo) = &null; return 0; } <!define>", "rule_9");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer + integer is allowed") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q: (i32) = p + 1; return 0; } <!define>", "rule_10");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer + pointer is an error") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q: (i32) = p + p; return 0; } <!define>", "rule_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointer - pointer gives i64") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let d: i64 = p - p; return 0; } <!define>", "rule_12");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: pointers of different types cannot be compared") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let b: i64 = 2; let p: (i32) = &a; let q: (i64) = &b; if p == q => return 1; return 0; } <!define>", "rule_13");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: null pointer converts to any pointer") {
+    auto r = analyze("<define> fn main(): i32 { let p: (i64) = &null; if p == &null => return 1; return 0; } <!define>", "rule_14");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: string arithmetic is an error") {
+    auto r = analyze("<define> fn main(): i32 { let s: str = \"a\" + \"b\"; return 0; } <!define>", "rule_15");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: string condition is an error") {
+    auto r = analyze("<define> fn main(): i32 { if \"s\" => return 1; return 0; } <!define>", "rule_16");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: unary minus on a string is an error") {
+    auto r = analyze("<define> fn main(): i32 { let s: str = \"x\"; let t: str = -s; return 0; } <!define>", "rule_17");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: global initializer must be constant") {
+    auto r = analyze("<define> fn f(): i32 { return 1; } let g: i32 = f(); fn main(): i32 { return g; } <!define>", "rule_18");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: global with constant initializer is OK") {
+    auto r = analyze("<define> let g: i32 = -3; fn main(): i32 { return g; } <!define>", "rule_19");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: external variable cannot have an initializer") {
+    auto r = analyze("<define> @external let errno: i32 = 1; fn main(): i32 { return 0; } <!define>", "rule_20");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: top-level code becomes main") {
+    auto r = analyze("let x: i32 = 1; return x;", "toplevel_main");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+    CHECK_EQ(r->eh.warningCount(), (size_t)0);
+    REQUIRE(r->program.definitions.size() == 1);
+    CHECK(r->program.definitions[0]->getName() == "main");
+}
+
+TEST_CASE("analyzer: top-level main may use return; and fall off its end") {
+    auto r = analyze("let x: i32 = 1; if x == 1 => return; x = 2;", "toplevel_bare");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: top-level main must return an integer") {
+    auto r = analyze("return \"s\";", "toplevel_str");
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: top-level code and fn main cannot both exist") {
+    auto r = analyze("<define> fn main(): i32 { return 0; } <!define> return 1;", "two_mains");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message.find("'main' is already the top-level code") != std::string::npos);
+    REQUIRE(error.notes.size() == 1);
+    CHECK_EQ(error.notes[0].position.line, (uint32_t)1);
+}
+
+TEST_CASE("analyzer: a class defined twice is an error pointing at the first") {
+    auto r = analyze("<define>\nclass A { public x: i32; }\nclass A { public y: i32; }\n<!define>\nreturn 0;",
+                     "dup_class");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message == "Class 'A' is already defined");
+    CHECK_EQ(error.position.line, (uint32_t)3);
+    REQUIRE(error.notes.size() == 1);
+    CHECK_EQ(error.notes[0].position.line, (uint32_t)2);
+}
+
+TEST_CASE("analyzer: a function cannot share its name with a class, in either order") {
+    for (const char *src : {
+             "<define>\nclass A { public x: i32; }\nfn A(): i32 { return 1; }\n<!define>\nreturn 0;",
+             "<define>\nfn A(): i32 { return 1; }\nclass A { public x: i32; }\n<!define>\nreturn 0;"}) {
+        auto r = analyze(src, "class_fn_clash");
+        CHECK(!r->analyzeOk);
+        REQUIRE(r->eh.errorCount() == 1);
+        const auto &error = r->eh.errors()[0];
+        CHECK(error.message == "Function 'A' has the same name as a class");
+        REQUIRE(error.notes.size() == 1);
+        CHECK(error.notes[0].message == "Class 'A' is defined here");
+    }
+}
+
+TEST_CASE("analyzer: an external function cannot share its name with a class") {
+    auto r = analyze("<define>\nclass puts { public x: i32; }\n<!define>\n"
+                     "<external>\nfn puts(s: str): i32;\n<!external>\nreturn 0;",
+                     "class_external_clash");
+    CHECK(!r->analyzeOk);
+    CHECK(r->eh.errors()[0].message == "Function 'puts' has the same name as a class");
+}
+
+TEST_CASE("analyzer: a global variable cannot share its name with a class") {
+    auto r = analyze("<define>\nconst A: i32 = 1;\nclass A { public x: i32; }\n<!define>\nreturn 0;",
+                     "class_global_clash");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    CHECK(r->eh.errors()[0].message == "Global variable 'A' has the same name as a class");
+}
+
+TEST_CASE("analyzer: distinct class names are accepted") {
+    auto r = analyze("<define>\nclass A { public x: i32; }\nclass B { public x: (A); }\n<!define>\nreturn 0;",
+                     "distinct_classes");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: the main file cannot have expects") {
+    auto r = analyze("expects(a: i32); return a;", "main_expects");
+    CHECK(!r->analyzeOk);
+    CHECK(r->eh.errors()[0].message.find("cannot have 'expects'") != std::string::npos);
+}
+
+// -- Diagnostics: locations and recovery -----------------------------------
+
+// Every diagnostic produced for a source file must point into that file.
+// Each program below triggers a different error message.
+TEST_CASE("analyzer: every error from a source file has a location") {
+    const char *programs[] = {
+        "fn main(): i32 { let a = [1, \"x\"]; return 0; }",
+        "fn main(): i32 { let s: str = \"a\"; return s * 2; }",
+        "fn main(): i32 { let s: str = \"a\"; let t: str = -s; return 0; }",
+        "fn main(): i32 { return missing + 1; }",
+        "fn main(): i32 { let x: i32 = 1; return x(); }",
+        "fn f(a: i32): i32 { return a; } fn main(): i32 { return f(1, 2); }",
+        "fn f(a: i32): i32 { return a; } fn main(): i32 { return f(\"s\"); }",
+        "fn main(): i32 { 1 = 2; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; x = \"s\"; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; x.y = 1; return 0; }",
+        "fn main(): i32 { let x: i32 = 0; return @x; }",
+        "fn main(): i32 { let p: (i32) = &(1 + 2); return 0; }",
+        "fn main(): i32 { let x: i32 = 0; return x[0]; }",
+        "fn main(): i32 { break; return 0; }",
+        "fn main(): i32 { return \"s\"; }",
+        "fn f(a: i32, a: i32): i32 { return a; } fn main(): i32 { return 0; }",
+        "fn f(): i32 { return 1; } fn f(): i32 { return 2; } fn main(): i32 { return 0; }",
+        "fn main(): i32 { let x: i32 = \"s\"; return 0; }",
+        "fn main(): i32 { let x: i32 = 1; let x: i32 = 2; return 0; }",
+        "let g: i32 = 1; let g: i32 = 2; fn main(): i32 { return 0; }",
+        "fn main(): i32 { while \"s\" => { } return 0; }",
+        "fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; if p == 1 => return 1; return 0; }",
+        "fn main(): i32 { const x: i32 = 1; x = 2; return x; }",
+        "fn f(): i32 { } fn main(): i32 { return 0; }",
+        "fn main(): i32 { let x: Foo; return 0; }",
+        "fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; let q = p * 2; return 0; }",
+        "fn f(): i32 { return 1; } let g: i32 = f(); fn main(): i32 { return g; }",
+        "fn main(): i32 { let x; return 0; }",
+        "fn main(): i32 { if 1 return 1; return 0; }",
+        "fn main(): i32 { return 1.2.3; }",
+    };
+    int index = 0;
+    for (const char *program : programs) {
+        auto r = analyze(std::string("<define> ") + program + " <!define>",
+                         "located_" + std::to_string(index++));
+        CHECK(r->eh.hasErrors());
+        for (const auto &error : r->eh.errors()) {
+            if (error.position.sourceFilePath.empty())
+                std::cerr << "    no location: " << error.message << "\n";
+            CHECK(!error.position.sourceFilePath.empty());
+            CHECK(error.position.line > 0);
+        }
+    }
+}
+
+TEST_CASE("analyzer: keeps going after an error and reports each broken function") {
+    auto r = analyze(
+        "<define>\n"
+        "let g: i32 = \"bad\";\n"
+        "fn a(): i32 { return missing; }\n"
+        "fn b(): i32 { return g + \"s\"; }\n"
+        "fn main(): i32 { let x: i32 = 1; return x; }\n"
+        "<!define>",
+        "recover_multi");
+    CHECK(!r->analyzeOk);
+    // One error per broken definition; using the broken global `g` in b()
+    // must not add an "Undefined name 'g'" follow-up error.
+    CHECK_EQ(r->eh.errorCount(), size_t{3});
+}
+
+TEST_CASE("analyzer: argument type error points at the argument") {
+    std::string src = "<define> fn f(a: i32): i32 { return a; } "
+                      "fn main(): i32 { return f(\"s\"); } <!define>";
+    auto r = analyze(src, "arg_pos");
+    REQUIRE_EQ(r->eh.errorCount(), size_t{1});
+    CHECK_EQ(r->eh.errors()[0].position.startIndex, (uint32_t)src.find("\"s\""));
+}
+
+TEST_CASE("analyzer: type names in messages match the source syntax") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = \"s\"; return 0; } <!define>",
+                     "type_names");
+    REQUIRE_EQ(r->eh.errorCount(), size_t{1});
+    CHECK(r->eh.errors()[0].message.find("'str'") != std::string::npos);
+}
+
+// -- Arrays and indexing ----------------------------------------------------
+
+TEST_CASE("analyzer: array: constant index out of bounds") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[3]; } <!define>", "array_rule_0");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: negative constant index") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[-1]; } <!define>", "array_rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: index must be an integer") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; return a[\"x\"]; } <!define>", "array_rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: only arrays and pointers can be indexed") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = 1; return x[0]; } <!define>", "array_rule_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: pointer can be indexed") {
+    auto r = analyze("<define> fn main(): i32 { let a: i32 = 1; let p: (i32) = &a; return p[0]; } <!define>", "array_rule_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: copied when its size is known") {
+    CHECK(analyze("let a: [i32, 2] = [1, 2]; let b = a; return b[0];", "array_rule_5")->analyzeOk);
+    CHECK(analyze("let a: [i32, 2] = [1, 2]; let b: [i32, 2] = [3, 4]; a = b; a = [5, 6]; return 0;",
+                  "array_rule_6")->analyzeOk);
+    CHECK(firstError(*analyze("let a: [i32, 2] = [1, 2]; let b: [i32, 3] = [3, 4, 5]; a = b; return 0;",
+                              "array_assign_sizes")) == "Cannot assign expression of type '[i32, 3]' to variable of type '[i32, 2]'");
+    CHECK(!analyze("let a: [i32, 2] = [1, 2]; a = [1, 2, 3]; return 0;", "array_assign_literal_size")->analyzeOk);
+    auto runtime = analyze("<define>\nfn f(a: [i32]): i32 { let b = a; return 0; }\n<!define>\nreturn 0;",
+                           "array_copy_runtime_size");
+    CHECK(firstError(*runtime).find("only known at run time") != std::string::npos);
+    auto assignRuntime = analyze("<define>\nfn f(a: [i32], b: [i32, 2]) { b = a; }\n<!define>\nreturn 0;",
+                                 "array_assign_runtime_size");
+    CHECK(firstError(*assignRuntime).find("only known at run time") != std::string::npos);
+}
+
+TEST_CASE("analyzer: array: literal size must match") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2]; return 0; } <!define>", "array_rule_7");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: element type must convert") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, \"x\"]; return 0; } <!define>", "array_rule_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: inferred literal needs one element type") {
+    auto r = analyze("<define> fn main(): i32 { let a = [1, \"x\"]; return 0; } <!define>", "array_rule_9");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: parameters can be arrays") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { return 0; } <!define>", "array_rule_10");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: functions cannot return arrays") {
+    auto r = analyze("<define> fn f(): [i32, 3] { return 0; } fn main(): i32 { return 0; } <!define>", "array_rule_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: unsized array needs an initializer") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32]; return 0; } <!define>", "array_rule_12");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: unsized array takes the literal's size") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32] = [4, 5, 6]; return a[2]; } <!define>", "array_rule_13");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: literal outside an initializer") {
+    auto r = analyze("<define> fn f(p: (i32)): i32 { return 0; } fn main(): i32 { return f([1, 2]); } <!define>", "array_rule_14");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: converts to a pointer to its element type") {
+    auto r = analyze("<define> fn f(p: (i32)): i32 { return p[0]; } fn main(): i32 { let a: [i32, 2] = [1, 2]; return f(a); } <!define>", "array_rule_15");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: does not convert to a different pointer type") {
+    auto r = analyze("<define> fn f(p: (i64)): i32 { return 0; } fn main(): i32 { let a: [i32, 2] = [1, 2]; return f(a); } <!define>", "array_rule_16");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: global initializer must be constant") {
+    auto r = analyze("<define> fn g(): i32 { return 1; } let a: [i32, 2] = [1, g()]; fn main(): i32 { return 0; } <!define>", "array_rule_17");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array: rows of a 2D array must be literals") {
+    auto r = analyze("<define> fn main(): i32 { let m: [[i32, 2], 2] = [1, 2]; return 0; } <!define>", "array_rule_18");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: a rejected array parameter is reported once") {
+    auto r = analyze("<define> fn f(a: [[i32]]): i32 { return 0; } fn main(): i32 { return 0; } <!define>",
+                     "array_param_once");
+    CHECK_EQ(r->eh.errorCount(), size_t{1});
+}
+
+// -- Array parameters and .size --------------------------------------------
+
+TEST_CASE("analyzer: array parameter: any length passes to [T]") {
+    auto r = analyze("<define> fn f(a: [i32]): i64 { return a.size; } fn main(): i32 { let x: [i32, 2] = [1, 2]; let y: [i32, 5]; let n: i64 = f(x) + f(y); return 0; } <!define>", "array_param_0");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: element type must match") {
+    auto r = analyze("<define> fn f(a: [i64]): i32 { return 0; } fn main(): i32 { let x: [i32, 2] = [1, 2]; return f(x); } <!define>", "array_param_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T, N] needs exactly N elements") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return 0; } fn main(): i32 { let x: [i32, 4] = [1, 2, 3, 4]; return f(x); } <!define>", "array_param_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T] does not pass to [T, N]") {
+    auto r = analyze("<define> fn g(a: [i32, 3]): i32 { return 0; } fn f(a: [i32]): i32 { return g(a); } fn main(): i32 { return 0; } <!define>", "array_param_3");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: [T] passes on to [T]") {
+    auto r = analyze("<define> fn g(a: [i32]): i32 { return a[0]; } fn f(a: [i32]): i32 { return g(a); } fn main(): i32 { return 0; } <!define>", "array_param_4");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: converts to a pointer") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: (i32) = a; return @p; } fn main(): i32 { return 0; } <!define>", "array_param_5");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: cannot take its address") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: ([i32]) = &a; return 0; } fn main(): i32 { return 0; } <!define>", "array_param_6");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: element address is fine") {
+    auto r = analyze("<define> fn f(a: [i32]): i32 { let p: (i32) = &a[1]; return @p; } fn main(): i32 { return 0; } <!define>", "array_param_7");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: cannot be assigned whole") {
+    auto r = analyze("<define> fn f(a: [i32], b: [i32]): i32 { a = b; return 0; } fn main(): i32 { return 0; } <!define>", "array_param_8");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: constant index checked for [T, N]") {
+    auto r = analyze("<define> fn f(a: [i32, 3]): i32 { return a[3]; } fn main(): i32 { return 0; } <!define>", "array_param_9");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: .size works on local arrays") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; let n: i64 = a.size; return 0; } <!define>", "array_param_10");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: is read-only") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; a.size = 4; return 0; } <!define>", "array_param_11");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: arrays have no other members") {
+    auto r = analyze("<define> fn main(): i32 { let a: [i32, 3] = [1, 2, 3]; let n: i64 = a.length; return 0; } <!define>", "array_param_12");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array size: not available on pointers") {
+    auto r = analyze("<define> fn main(): i32 { let x: i32 = 1; let p: (i32) = &x; let n: i64 = p.size; return 0; } <!define>", "array_param_13");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: inner arrays need a size") {
+    auto r = analyze("<define> fn f(m: [[i32]]): i32 { return 0; } fn main(): i32 { return 0; } <!define>", "array_param_14");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: array parameter: functions still cannot return arrays") {
+    auto r = analyze("<define> fn f(a: [i32]): [i32] { return a; } fn main(): i32 { return 0; } <!define>", "array_param_15");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+// -- return; -----------------------------------------------------------------
+
+TEST_CASE("analyzer: return: `return;` in a function without a return type") {
+    auto r = analyze("<define> fn f(x: i32) { if x < 0 => return; } fn main(): i32 { f(1); return 0; } <!define>", "return_rule_0");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: `return;` in a function with a return type") {
+    auto r = analyze("<define> fn f(): i32 { return; } fn main(): i32 { return f(); } <!define>", "return_rule_1");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: a value from a function without a return type") {
+    auto r = analyze("<define> fn f() { return 5; } fn main(): i32 { f(); return 0; } <!define>", "return_rule_2");
+    CHECK(r->parseOk);
+    CHECK(!r->analyzeOk);
+}
+
+TEST_CASE("analyzer: return: `return;` in main without a return type") {
+    auto r = analyze("<define> fn main() { return; } <!define>", "return_rule_3");
+    CHECK(r->parseOk);
+    CHECK(r->analyzeOk);
+}
+
+// -- Classes: layouts and fields ------------------------------------------
+
+namespace {
+const Fractal::StructLayout *layoutOf(const AnalyzeResult &r, const std::string &name) {
+    for (const auto &definition : r.program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get()))
+            if (cls->className == name) return &cls->layout;
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("analyzer: class layout aligns each field like C") {
+    auto r = analyze("<define>\nclass S { public a: i32; public b: i64; public c: i32; }\n"
+                     "class T { public s: S; public xs: [i32, 3]; public p: (T); }\n<!define>\nreturn 0;",
+                     "layout_basic");
+    REQUIRE(r->analyzeOk);
+    const auto *s = layoutOf(*r, "S");
+    REQUIRE(s != nullptr);
+    REQUIRE(s->fields.size() == 3);
+    CHECK_EQ(s->fields[0].offset, (int64_t)0);
+    CHECK_EQ(s->fields[1].offset, (int64_t)8);
+    CHECK_EQ(s->fields[2].offset, (int64_t)16);
+    CHECK_EQ(s->size, (int64_t)24);
+    CHECK_EQ(s->alignment, (int64_t)8);
+    const auto *t = layoutOf(*r, "T");
+    REQUIRE(t != nullptr);
+    CHECK_EQ(t->fields[1].offset, (int64_t)24); // after S (24 bytes)
+    CHECK_EQ(t->fields[2].offset, (int64_t)40); // 12 bytes of i32s, then 8-aligned
+    CHECK_EQ(t->size, (int64_t)48);
+}
+
+TEST_CASE("analyzer: a class of only i32 fields is 4-aligned") {
+    auto r = analyze("<define>\nclass V { public x: i32; public y: i32; public z: i32; }\n<!define>\nreturn 0;",
+                     "layout_i32");
+    REQUIRE(r->analyzeOk);
+    const auto *v = layoutOf(*r, "V");
+    REQUIRE(v != nullptr);
+    CHECK_EQ(v->size, (int64_t)12);
+    CHECK_EQ(v->alignment, (int64_t)4);
+}
+
+TEST_CASE("analyzer: layouts do not depend on definition order") {
+    auto r = analyze("<define>\nclass Outer { public x: i32; public in: Inner; }\n"
+                     "class Inner { public a: i64; }\n<!define>\nreturn 0;",
+                     "layout_order");
+    REQUIRE(r->analyzeOk);
+    const auto *outer = layoutOf(*r, "Outer");
+    CHECK_EQ(outer->fields[1].offset, (int64_t)8);
+    CHECK_EQ(outer->size, (int64_t)16);
+}
+
+TEST_CASE("analyzer: a class cannot contain itself, directly or through another") {
+    auto direct = analyze("<define>\nclass A { public a: A; }\n<!define>\nreturn 0;", "self_direct");
+    CHECK(!direct->analyzeOk);
+    CHECK(firstError(*direct).find("cannot contain itself") != std::string::npos);
+    auto mutual = analyze("<define>\nclass A { public b: B; }\nclass B { public a: [A, 2]; }\n<!define>\nreturn 0;",
+                          "self_mutual");
+    CHECK(!mutual->analyzeOk);
+    REQUIRE(mutual->eh.errorCount() == 1);
+    auto pointer = analyze("<define>\nclass A { public next: (A); }\n<!define>\nreturn 0;", "self_pointer");
+    CHECK(pointer->analyzeOk);
+}
+
+TEST_CASE("analyzer: bad fields are reported") {
+    auto dup = analyze("<define>\nclass A { public x: i32; public x: i64; }\n<!define>\nreturn 0;", "field_dup");
+    CHECK(firstError(*dup) == "Field 'x' is already defined in class 'A'");
+    REQUIRE(dup->eh.errors()[0].notes.size() == 1);
+    auto unknown = analyze("<define>\nclass A { public x: Nope; }\n<!define>\nreturn 0;", "field_unknown");
+    CHECK(firstError(*unknown) == "Unknown type 'Nope'");
+    auto open = analyze("<define>\nclass A { public xs: [i32]; }\n<!define>\nreturn 0;", "field_open_array");
+    CHECK(firstError(*open).find("needs a size") != std::string::npos);
+}
+
+TEST_CASE("analyzer: field access types and errors") {
+    const std::string classes = "<define>\nclass P { public x: i32; public y: i64; private id: i32; }\n<!define>\n";
+    CHECK(analyze(classes + "let p: P; p.x = 1; let q: (P) = &p; let y: i64 = q->y; return p.x;", "field_ok")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let p: P; return p.z;", "field_missing")) == "Class 'P' has no field 'z'");
+    CHECK(firstError(*analyze(classes + "let p: P; return p.id;", "field_private"))
+          == "Field 'id' of class 'P' is private; only its methods can use it");
+    CHECK(firstError(*analyze(classes + "let p: P; let q: (P) = &p; return q.x;", "dot_on_pointer"))
+          .find("use '->'") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let p: P; return p->x;", "arrow_on_object"))
+          .find("use '.'") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let n: i32 = 1; return n.x;", "field_of_int")) == "Type 'i32' has no members");
+    CHECK(analyze(classes + "let p: P; let px: (i32) = &p.x; @px = 2; return p.x;", "field_address")->analyzeOk);
+}
+
+TEST_CASE("analyzer: objects are copied, assigned, passed and returned by value") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\nclass Q { public x: i32; }\n";
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q = p; return q.x;", "copy_infer")->analyzeOk);
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q: P = p; return 0;", "copy_typed")->analyzeOk);
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q: P; q = p; return 0;", "assign_whole")->analyzeOk);
+    CHECK(analyze(classes + "fn f(p: P): i32 { return p.x; }\nfn g(): P { let r: P; return r; }\n"
+                            "<!define>\nreturn f(g()) + g().x;", "by_value")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: Q = p; return 0;", "copy_other_class"))
+          == "Cannot initialize 'q' of type 'Q' with a value of type 'P'");
+    CHECK(firstError(*analyze(classes + "fn g(): P { let r: Q; return r; }\n<!define>\nreturn 0;", "return_other_class"))
+          .find("'Q'") != std::string::npos);
+    CHECK(analyze(classes + "fn f(ps: [P]): i32 { return ps[0].x; }\n<!define>\nlet a: [P, 2]; return f(a);",
+                  "array_of_objects_param")->analyzeOk);
+}
+
+TEST_CASE("analyzer: external functions take and return objects with integer fields") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\nclass F { public x: f64; }\n<!define>\n";
+    CHECK(analyze(classes + "<external>\nfn f(p: P): P;\n<!external>\nreturn 0;", "external_object")->analyzeOk);
+    auto param = analyze(classes + "<external>\nfn f(p: F): i32;\n<!external>\nreturn 0;", "external_float_param");
+    CHECK(firstError(*param).find("cannot take an object with floating-point fields") != std::string::npos);
+    auto result = analyze(classes + "<external>\nfn f(): F;\n<!external>\nreturn 0;", "external_float_return");
+    CHECK(firstError(*result).find("cannot return an object with floating-point fields") != std::string::npos);
+}
+
+TEST_CASE("analyzer: the address of an array's .size cannot be taken") {
+    auto r = analyze("let a: [i32, 2]; let p = &a.size; return 0;", "address_of_size");
+    CHECK(!r->analyzeOk);
+    CHECK(firstError(*r).find("'.size'") != std::string::npos);
+}
+
+// -- Classes: methods -------------------------------------------------------
+
+namespace {
+const std::string counter =
+    "<define>\n"
+    "class C {\n"
+    "    private n: i64;\n"
+    "    public add(k: i64): i64 { this->n = this->n + k; return this->bump(); }\n"
+    "    private bump(): i64 { return this->n; }\n"
+    "    public same(o: (C)): i32 { return this->n == o->n; }\n"
+    "}\n"
+    "<!define>\n";
+} // namespace
+
+TEST_CASE("analyzer: methods are functions Class.method with a hidden this") {
+    auto r = analyze(counter + "let c: C; let p: (C) = &c; c.add(1); return p->add(2);", "method_ok");
+    REQUIRE(r->analyzeOk);
+    const auto *layout = layoutOf(*r, "C");
+    REQUIRE(layout != nullptr);
+    REQUIRE(layout->methods.size() == 3);
+    CHECK(layout->methods[0].symbol == "C.add");
+    CHECK(layout->methods[1].isPrivate);
+    for (const auto &definition : r->program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get())) {
+            auto *add = dynamic_cast<Fractal::FunctionDefinition *>(cls->definitions[1].first.get());
+            REQUIRE(add != nullptr);
+            CHECK(add->nameToken.value == "C.add");
+            CHECK(add->methodName == "add");
+            REQUIRE(add->parameterList.size() == 2); // this, k
+            CHECK(add->parameterList[0]->type->typeName() == "(C)");
+        }
+}
+
+TEST_CASE("analyzer: private members are usable only from the class's methods") {
+    CHECK(analyze(counter + "let c: C; return c.add(1);", "private_inside")->analyzeOk);
+    CHECK(firstError(*analyze(counter + "let c: C; return c.bump();", "private_method"))
+          == "Method 'bump' of class 'C' is private; only its methods can call it");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.n;", "private_field_outside"))
+          .find("is private") != std::string::npos);
+}
+
+TEST_CASE("analyzer: method call errors name the method, not its function") {
+    CHECK(firstError(*analyze(counter + "let c: C; return c.add(1, 2);", "method_arity"))
+          == "'C.add' expects 1 argument, but got 2");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.add(\"s\");", "method_arg_type"))
+          == "Argument 1 of 'C.add' must be 'i64', got 'str'");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.nope();", "method_missing"))
+          == "Class 'C' has no method 'nope'");
+    CHECK(firstError(*analyze(counter + "let c: C; return c.n();", "field_called"))
+          .find("is a field of class 'C', not a method") != std::string::npos);
+    CHECK(firstError(*analyze(counter + "let c: C; let p: (C) = &c; return p.add(1);", "method_dot_pointer"))
+          .find("use '->'") != std::string::npos);
+    CHECK(firstError(*analyze(counter + "let c: C; c.add(1) = 2; return 0;", "assign_method_call"))
+          == "Cannot assign to the result of a method call");
+}
+
+TEST_CASE("analyzer: this inside and outside methods") {
+    CHECK(firstError(*analyze("return this->x;", "this_outside")) == "'this' can only be used inside a method");
+    auto reassign = analyze("<define>\nclass A { public f() { this = &null; } }\n<!define>\nreturn 0;", "this_const");
+    CHECK(firstError(*reassign) == "Cannot assign to constant 'this'");
+    auto noReturn = analyze("<define>\nclass A { public f(): i32 { } }\n<!define>\nreturn 0;", "method_no_return");
+    CHECK(firstError(*noReturn) == "Method 'f' of class 'A' does not return a value on every path");
+}
+
+TEST_CASE("analyzer: members share one namespace per class") {
+    auto r = analyze("<define>\nclass A { public x: i32; public x(): i32 { return 1; } }\n<!define>\nreturn 0;",
+                     "member_clash");
+    CHECK(!r->analyzeOk);
+    REQUIRE(r->eh.errorCount() == 1);
+    CHECK(firstError(*r) == "'x' is already defined in class 'A'");
+    auto twice = analyze("<define>\nclass A { public f() { } public f() { } }\n<!define>\nreturn 0;", "method_twice");
+    REQUIRE(twice->eh.errorCount() == 1);
+}
+
+TEST_CASE("analyzer: a method may share its name with a function or another class's method") {
+    auto r = analyze("<define>\nfn get(): i32 { return 1; }\n"
+                     "class A { public get(): i32 { return 2; } }\nclass B { public get(): i32 { return 3; } }\n"
+                     "<!define>\nlet a: A; let b: B; return get() + a.get() + b.get();",
+                     "method_names");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: inside a method, a member's name alone means this->member") {
+    auto r = analyze("<define>\nclass A {\n    public x: i32;\n    private y: i32;\n"
+                     "    public f(): i32 { x = 2; y = x + 1; return g() + y; }\n"
+                     "    private g(): i32 { return x; }\n}\n<!define>\nreturn 0;",
+                     "implicit_this");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: locals and parameters hide members; members hide globals") {
+    // `x` is the parameter; `this->x` is still the field.
+    CHECK(analyze("<define>\nclass A { public x: i64; public set(x: i32) { this->x = x; } }\n<!define>\nreturn 0;",
+                  "param_hides_field")->analyzeOk);
+    // The global constant x is hidden by the field x, which can be assigned.
+    CHECK(analyze("<define>\nconst x: i32 = 1;\nfn g(): i32 { return 1; }\n"
+                  "class A { public x: i32; public g(): (A) { return this; } public f() { x = 5; let a: (A) = g(); } }\n"
+                  "<!define>\nreturn x;",
+                  "field_hides_global")->analyzeOk);
+    // Outside methods nothing changes.
+    CHECK(firstError(*analyze("<define>\nclass A { public x: i32; }\n<!define>\nreturn x;", "no_implicit_outside"))
+          == "Undefined name 'x'");
+}
+
+TEST_CASE("analyzer: field initial values are checked constants") {
+    auto r = analyze("<define>\nclass A { public x: i32 = 3; public p: (A) = &null; public xs: [i64, 3] = [1, -2, 3]; }\n"
+                     "<!define>\nreturn 0;", "field_initial");
+    REQUIRE(r->analyzeOk);
+    const auto *a = layoutOf(*r, "A");
+    REQUIRE(a != nullptr);
+    CHECK(a->fields[0].initial == std::vector<int64_t>{3});
+    CHECK(a->fields[1].initial == std::vector<int64_t>{0});
+    CHECK(a->fields[2].initial == (std::vector<int64_t>{1, -2, 3}));
+
+    const std::string pre = "<define>\nfn f(): i32 { return 1; }\nclass B { public b: i32; }\n";
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = f(); }\n<!define>\nreturn 0;", "field_initial_call"))
+          == "The initial value of field 'x' must be an integer constant");
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = \"s\"; }\n<!define>\nreturn 0;", "field_initial_type"))
+          == "Cannot initialize field 'x' of type 'i32' with a value of type 'str'");
+    CHECK(firstError(*analyze(pre + "class A { public x: B = 1; }\n<!define>\nreturn 0;", "field_initial_object"))
+          .find("cannot have an initial value") != std::string::npos);
+    CHECK(!analyze(pre + "class A { public xs: [i32, 3] = [1, 2]; }\n<!define>\nreturn 0;", "field_initial_length")
+               ->analyzeOk);
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = [1]; }\n<!define>\nreturn 0;", "field_initial_literal"))
+          .find("with an array literal") != std::string::npos);
+}
+
+// -- Object literals and equality -------------------------------------------
+
+TEST_CASE("analyzer: object literals check their fields") {
+    const std::string classes = "<define>\nclass V { public x: i32; public y: i64 = 2; private id: i32;"
+                                " public f(): V { return V { id: 1 }; } }\nclass W { public v: V; public xs: [i32, 2]; }\n<!define>\n";
+    CHECK(analyze(classes + "let a = V { x: 1 }; let b = W { v: a, xs: [1, 2] }; let c = W { v: V { y: 3 } };"
+                            " return a.x + V { }.x;", "literal_ok")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let a = Nope { x: 1 }; return 0;", "literal_unknown_class"))
+          == "Unknown class 'Nope'");
+    CHECK(firstError(*analyze(classes + "let a = V { z: 1 }; return 0;", "literal_unknown_field"))
+          == "Class 'V' has no field 'z'");
+    CHECK(firstError(*analyze(classes + "let a = V { f: 1 }; return 0;", "literal_method"))
+          == "'f' is a method of class 'V', not a field");
+    CHECK(firstError(*analyze(classes + "let a = V { id: 1 }; return 0;", "literal_private"))
+          .find("is private") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let a = V { x: 1, x: 2 }; return 0;", "literal_twice"))
+          == "Field 'x' is given twice");
+    CHECK(firstError(*analyze(classes + "let a = V { x: \"s\" }; return 0;", "literal_type"))
+          == "Field 'x' of class 'V' is 'i32', got 'str'");
+    CHECK(!analyze(classes + "let a = W { xs: [1, 2, 3] }; return 0;", "literal_array_size")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let a = V { x: [1] }; return 0;", "literal_array_scalar"))
+          .find("cannot take an array literal") != std::string::npos);
+}
+
+TEST_CASE("analyzer: globals take constant object literals") {
+    const std::string classes = "<define>\nclass V { public x: i32; public y: i64 = 2; }\n";
+    auto r = analyze(classes + "let g = V { x: 5 };\nlet gs: [V, 2] = [V { x: 1 }, V { y: 7 }];\n<!define>\nreturn 0;",
+                     "literal_global");
+    REQUIRE(r->analyzeOk);
+    CHECK(firstError(*analyze(classes + "fn f(): i32 { return 1; }\nlet g = V { x: f() };\n<!define>\nreturn 0;",
+                              "literal_global_not_constant"))
+          .find("must be initialized with an integer constant") != std::string::npos);
+}
+
+TEST_CASE("analyzer: objects compare with == and != only, same class only") {
+    const std::string classes = "<define>\nclass V { public x: i32; }\nclass W { public x: i32; }\n<!define>\nlet a: V; let b: V; let w: W;\n";
+    CHECK(analyze(classes + "return (a == b) + (a != V { x: 1 });", "object_equal")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "return a < b;", "object_less")) == "Cannot use '<' between 'V' and 'V'");
+    CHECK(firstError(*analyze(classes + "return a == w;", "object_other_class")) == "Cannot use '==' between 'V' and 'W'");
+    CHECK(firstError(*analyze(classes + "return a + b;", "object_plus")) == "Cannot use '+' between 'V' and 'V'");
 }

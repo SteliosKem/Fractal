@@ -1,651 +1,542 @@
 // CodeGenerator.cpp
-// Visitor-based IR code generator. Each visit() emits instructions into
-// m_currentList; expression visit() methods also stash their result on
-// m_result for the parent to read via generate().
+// IR -> x86-64 lowering, calling conventions and instruction legalization.
+// The AST -> IR half lives in IR/IRBuilder.cpp.
 
 #include "CodeGenerator.h"
+#include "IR/IRBuilder.h"
 
 namespace Fractal {
 
-    // -- Type sizing ------------------------------------------------------------
-
-    static Size getTypeSize(TypePtr type) {
-        switch (type->typeInfo()) {
-        case TypeInfo::Fundamental: {
-            auto fundamentalType = std::static_pointer_cast<const FundamentalType>(type);
-            switch (fundamentalType->type) {
-            case BasicType::I32:
-            case BasicType::U32:
-            case BasicType::F32:
-                return Size::DWord;
-            case BasicType::I64:
-            case BasicType::U64:
-            case BasicType::F64:
-            case BasicType::String:    // a pointer into .rodata — 8 bytes
-                return Size::QWord;
-            default:
-                return Size::DWord;
-            }
+    static ComparisonType comparisonType(IR::Cond cond) {
+        switch (cond) {
+        case IR::Cond::Equal:        return ComparisonType::Equal;
+        case IR::Cond::NotEqual:     return ComparisonType::NotEqual;
+        case IR::Cond::Less:         return ComparisonType::Less;
+        case IR::Cond::LessEqual:    return ComparisonType::LessEqual;
+        case IR::Cond::Greater:      return ComparisonType::Greater;
+        case IR::Cond::GreaterEqual: return ComparisonType::GreaterEqual;
+        case IR::Cond::Below:        return ComparisonType::Below;
         }
-        case TypeInfo::Pointer:
-        case TypeInfo::Array:
-        case TypeInfo::Function:
-            return Size::QWord;
-        default:
-            return Size::DWord;
-        }
+        return ComparisonType::None;
     }
 
-    // Returns the byte-size of an expression's value as the SemanticAnalyzer
-    // determined it. Falls back to DWord if the expression has no resolved
-    // type, which only happens before the analyzer has run (e.g. when codegen
-    // is invoked on partial AST in tests).
-    static Size resultSize(const Expression& e) {
-        return e.expressionType ? getTypeSize(e.expressionType) : Size::DWord;
+    // Registers handed to the allocator, in preference order. All are
+    // callee-saved, so values survive calls. rsi / rdi are callee-saved only
+    // on Windows (on System V they pass arguments).
+    static std::vector<Register> allocatableRegisters(Platform platform) {
+        std::vector<Register> pool{Register::BX, Register::R12, Register::R13,
+                                   Register::R14, Register::R15};
+        if (platform == Platform::Win) {
+            pool.push_back(Register::SI);
+            pool.push_back(Register::DI);
+        }
+        return pool;
     }
 
-    static ComparisonType getComparisonType(TokenType tokType) {
-        switch (tokType) {
-        case EQUAL_EQUAL:
-            return ComparisonType::Equal;
-        case BANG_EQUAL:
-            return ComparisonType::NotEqual;
-        case GREATER:
-            return ComparisonType::Greater;
-        case GREATER_EQUAL:
-            return ComparisonType::GreaterEqual;
-        case LESS:
-            return ComparisonType::Less;
-        case LESS_EQUAL:
-            return ComparisonType::LessEqual;
-        default:
-            return ComparisonType::None;
-        }
+    // Caller-saved registers handed to the allocator, for temps that are not
+    // live across a call. rdx is left out (cdq / idiv write it), as are the
+    // lowering's scratch registers rax, r10 and r11.
+    static std::vector<Register> callerSavedRegisters(Platform platform) {
+        if (platform == Platform::Win)
+            return {Register::CX, Register::R8, Register::R9};
+        return {Register::CX, Register::SI, Register::DI, Register::R8, Register::R9};
+    }
+
+    static const char* registerName(Register r) {
+        static const char* names[] = {"rbx?", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp",
+                                      "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+        return r == Register::AX ? "rax" : names[(int)r];
+    }
+
+    static std::vector<Register> argumentRegisters(Platform platform) {
+        return platform == Platform::Win
+            ? std::vector<Register>{Register::CX, Register::DX, Register::R8, Register::R9}
+            : std::vector<Register>{Register::DI, Register::SI, Register::DX,
+                                    Register::CX, Register::R8, Register::R9};
     }
 
     // -- Entry point ------------------------------------------------------------
 
     const InstructionList& CodeGenerator::generate(const ProgramFile& program, Platform platform) {
-        // m_program is borrowed for the duration of this call only; the AST is
-        // owned by the caller via unique_ptr, so we keep a non-owning pointer.
-        m_program = const_cast<ProgramFile*>(&program);
         m_instructions.clear();
+        m_allocationSummary.clear();
         m_platform = platform;
-        m_currentList = &m_instructions;
 
-        for (auto& definition : program.definitions) {
-            definition->accept(*this);
-        }
+        // AST -> IR.
+        IRBuilder::Options options;
+        options.boundsChecks = m_boundsChecks;
+        options.reportWithDprintf = platform != Platform::Win;
+        options.windowsABI = platform == Platform::Win;
+        options.sourceRoot = m_sourceRoot;
+        IRBuilder builder(m_errorHandler, options);
+        m_ir = builder.build(program);
 
-        // Two-pass legalization: validateMove may insert `movsx` shimmed by an
-        // extra `mov` that itself violates size-match rules. The second pass
-        // resolves the inserted instructions. This is fragile (a future shim
-        // requiring three passes would silently break) and the right fix is
-        // to make the move factory emit legal instructions directly, or to
-        // run a proper fixed-point legalization. Tracked as a TODO.
-        validateInstructions(&m_instructions);
-        validateInstructions(&m_instructions);
+        // IR -> x86, one function at a time.
+        for (const auto& function : m_ir.functions)
+            lowerFunction(function);
+
+        // Legalization runs to a fixed point: a pass may insert helper
+        // instructions that themselves need legalizing, so repeat until a
+        // pass inserts nothing. Every validator is idempotent, so this
+        // terminates; the iteration cap only guards against a future bug.
+        auto countInstructions = [](const InstructionList& list) {
+            size_t count = 0;
+            for (const auto& instr : list) {
+                count++;
+                if (instr->getType() == InstructionType::FunctionDefinition)
+                    count += static_cast<FunctionDefInstruction*>(instr.get())->instructions.size();
+            }
+            return count;
+        };
+        size_t before = 0;
+        int passes = 0;
+        do {
+            before = countInstructions(m_instructions);
+            validateInstructions(&m_instructions);
+        } while (countInstructions(m_instructions) != before && ++passes < 16);
+        if (passes >= 16 && m_errorHandler)
+            m_errorHandler->reportError({"Internal error: instruction legalization did not converge", {}});
 
         return m_instructions;
     }
 
-    // -- Generate helper --------------------------------------------------------
+    // -- IR values -> x86 operands ---------------------------------------------
 
-    // RAII guard that redirects emit() to a new InstructionList for the
-    // lifetime of the guard, then restores the previous target. Used so
-    // visit(FunctionDefinition&) (and any future nested-emission visitor)
-    // can't forget to put m_currentList back even on early return / exception.
-    struct ScopedEmitTarget {
-        CodeGenerator& gen;
-        InstructionList* previous;
-        ScopedEmitTarget(CodeGenerator& g, InstructionList* newList)
-            : gen{g}, previous{g.m_currentList} {
-            g.m_currentList = newList;
+    OperandPtr CodeGenerator::operand(const IR::Value& value) {
+        switch (value.kind) {
+        case IR::ValueKind::Constant:
+            return intConst(value.constant);
+        case IR::ValueKind::Temp: {
+            Size size = m_function->temps[value.id].size;
+            auto allocated = m_allocation.registers.find(value.id);
+            if (allocated != m_allocation.registers.end())
+                return reg(allocated->second, size);
+            // Not allocated: the temp owns one stack slot, created on first use.
+            auto it = m_tempSlots.find(value.id);
+            if (it != m_tempSlots.end()) return it->second;
+            OperandPtr slot = std::make_shared<TempOperand>(allocateStack(size), size);
+            m_tempSlots[value.id] = slot;
+            return slot;
         }
-        ScopedEmitTarget(const ScopedEmitTarget&) = delete;
-        ScopedEmitTarget& operator=(const ScopedEmitTarget&) = delete;
-        ~ScopedEmitTarget() { gen.m_currentList = previous; }
-    };
-
-    // Reports an "unimplemented codegen for X" error and clears m_result.
-    // Used as the body of every visit() that doesn't lower yet, so a missing
-    // feature surfaces as a hard error instead of silently corrupting output.
-    void CodeGenerator::notImplemented(const std::string& nodeName, const Position& pos) {
-        if (m_errorHandler)
-            m_errorHandler->reportError(
-                {"Code generation for '" + nodeName + "' is not implemented yet", pos});
-        m_result = nullptr;
-    }
-
-    OperandPtr CodeGenerator::generate(Expression* expression) {
-        if (!expression)
+        case IR::ValueKind::Global:
+            return std::make_shared<GlobalOperand>(value.symbol, value.size);
+        case IR::ValueKind::StackObject: {
+            auto it = m_objectOffsets.find(value.id);
+            int64_t base = it != m_objectOffsets.end()
+                ? it->second
+                : (m_objectOffsets[value.id] = allocateBytes(m_function->stackObjects[value.id]));
+            // The object's first byte is [rbp - base]; byte k is [rbp - (base - k)].
+            return std::make_shared<TempOperand>(base - value.offset, value.size);
+        }
+        default:
             return nullptr;
-        OperandPtr saved = std::move(m_result);
-        m_result.reset();
-        expression->accept(*this);
-        OperandPtr result = std::move(m_result);
-        m_result = std::move(saved);
-        return result;
+        }
     }
 
-    // -- Definitions ------------------------------------------------------------
+    void CodeGenerator::emit(InstructionPtr instr) {
+        // `mov r, r` within one register does nothing useful: temps that the
+        // allocator put in one register produce these. That includes
+        // truncation (`mov ecx, rcx`): the low bits are already in place and
+        // narrower temps never read the upper ones.
+        if (instr->getType() == InstructionType::Move) {
+            auto* m = static_cast<MoveInstruction*>(instr.get());
+            if (m->source && m->destination
+                && m->source->getType() == OperandType::Register
+                && m->destination->getType() == OperandType::Register
+                && (int)m->destSize <= (int)m->srcSize
+                && static_cast<const RegisterOperand*>(m->source.get())->reg
+                       == static_cast<const RegisterOperand*>(m->destination.get())->reg)
+                return;
+        }
+        m_currentList->push_back(std::move(instr));
+    }
 
-    void CodeGenerator::visit(FunctionDefinition& node) {
-        // Save current local variable map
-        auto savedVars = std::move(m_localVarMap);
-        m_localVarMap.clear();
+    Register CodeGenerator::addressRegister(const IR::Value& address) {
+        OperandPtr op = operand(address);
+        if (op->getType() == OperandType::Register)
+            return std::static_pointer_cast<const RegisterOperand>(op)->reg;
+        emit(move(op, reg(Register::R10, Size::QWord)));
+        return Register::R10;
+    }
 
+    OperandPtr CodeGenerator::lowByte(const IR::Value& temp) {
+        OperandPtr full = operand(temp);
+        if (full->getType() == OperandType::Register)
+            return reg(std::static_pointer_cast<const RegisterOperand>(full)->reg, Size::Byte);
+        auto slot = std::static_pointer_cast<const TempOperand>(full);
+        return std::make_shared<TempOperand>(slot->stackOffset, Size::Byte);
+    }
+
+    void CodeGenerator::emitParallelMoves(std::vector<RegisterMove> moves) {
+        auto readsRegister = [](const OperandPtr& op, Register r) {
+            return op->getType() == OperandType::Register
+                && static_cast<const RegisterOperand*>(op.get())->reg == r;
+        };
+        while (!moves.empty()) {
+            // Emit any move whose destination no other pending move reads.
+            bool progress = false;
+            for (size_t k = 0; k < moves.size(); k++) {
+                bool destinationNeeded = false;
+                for (size_t j = 0; j < moves.size(); j++)
+                    if (j != k && readsRegister(moves[j].source, moves[k].destination))
+                        destinationNeeded = true;
+                if (destinationNeeded) continue;
+                emit(move(moves[k].source, reg(moves[k].destination, moves[k].size)));
+                moves.erase(moves.begin() + (long)k);
+                progress = true;
+                break;
+            }
+            if (progress) continue;
+
+            // Only cycles are left: save one destination's current value in
+            // r10 and let its readers take it from there.
+            Register blocked = moves.front().destination;
+            emit(move(reg(blocked, Size::QWord), reg(Register::R10, Size::QWord)));
+            for (auto& m : moves)
+                if (readsRegister(m.source, blocked))
+                    m.source = reg(Register::R10, m.source->getSize());
+        }
+    }
+
+    void CodeGenerator::restoreCalleeSaved() {
+        for (const auto& [r, slot] : m_savedRegisters)
+            emit(move(slot, reg(r, Size::QWord)));
+    }
+
+    // -- Functions --------------------------------------------------------------
+
+    void CodeGenerator::lowerFunction(const IR::Function& function) {
+        m_function = &function;
         m_currentStackIndex = 0;
-        auto funcInstr =
-            std::make_unique<FunctionDefInstruction>(node.nameToken.value, InstructionList{});
-
-        std::vector<Register> argumentRegisters =
-            (m_platform == Platform::Win)
-                ? std::vector<Register>{Register::CX, Register::DX, Register::R8, Register::R9}
-                : std::vector<Register>{Register::DI, Register::SI, Register::DX,
-                                        Register::CX, Register::R8, Register::R9};
-
-        bool addToStack = node.parameterList.size() > argumentRegisters.size();
-        size_t inRegs = addToStack ? argumentRegisters.size() : node.parameterList.size();
-
-        // Redirect emit() to write into the function's own instruction list
-        // for the scoped block below; ScopedEmitTarget restores m_currentList
-        // when the block exits. This keeps the rest of the function readable
-        // without leaking the redirect into the final emit(std::move(funcInstr)).
-        {
-        ScopedEmitTarget _target{*this, &funcInstr->instructions};
-
-        for (size_t i = 0; i < inRegs; i++) {
-            Size paramSize = getTypeSize(node.parameterList[i]->type);
-            OperandPtr stackParam =
-                std::make_shared<TempOperand>(allocateStack(paramSize), paramSize);
-            emit(move(reg(argumentRegisters[i], paramSize), stackParam));
-            m_localVarMap[node.parameterList[i]->nameToken.value] = stackParam;
-        }
-
-        if (addToStack) {
-            for (int64_t i = (int64_t)node.parameterList.size() - 1;
-                 i >= (int64_t)argumentRegisters.size(); i--) {
-                m_localVarMap[node.parameterList[i]->nameToken.value] =
-                    std::make_shared<TempOperand>(-(i - (int64_t)argumentRegisters.size() + 2) * 8,
-                                                  getTypeSize(node.parameterList[i]->type));
+        m_tempSlots.clear();
+        m_objectOffsets.clear();
+        m_savedRegisters.clear();
+        // Hints: a parameter prefers the register it arrives in, and a call
+        // argument the register it is passed in, so those moves vanish.
+        std::unordered_map<uint32_t, Register> hints;
+        std::vector<Register> argRegs = argumentRegisters(m_platform);
+        for (size_t i = 0; i < function.params.size() && i < argRegs.size(); i++)
+            hints.emplace(function.params[i].id, argRegs[i]);
+        for (const auto& in : function.body) {
+            if (in.op != IR::Op::Call) continue;
+            size_t r = 0;
+            for (size_t i = 0; i < in.args.size() && r < argRegs.size(); i++) {
+                if (i < in.argOnStack.size() && in.argOnStack[i]) continue;
+                if (in.args[i].isTemp()) hints.emplace(in.args[i].id, argRegs[r]);
+                r++;
             }
         }
 
-        if (node.functionBody)
-            node.functionBody->accept(*this);
+        m_allocation = m_registerAllocation
+            ? allocateRegisters(function, allocatableRegisters(m_platform),
+                                callerSavedRegisters(m_platform), hints)
+            : RegisterAllocation{};
 
-        funcInstr->stackAlloc = m_currentStackIndex;
+        auto funcInstr = std::make_unique<FunctionDefInstruction>(function.name, InstructionList{});
+        funcInstr->line = function.line;
+        funcInstr->file = function.file;
+        // The prologue and parameter moves belong to the definition's line
+        // (the emitter writes its marker after the label).
+        m_lastLine = function.line;
+        m_currentList = &funcInstr->instructions;
 
-        // Implicit `return 0` if control flow falls off the end.
-        emit(move(intConst(0), reg(Register::AX, Size::DWord)));
-        emit(std::make_unique<ReturnInstruction>());
-        } // ScopedEmitTarget destructor restores m_currentList to the outer list
-
-        // Now emit the assembled function instruction into the program's list.
-        emit(std::move(funcInstr));
-
-        // Restore local variable map
-        m_localVarMap = std::move(savedVars);
-    }
-
-    void CodeGenerator::visit(VariableDefinition& node) {
-        Size varSize = getTypeSize(node.variableType);
-        OperandPtr varPtr = std::make_shared<TempOperand>(allocateStack(varSize), varSize);
-        m_localVarMap[node.nameToken.value] = varPtr;
-
-        if (node.initializer) {
-            OperandPtr init = generate(node.initializer.get());
-            if (init)
-                emit(move(init, varPtr));
-        }
-    }
-
-    void CodeGenerator::visit(ClassDefinition& node) {
-        (void)node; // class bodies are not lowered yet
-    }
-
-    void CodeGenerator::visit(DecoratedDefinition& node) {
-        if (node.decorator == Decorator::External) {
-            m_externals.push_back(node.definition->getName());
-        }
-    }
-
-    // -- Statements -------------------------------------------------------------
-
-    void CodeGenerator::visit(NullStatement& node) {
-        (void)node;
-    }
-
-    void CodeGenerator::visit(CompoundStatement& node) {
-        for (auto& s : node.statements)
-            if (s)
-                s->accept(*this);
-    }
-
-    void CodeGenerator::visit(ExpressionStatement& node) {
-        generate(node.expression.get());
-    }
-
-    void CodeGenerator::visit(ReturnStatement& node) {
-        OperandPtr result = generate(node.expression.get());
-        if (result) {
-            // Use the expression's own type rather than a hardcoded DWord so
-            // i64/pointer returns end up in RAX, not just EAX.
-            Size sz = node.expression ? resultSize(*node.expression) : Size::DWord;
-            emit(move(result, reg(Register::AX, sz)));
-        }
-        emit(std::make_unique<ReturnInstruction>());
-    }
-
-    void CodeGenerator::visit(IfStatement& node) {
-        uint64_t index = generateIfIndex();
-        std::string falseLabel = ".IF" + std::to_string(index);
-        std::string endLabel = ".IE" + std::to_string(index);
-
-        if (!node.elseBody)
-            falseLabel = endLabel;
-
-        OperandPtr cond = generate(node.condition.get());
-        emit(cmp(cond, intConst(0)));
-        emit(jmp(falseLabel, ComparisonType::Equal));
-        if (node.ifBody)
-            node.ifBody->accept(*this);
-
-        if (node.elseBody) {
-            emit(jmp(endLabel, ComparisonType::None));
-            emit(label(falseLabel));
-            node.elseBody->accept(*this);
-        }
-        emit(label(endLabel));
-    }
-
-    void CodeGenerator::visit(LoopStatement& node) {
-        uint64_t index = generateIfIndex();
-        std::string startLabel = ".LS" + std::to_string(index);
-        std::string exitLabel = ".LE" + std::to_string(index);
-
-        m_loopStack.push_back({startLabel, exitLabel});
-
-        emit(label(startLabel));
-        if (node.loopBody)
-            node.loopBody->accept(*this);
-        emit(jmp(startLabel, ComparisonType::None));
-        emit(label(exitLabel));
-
-        m_loopStack.pop_back();
-    }
-
-    void CodeGenerator::visit(WhileStatement& node) {
-        uint64_t index = generateIfIndex();
-        std::string startLabel = ".LS" + std::to_string(index);
-        std::string exitLabel = ".LE" + std::to_string(index);
-
-        m_loopStack.push_back({startLabel, exitLabel});
-
-        emit(label(startLabel));
-        OperandPtr cond = generate(node.condition.get());
-        emit(cmp(cond, intConst(0)));
-        emit(jmp(exitLabel, ComparisonType::Equal));
-        if (node.loopBody)
-            node.loopBody->accept(*this);
-        emit(jmp(startLabel, ComparisonType::None));
-        emit(label(exitLabel));
-
-        m_loopStack.pop_back();
-    }
-
-    void CodeGenerator::visit(BreakStatement& node) {
-        (void)node;
-        if (m_loopStack.empty())
-            return;
-        emit(jmp(m_loopStack.back().exitLabel, ComparisonType::None));
-    }
-
-    void CodeGenerator::visit(ContinueStatement& node) {
-        (void)node;
-        if (m_loopStack.empty())
-            return;
-        emit(jmp(m_loopStack.back().startLabel, ComparisonType::None));
-    }
-
-    // -- Expressions: leaves ----------------------------------------------------
-
-    void CodeGenerator::visit(IntegerLiteral& node) {
-        m_result = intConst(node.value);
-    }
-
-    void CodeGenerator::visit(FloatLiteral& node) {
-        notImplemented("FloatLiteral", node.position);
-    }
-
-    void CodeGenerator::visit(StringLiteral& node) {
-        std::string label = internString(node.value);
-        OperandPtr slot = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
-        OperandPtr scratch = reg(Register::R10, Size::QWord);
-        emit(std::make_unique<LeaLabelInstruction>(label, scratch));
-        emit(move(scratch, slot));
-        m_result = slot;
-    }
-
-    void CodeGenerator::visit(CharacterLiteral& node) {
-        notImplemented("CharacterLiteral", node.position);
-    }
-
-    void CodeGenerator::visit(ArrayList& node) {
-        (void)node;
-        notImplemented("ArrayList", {});
-    }
-
-    void CodeGenerator::visit(Identifier& node) {
-        m_result = m_localVarMap[node.idToken.value];
-    }
-
-    // -- Expressions: composites ------------------------------------------------
-
-    void CodeGenerator::visit(UnaryOperation& node) {
-        Size sz = resultSize(node);
-        auto destination = std::make_shared<TempOperand>(allocateStack(sz), sz);
-        OperandPtr inner = generate(node.expression.get());
-        if (inner)
-            emit(move(inner, destination));
-
-        switch (node.operatorToken.type) {
-        case MINUS:
-            emit(negate(destination));
-            break;
-        case TILDE:
-            emit(bitwiseNot(destination));
-            break;
-        default:
-            break;
+        // Save the callee-saved registers this function will overwrite.
+        for (Register r : m_allocation.usedRegisters) {
+            OperandPtr slot = std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
+            m_savedRegisters.push_back({r, slot});
+            emit(move(reg(r, Size::QWord), slot));
         }
 
-        m_result = destination;
-    }
-
-    void CodeGenerator::visit(BinaryOperation& node) {
-        switch (node.operatorToken.type) {
-        case PLUS:
-        case MINUS:
-        case STAR:
-            m_result = arithmetic(node);
-            return;
-        case SLASH:
-            m_result = idiv(node);
-            return;
-        case LESS:
-        case LESS_EQUAL:
-        case GREATER:
-        case GREATER_EQUAL:
-        case EQUAL_EQUAL:
-        case BANG_EQUAL:
-            m_result = relational(node);
-            return;
-        case OR:
-        case AND:
-            m_result = logical(node);
-            return;
-        default:
-            notImplemented(
-                "BinaryOperation '" + node.operatorToken.value + "'",
-                node.operatorToken.position);
-            return;
+        // For `-v`: which temp lives in which register.
+        m_allocationSummary += "fn " + function.name + ":";
+        for (uint32_t t = 0; t < function.temps.size(); t++) {
+            auto it = m_allocation.registers.find(t);
+            if (it == m_allocation.registers.end()) continue;
+            m_allocationSummary += " t" + std::to_string(t)
+                + (function.temps[t].name.empty() ? "" : "." + function.temps[t].name)
+                + "=" + registerName(it->second);
         }
-    }
+        m_allocationSummary += "\n";
 
-    OperandPtr CodeGenerator::arithmetic(BinaryOperation& node) {
-        Size sz = resultSize(node);
-        auto destination = std::make_shared<TempOperand>(allocateStack(sz), sz);
-        OperandPtr leftOp = generate(node.left.get());
-        if (leftOp)
-            emit(move(leftOp, destination));
-
-        switch (node.operatorToken.type) {
-        case PLUS:
-            emit(add(destination, generate(node.right.get())));
-            break;
-        case MINUS:
-            emit(sub(destination, generate(node.right.get())));
-            break;
-        case STAR:
-            emit(mul(destination, generate(node.right.get())));
-            break;
-        default:
-            break;
+        // Parameters: the first N arrive in registers and are copied to their
+        // slots; the rest already sit on the caller's stack above the return
+        // address ([rbp + 16]; on Windows above the 32-byte shadow space).
+        // Parameters that live in memory are stored first, while every
+        // argument register still holds its incoming value; the ones that
+        // live in registers are then filled as one parallel move (a parameter
+        // may be allocated to another parameter's argument register).
+        std::vector<Register> registers = argumentRegisters(m_platform);
+        int64_t firstStackArg = 16 + (m_platform == Platform::Win ? 32 : 0);
+        // Parameters the body never reads need no copy at all.
+        std::vector<bool> used(function.temps.size(), false);
+        for (const auto& in : function.body) {
+            for (const IR::Value* v : {&in.a, &in.b})
+                if (v->isTemp()) used[v->id] = true;
+            for (const auto& arg : in.args)
+                if (arg.isTemp()) used[arg.id] = true;
         }
-        return destination;
-    }
 
-    OperandPtr CodeGenerator::relational(BinaryOperation& node) {
-        auto destination = std::make_shared<TempOperand>(allocateStack(Size::DWord), Size::Byte);
-        ComparisonType type = getComparisonType(node.operatorToken.type);
-        OperandPtr leftOp = generate(node.left.get());
-        OperandPtr rightOp = generate(node.right.get());
-        emit(cmp(leftOp, rightOp));
-        emit(set(destination, type));
-        return destination;
-    }
-
-    OperandPtr CodeGenerator::logical(BinaryOperation& node) {
-        auto destination = std::make_shared<TempOperand>(allocateStack(Size::DWord), Size::DWord);
-
-        uint64_t index = generateComparisonIndex();
-        std::string falseLabel = ".CF" + std::to_string(index);
-        std::string trueLabel = ".CT" + std::to_string(index);
-        std::string endLabel = ".CE" + std::to_string(index);
-
-        if (node.operatorToken.type == AND) {
-            OperandPtr a = generate(node.left.get());
-            emit(cmp(a, intConst(0)));
-            emit(jmp(falseLabel, ComparisonType::Equal));
-            OperandPtr b = generate(node.right.get());
-            emit(cmp(b, intConst(0)));
-            emit(jmp(falseLabel, ComparisonType::Equal));
-
-            emit(move(intConst(1), destination));
-            emit(jmp(endLabel, ComparisonType::None));
-            emit(label(falseLabel));
-            emit(move(intConst(0), destination));
-        } else {
-            OperandPtr a = generate(node.left.get());
-            emit(cmp(a, intConst(1)));
-            emit(jmp(trueLabel, ComparisonType::Equal));
-            OperandPtr b = generate(node.right.get());
-            emit(cmp(b, intConst(1)));
-            emit(jmp(trueLabel, ComparisonType::Equal));
-
-            emit(move(intConst(0), destination));
-            emit(jmp(endLabel, ComparisonType::None));
-            emit(label(trueLabel));
-            emit(move(intConst(1), destination));
-        }
-        emit(label(endLabel));
-
-        return destination;
-    }
-
-    OperandPtr CodeGenerator::idiv(BinaryOperation& node) {
-        Size sz = resultSize(node);
-        OperandPtr rightOp = generate(node.right.get());
-        auto temp = std::make_shared<TempOperand>(allocateStack(sz), sz);
-        if (rightOp)
-            emit(move(rightOp, temp));
-        OperandPtr leftOp = generate(node.left.get());
-        if (leftOp)
-            emit(move(leftOp, reg(Register::AX, sz)));
-        emit(std::make_unique<CdqInstruction>());
-        emit(std::make_unique<DivInstruction>(temp));
-        return reg(Register::AX, sz);
-    }
-
-    std::string CodeGenerator::internString(const std::string& str) {
-        auto it = m_strings.find(str);
-        if (it != m_strings.end()) {
-            return it->second;
-        }
-        std::string label = "Lstr." + std::to_string(m_strings.size());
-        m_strings[str] = label;
-        return label;
-    }
-
-    void CodeGenerator::visit(Assignment& node) {
-        // `@ptr = rhs` — store through the pointer. The default lvalue path
-        // ("compute the lvalue's storage, then mov into it") doesn't apply
-        // because the storage isn't a fixed stack slot — it's named by a
-        // runtime pointer value held in the inner expression.
-        if (auto* deref = dynamic_cast<DereferenceExpression*>(node.left.get())) {
-            OperandPtr rhsValue = generate(node.right.get());
-            if (!rhsValue) return;
-
-            // If the rhs lives in a register (e.g. AX from a Call), evaluating
-            // the pointer expression next could clobber it (another Call, or
-            // an idiv which uses AX/DX as scratch). Spill to a stable stack
-            // slot so the value survives the LHS evaluation. TempOperand and
-            // IntegerConstant don't move on us, so we only spill registers.
-            if (rhsValue->getType() == OperandType::Register) {
-                Size sz = rhsValue->getSize();
-                auto spill = std::make_shared<TempOperand>(allocateStack(sz), sz);
-                emit(move(rhsValue, spill));
-                rhsValue = spill;
+        std::vector<RegisterMove> toRegisters;
+        for (size_t i = 0; i < function.params.size(); i++) {
+            const IR::Value& param = function.params[i];
+            if (!used[param.id]) continue;
+            OperandPtr incoming;
+            if (i < registers.size()) {
+                incoming = reg(registers[i], param.size);
+            } else {
+                int64_t offset = firstStackArg + (int64_t)(i - registers.size()) * 8;
+                incoming = std::make_shared<TempOperand>(-offset, param.size);
             }
-
-            OperandPtr ptrValue = generate(deref->expr.get());
-            if (!ptrValue) return;
-
-            Size sz = resultSize(*deref);
-            OperandPtr ptrReg  = reg(Register::R10, Size::QWord);
-            OperandPtr valReg  = reg(Register::R11, sz);
-            OperandPtr through = indirect(Register::R10, sz);
-
-            emit(move(ptrValue, ptrReg));   // mov r10, <pointer>
-            emit(move(rhsValue, valReg));   // mov r11x, <rhs>
-            emit(move(valReg, through));    // mov [r10], r11x
-            m_result = rhsValue;            // value of an assignment is the rhs
-            return;
+            auto allocated = m_allocation.registers.find(param.id);
+            if (allocated != m_allocation.registers.end())
+                toRegisters.push_back({incoming, allocated->second, param.size});
+            else if (i < registers.size())
+                emit(move(incoming, operand(param)));
+            else
+                m_tempSlots[param.id] = incoming;   // use the caller's slot directly
         }
+        emitParallelMoves(std::move(toRegisters));
 
-        // Default lvalue path (Identifier / Call / MemberAccess).
-        OperandPtr temp = generate(node.right.get());
-        OperandPtr var = generate(node.left.get());
-        if (temp && var)
-            emit(move(temp, var));
-        m_result = var;
+        m_liveOut = computeLiveness(function);
+        for (size_t i = 0; i < function.body.size();)
+            i += lowerAt(i);
+
+        // Keep rsp 16-byte aligned after the prologue, as both the System V
+        // and Windows x64 ABIs require at every call.
+        funcInstr->stackAlloc = (m_currentStackIndex + 15) & ~int64_t(15);
+
+        m_currentList = &m_instructions;
+        m_instructions.push_back(std::move(funcInstr));
+        m_function = nullptr;
     }
 
-    void CodeGenerator::visit(Call& node) {
-        int stackPadding = (m_platform == Platform::Win ? 32 : 0);
-        if (node.argumentList.size() % 2 == 0)
-            stackPadding += 8;
+    // -- Instructions -----------------------------------------------------------
 
-        std::vector<Register> argumentRegisters =
-            (m_platform == Platform::Win)
-                ? std::vector<Register>{Register::CX, Register::DX, Register::R8, Register::R9}
-                : std::vector<Register>{Register::DI, Register::SI, Register::DX,
-                                        Register::CX, Register::R8, Register::R9};
+    static ComparisonType inverse(ComparisonType type) {
+        switch (type) {
+        case ComparisonType::Equal:        return ComparisonType::NotEqual;
+        case ComparisonType::NotEqual:     return ComparisonType::Equal;
+        case ComparisonType::Less:         return ComparisonType::GreaterEqual;
+        case ComparisonType::GreaterEqual: return ComparisonType::Less;
+        case ComparisonType::Greater:      return ComparisonType::LessEqual;
+        case ComparisonType::LessEqual:    return ComparisonType::Greater;
+        case ComparisonType::Below:        return ComparisonType::AboveEqual;
+        case ComparisonType::AboveEqual:   return ComparisonType::Below;
+        default:                           return type;
+        }
+    }
 
-        emit(sub(reg(Register::SP, Size::QWord), intConst(stackPadding)));
+    size_t CodeGenerator::lowerAt(size_t i) {
+        const auto& body = m_function->body;
+        const IR::Instruction& in = body[i];
 
-        bool addToStack = node.argumentList.size() > argumentRegisters.size();
-        size_t inRegs = addToStack ? argumentRegisters.size() : node.argumentList.size();
-
-        for (size_t i = 0; i < inRegs; i++) {
-            OperandPtr argOp = generate(node.argumentList[i]->expression.get());
-            if (!argOp) continue;
-            // Size the destination register to the argument's value, not a
-            // hardcoded DWord — otherwise i64 / pointer / string arguments
-            // get truncated to 32 bits and the callee receives garbage.
-            Size argSz = argOp->getSize();
-            emit(move(argOp, reg(argumentRegisters[i], argSz)));
+        // A marker wherever the source line changes.
+        if (in.line && in.line != m_lastLine) {
+            emit(std::make_unique<SourceLineInstruction>(in.line, m_function->file));
+            m_lastLine = in.line;
         }
 
-        uint32_t stackArgs = 0;
-        if (addToStack) {
-            for (int64_t i = (int64_t)node.argumentList.size() - 1;
-                 i >= (int64_t)argumentRegisters.size(); i--) {
-                OperandPtr argOp = generate(node.argumentList[i]->expression.get());
-                if (argOp)
-                    emit(push(argOp));
-                stackArgs++;
+        // Compare-and-branch: `t = a < b; if t == 0 goto L` where t is not
+        // used afterwards becomes `cmp a, b; jge L` (no 0/1 value at all).
+        if (in.op == IR::Op::Compare && i + 1 < body.size()) {
+            const IR::Instruction& next = body[i + 1];
+            bool branchOnResult = (next.op == IR::Op::JumpIfZero || next.op == IR::Op::JumpIfNotZero)
+                                  && next.a == in.dst;
+            const auto& live = m_liveOut[i + 1];
+            bool resultDead = std::find(live.begin(), live.end(), in.dst.id) == live.end();
+            if (branchOnResult && resultDead) {
+                ComparisonType type = comparisonType(in.cond);
+                emit(cmp(operand(in.a), operand(in.b)));
+                emit(jmp(next.label, next.op == IR::Op::JumpIfZero ? inverse(type) : type));
+                return 2;
             }
         }
 
-        emit(call(node.funcToken.value));
-        emit(add(reg(Register::SP, Size::QWord), intConst(8 * stackArgs + stackPadding)));
-
-        // Size the return-value register to the call's result type. Hardcoding
-        // DWord truncates 64-bit returns (pointers, i64, str) because the
-        // surrounding move legalization then sign-extends eax into rax.
-        m_result = reg(Register::AX, resultSize(node));
+        lowerInstruction(in);
+        return 1;
     }
 
-    void CodeGenerator::visit(MemberAccess& node) {
-        notImplemented("MemberAccess", node.operatorToken.position);
-    }
-
-    void CodeGenerator::visit(CastExpression& node) {
-        Size typeSize = getTypeSize(node.target);
-        OperandPtr temp = std::make_shared<TempOperand>(allocateStack(typeSize), typeSize);
-        OperandPtr inner = generate(node.expr.get());
-        if (inner) {
-            inner->setSize(typeSize);
-            emit(move(inner, temp));
-        }
-        m_result = temp;
-    }
-
-    // `&ident` — produce a pointer to a local. We look up the variable's stack
-    // slot in m_localVarMap, `lea` its address into a scratch register, then
-    // store that pointer into a fresh QWord stack slot we return as the
-    // expression's value. Going through a stack slot (rather than returning
-    // the scratch register directly) keeps the result composable with the
-    // rest of the codegen, which expects to chain TempOperands.
-    void CodeGenerator::visit(AddressOfExpression& node) {
-        auto* id = dynamic_cast<Identifier*>(node.expr.get());
-        if (!id) {
-            // SemanticAnalyzer also accepts MemberAccess as addressable, but
-            // until MemberAccess codegen lands there's nothing to lower.
-            notImplemented("AddressOf of a non-identifier target",
-                           node.expr ? Position{} : Position{});
+    void CodeGenerator::lowerInstruction(const IR::Instruction& in) {
+        using IR::Op;
+        switch (in.op) {
+        case Op::Copy:
+        case Op::SignExtend:
+        case Op::Truncate: {
+            // Legalization turns size changes into movsx / low-bit moves.
+            OperandPtr src = operand(in.a), dst = operand(in.dst);
+            // A copy between temps that share a register is free.
+            bool sameRegister = in.op == Op::Copy
+                && src->getType() == OperandType::Register
+                && dst->getType() == OperandType::Register
+                && std::static_pointer_cast<const RegisterOperand>(src)->reg
+                       == std::static_pointer_cast<const RegisterOperand>(dst)->reg;
+            if (!sameRegister) emit(move(src, dst));
             return;
         }
 
-        auto it = m_localVarMap.find(id->idToken.value);
-        if (it == m_localVarMap.end()) {
-            notImplemented("AddressOf of unknown identifier '" + id->idToken.value + "'",
-                           id->idToken.position);
+        case Op::Negate:
+            emit(move(operand(in.a), operand(in.dst)));
+            emit(negate(operand(in.dst)));
+            return;
+        case Op::BitNot:
+            emit(move(operand(in.a), operand(in.dst)));
+            emit(bitwiseNot(operand(in.dst)));
+            return;
+        case Op::LogicalNot:
+            // cmp a, 0; dst = 0; sete low byte of dst. Zeroing dst after the
+            // cmp (mov keeps the flags) is safe even if dst shares a's register.
+            emit(cmp(operand(in.a), intConst(0)));
+            emit(move(intConst(0), operand(in.dst)));
+            emit(set(lowByte(in.dst), ComparisonType::Equal));
+            return;
+
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul: {
+            // dst = a; dst op= b. The builder never makes dst alias b.
+            OperandPtr dst = operand(in.dst);
+            emit(move(operand(in.a), dst));
+            OperandPtr b = operand(in.b);
+            emit(in.op == Op::Add ? add(dst, b) : in.op == Op::Sub ? sub(dst, b) : mul(dst, b));
             return;
         }
+        case Op::Div: {
+            // idiv divides rdx:rax by its operand, which cannot be an immediate.
+            Size size = in.dst.size;
+            emit(move(operand(in.a), reg(Register::AX, size)));
+            emit(std::make_unique<CdqInstruction>(size)); // cdq / cqo
+            OperandPtr divisor = operand(in.b);
+            if (in.b.isConstant()) {
+                emit(move(divisor, reg(Register::R10, size)));
+                divisor = reg(Register::R10, size);
+            }
+            emit(std::make_unique<DivInstruction>(divisor));
+            emit(move(reg(Register::AX, size), operand(in.dst)));
+            return;
+        }
+        case Op::Compare:
+            // cmp a, b; dst = 0; setcc low byte of dst (see LogicalNot).
+            emit(cmp(operand(in.a), operand(in.b)));
+            emit(move(intConst(0), operand(in.dst)));
+            emit(set(lowByte(in.dst), comparisonType(in.cond)));
+            return;
 
-        OperandPtr resultSlot =
-            std::make_shared<TempOperand>(allocateStack(Size::QWord), Size::QWord);
-        OperandPtr scratch = reg(Register::R10, Size::QWord);
-        emit(lea(it->second, scratch));   // lea r10, [rbp - X]
-        emit(move(scratch, resultSlot));  // mov [rbp - Y], r10
-        m_result = resultSlot;
+        case Op::Jump:
+            emit(jmp(in.label, ComparisonType::None));
+            return;
+        case Op::JumpIfZero:
+        case Op::JumpIfNotZero:
+            emit(cmp(operand(in.a), intConst(0)));
+            emit(jmp(in.label, in.op == Op::JumpIfZero ? ComparisonType::Equal
+                                                        : ComparisonType::NotEqual));
+            return;
+        case Op::Label:
+            emit(label(in.label));
+            return;
+
+        case Op::Call:
+            lowerCall(in);
+            return;
+        case Op::Return:
+            if (in.a)
+                emit(move(operand(in.a), reg(Register::AX, in.a.size)));
+            restoreCalleeSaved();
+            emit(std::make_unique<ReturnInstruction>());
+            return;
+
+        case Op::AddressOf:
+            emit(lea(operand(in.a), reg(Register::R10, Size::QWord)));
+            emit(move(reg(Register::R10, Size::QWord), operand(in.dst)));
+            return;
+        case Op::StringAddress:
+            emit(std::make_unique<LeaLabelInstruction>(in.label, reg(Register::R10, Size::QWord)));
+            emit(move(reg(Register::R10, Size::QWord), operand(in.dst)));
+            return;
+        case Op::Load: {
+            // dst = [address]; through r11 unless dst is a register.
+            Size size = in.dst.size;
+            Register base = addressRegister(in.a);
+            OperandPtr dst = operand(in.dst);
+            if (dst->getType() == OperandType::Register) {
+                emit(move(indirect(base, size), dst));
+            } else {
+                emit(move(indirect(base, size), reg(Register::R11, size)));
+                emit(move(reg(Register::R11, size), dst));
+            }
+            return;
+        }
+        case Op::Store: {
+            // [address] = value; through r11 unless the value is a register
+            // or a 32-bit immediate.
+            Size size = in.b.size;
+            Register base = addressRegister(in.a);
+            OperandPtr value = operand(in.b);
+            bool direct = value->getType() == OperandType::Register
+                || (value->getType() == OperandType::IntegerConstant
+                    && static_cast<const IntegerConstant*>(value.get())->fitsImm32());
+            if (!direct) {
+                emit(move(value, reg(Register::R11, size)));
+                value = reg(Register::R11, size);
+            }
+            emit(move(value, indirect(base, size)));
+            return;
+        }
+        }
     }
 
-    // `@ptr` — load through a pointer. We evaluate the inner expression (which
-    // must produce a pointer value), funnel it into a register so the indirect
-    // load has a base it can name, then read the pointed-to value into a fresh
-    // stack slot sized by the analyzer-determined result type.
-    void CodeGenerator::visit(DereferenceExpression& node) {
-        OperandPtr pointerValue = generate(node.expr.get());
-        if (!pointerValue) return;
+    void CodeGenerator::lowerCall(const IR::Instruction& in) {
+        // Arguments are already in stable storage (temps / constants), so
+        // loading the argument registers cannot overwrite one another.
+        std::vector<Register> registers = argumentRegisters(m_platform);
+        // Arguments take the argument registers in order; the rest, and any
+        // the IR marks as stack-only (System V C structs), go on the stack in
+        // argument order.
+        std::vector<size_t> registerArgs, stackArgList;
+        for (size_t i = 0; i < in.args.size(); i++) {
+            bool onStack = i < in.argOnStack.size() && in.argOnStack[i];
+            if (!onStack && registerArgs.size() < registers.size()) registerArgs.push_back(i);
+            else stackArgList.push_back(i);
+        }
+        size_t stackArgs = stackArgList.size();
 
-        Size sz = resultSize(node);
-        OperandPtr resultSlot = std::make_shared<TempOperand>(allocateStack(sz), sz);
+        // rsp is 16-byte aligned here (the prologue rounds the frame). Keep it
+        // aligned at the `call` after pushing the stack arguments.
+        int64_t alignPadding = (stackArgs % 2) ? 8 : 0;
+        int64_t shadowSpace = (m_platform == Platform::Win) ? 32 : 0;
+        if (alignPadding)
+            emit(sub(reg(Register::SP, Size::QWord), intConst(alignPadding)));
 
-        // R10 holds the pointer for the load; R11 is the load destination.
-        // Using two scratches avoids any mem-mem combination after legalize.
-        OperandPtr ptrReg  = reg(Register::R10, Size::QWord);
-        OperandPtr valReg  = reg(Register::R11, sz);
-        OperandPtr through = indirect(Register::R10, sz);
+        // Stack arguments, right to left.
+        for (size_t k = stackArgList.size(); k > 0; k--)
+            emit(push(operand(in.args[stackArgList[k - 1]])));
 
-        emit(move(pointerValue, ptrReg));  // mov r10, <pointer value>
-        emit(move(through, valReg));       // mov r11x, [r10]
-        emit(move(valReg, resultSlot));    // mov [rbp - Z], r11x
-        m_result = resultSlot;
+        // Register arguments, sized to each argument's value. An argument may
+        // itself live in another argument register, so load them as one
+        // parallel move.
+        std::vector<RegisterMove> loads;
+        for (size_t r = 0; r < registerArgs.size(); r++)
+            loads.push_back({operand(in.args[registerArgs[r]]), registers[r], in.args[registerArgs[r]].size});
+        emitParallelMoves(std::move(loads));
+
+        // Windows: 32 bytes of shadow space directly above the return address.
+        if (shadowSpace)
+            emit(sub(reg(Register::SP, Size::QWord), intConst(shadowSpace)));
+        // System V variadic calls (printf, ...) read the number of vector
+        // registers used from al; we never pass floats in registers.
+        if (m_platform == Platform::Mac)
+            emit(move(intConst(0), reg(Register::AX, Size::DWord)));
+
+        emit(call(in.label));
+
+        int64_t cleanup = alignPadding + 8 * (int64_t)stackArgs + shadowSpace;
+        if (cleanup)
+            emit(add(reg(Register::SP, Size::QWord), intConst(cleanup)));
+
+        // Copy the return value out of rax (and rdx) into the result temps.
+        if (in.dst)
+            emit(move(reg(Register::AX, in.dst.size), operand(in.dst)));
+        if (in.dst2)
+            emit(move(reg(Register::DX, in.dst2.size), operand(in.dst2)));
     }
 
     // -- Instruction factories --------------------------------------------------
@@ -719,19 +610,16 @@ namespace Fractal {
         return std::make_unique<Label>(name);
     }
 
-    int64_t CodeGenerator::allocateStack(Size size) {
-        m_currentStackIndex += (int)size;
+    int64_t CodeGenerator::allocateBytes(int64_t bytes) {
+        // The block's start is [rbp - index]; rbp is 16-byte aligned, so an
+        // index that is a multiple of 8 makes the first element 8-aligned.
+        m_currentStackIndex = (m_currentStackIndex + bytes + 7) & ~int64_t(7);
         return m_currentStackIndex;
     }
 
-    uint64_t CodeGenerator::generateComparisonIndex() {
-        return ++m_currentComparisonIndex;
-    }
-    uint64_t CodeGenerator::generateIfIndex() {
-        return ++m_currentIfIndex;
-    }
-    uint64_t CodeGenerator::generateLoopIndex() {
-        return ++m_currentLoopIndex;
+    int64_t CodeGenerator::allocateStack(Size size) {
+        m_currentStackIndex += (int)size;
+        return m_currentStackIndex;
     }
 
     // -- Validation pass --------------------------------------------------------
@@ -774,14 +662,32 @@ namespace Fractal {
         validateInstructions(&func->instructions);
     }
 
-    static bool isTemp(OperandPtr operand) {
-        return operand && operand->getType() == OperandType::Temp;
+    // Memory operands: x86 allows at most one per instruction.
+    static bool isMemory(OperandPtr operand) {
+        return operand && (operand->getType() == OperandType::Temp
+                           || operand->getType() == OperandType::Global);
+    }
+
+    static bool isLargeImmediate(OperandPtr operand) {
+        return operand && operand->getType() == OperandType::IntegerConstant
+            && !static_cast<const IntegerConstant*>(operand.get())->fitsImm32();
+    }
+
+    // An immediate that does not fit in 32 bits can only be used by
+    // `mov reg, imm64`: load it into R10 first and use R10 instead.
+    OperandPtr CodeGenerator::validateImmediate(InstructionList* instructions, size_t i,
+                                                OperandPtr operand) {
+        if (!isLargeImmediate(operand)) return operand;
+        OperandPtr scratchReg = reg(Register::R10, Size::QWord);
+        instructions->emplace(instructions->begin() + i, move(operand, scratchReg));
+        return scratchReg;
     }
 
     void CodeGenerator::validateMoveOperands(InstructionList* instructions, size_t i,
                                              OperandPtr source, OperandPtr* destination) {
-        if (isTemp(source) && isTemp(*destination)) {
-            OperandPtr scratchReg = reg(Register::R10, source->getSize());
+        if (isMemory(source) && isMemory(*destination)) {
+            auto* moveInstruction = static_cast<MoveInstruction*>((*instructions)[i].get());
+            OperandPtr scratchReg = reg(Register::R10, moveInstruction->destSize);
             OperandPtr oldDestination = *destination;
             *destination = scratchReg;
             instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDestination));
@@ -790,8 +696,8 @@ namespace Fractal {
 
     void CodeGenerator::validateBinOperands(InstructionList* instructions, size_t i,
                                             OperandPtr source, OperandPtr* other) {
-        if (isTemp(source) && isTemp(*other)) {
-            OperandPtr scratchReg = reg(Register::R10);
+        if (isMemory(source) && isMemory(*other)) {
+            OperandPtr scratchReg = reg(Register::R10, (*other)->getSize());
             OperandPtr oldOther = *other;
             *other = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldOther, scratchReg));
@@ -803,17 +709,29 @@ namespace Fractal {
         if (!moveInstruction->source || !moveInstruction->destination)
             return;
 
+        // `mov mem, imm64` does not exist; go through R10.
+        if (isLargeImmediate(moveInstruction->source) && isMemory(moveInstruction->destination)) {
+            OperandPtr scratch = validateImmediate(instructions, i, moveInstruction->source);
+            moveInstruction = static_cast<MoveInstruction*>((*instructions)[i + 1].get());
+            moveInstruction->source = scratch;
+            moveInstruction->srcSize = Size::QWord;
+            return; // the moved instruction is revisited at index i + 1
+        }
+
         if (moveInstruction->destSize < moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
             moveInstruction->srcSize = moveInstruction->destSize;
         }
         if (moveInstruction->destSize > moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
-            OperandPtr scratchReg = reg(Register::AX, moveInstruction->destination->getSize());
-            OperandPtr oldDest = moveInstruction->destination;
-            moveInstruction->destination = scratchReg;
             moveInstruction->signExtend = true;
-            instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDest));
+            // movsx needs a register destination; widen into AX, then store.
+            if (moveInstruction->destination->getType() != OperandType::Register) {
+                OperandPtr scratchReg = reg(Register::AX, moveInstruction->destSize);
+                OperandPtr oldDest = moveInstruction->destination;
+                moveInstruction->destination = scratchReg;
+                instructions->emplace(instructions->begin() + i + 1, move(scratchReg, oldDest));
+            }
         } else {
             validateMoveOperands(instructions, i, moveInstruction->source,
                                  &moveInstruction->destination);
@@ -822,18 +740,31 @@ namespace Fractal {
 
     void CodeGenerator::validateAdd(InstructionList* instructions, size_t i) {
         auto* addInstruction = static_cast<AddInstruction*>((*instructions)[i].get());
+        OperandPtr other = validateImmediate(instructions, i, addInstruction->other);
+        addInstruction = static_cast<AddInstruction*>((*instructions)[other == addInstruction->other ? i : i + 1].get());
+        addInstruction->other = other;
         validateBinOperands(instructions, i, addInstruction->destination, &addInstruction->other);
     }
 
     void CodeGenerator::validateSub(InstructionList* instructions, size_t i) {
         auto* subInstruction = static_cast<SubtractInstruction*>((*instructions)[i].get());
+        OperandPtr other = validateImmediate(instructions, i, subInstruction->other);
+        subInstruction = static_cast<SubtractInstruction*>((*instructions)[other == subInstruction->other ? i : i + 1].get());
+        subInstruction->other = other;
         validateBinOperands(instructions, i, subInstruction->destination, &subInstruction->other);
     }
 
     void CodeGenerator::validateMul(InstructionList* instructions, size_t i) {
         auto* mulInstruction = static_cast<MultiplyInstruction*>((*instructions)[i].get());
-        if (isTemp(mulInstruction->destination)) {
-            OperandPtr scratchReg = reg(Register::R11);
+        OperandPtr other = validateImmediate(instructions, i, mulInstruction->other);
+        if (other != mulInstruction->other) {
+            mulInstruction = static_cast<MultiplyInstruction*>((*instructions)[i + 1].get());
+            mulInstruction->other = other;
+            return; // revisited at index i + 1
+        }
+        // imul needs a register destination.
+        if (isMemory(mulInstruction->destination)) {
+            OperandPtr scratchReg = reg(Register::R11, mulInstruction->destination->getSize());
             OperandPtr oldDestination = mulInstruction->destination;
             mulInstruction->destination = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldDestination, scratchReg));
@@ -848,9 +779,25 @@ namespace Fractal {
 
     void CodeGenerator::validateCmp(InstructionList* instructions, size_t i) {
         auto* cmpInstruction = static_cast<CompareInstruction*>((*instructions)[i].get());
+        if (!cmpInstruction->left || !cmpInstruction->right)
+            return;
+        OperandPtr right = validateImmediate(instructions, i, cmpInstruction->right);
+        if (right != cmpInstruction->right) {
+            cmpInstruction = static_cast<CompareInstruction*>((*instructions)[i + 1].get());
+            cmpInstruction->right = right;
+            return; // revisited at index i + 1
+        }
+        // The left operand must be a register (when it is a constant) or the
+        // only memory operand. Size the scratch register to the comparison:
+        // the left value's size, or the right's when the left is a constant.
         if (cmpInstruction->left->getType() == OperandType::IntegerConstant ||
-            isTemp(cmpInstruction->left)) {
-            OperandPtr scratchReg = reg(Register::AX);
+            (isMemory(cmpInstruction->left) && isMemory(cmpInstruction->right))) {
+            Size sz = cmpInstruction->left->getType() == OperandType::IntegerConstant
+                          ? (cmpInstruction->right->getType() == OperandType::IntegerConstant
+                                 ? Size::DWord
+                                 : cmpInstruction->right->getSize())
+                          : cmpInstruction->left->getSize();
+            OperandPtr scratchReg = reg(Register::AX, sz);
             OperandPtr oldLeft = cmpInstruction->left;
             cmpInstruction->left = scratchReg;
             instructions->emplace(instructions->begin() + i, move(oldLeft, scratchReg));
@@ -859,11 +806,16 @@ namespace Fractal {
 
     void CodeGenerator::validatePush(InstructionList* instructions, size_t i) {
         auto* pushInstruction = static_cast<PushInstruction*>((*instructions)[i].get());
-        if (pushInstruction->src->getType() != OperandType::IntegerConstant &&
-            pushInstruction->src->getSize() != Size::QWord) {
+        if (!pushInstruction->src)
+            return;
+        // push takes a 64-bit operand or a 32-bit immediate.
+        if (isLargeImmediate(pushInstruction->src) ||
+            (pushInstruction->src->getType() != OperandType::IntegerConstant &&
+             pushInstruction->src->getSize() != Size::QWord)) {
             OperandPtr scratchReg = reg(Register::AX, Size::QWord);
             instructions->emplace(instructions->begin() + i,
                                   move(pushInstruction->src, scratchReg));
+            pushInstruction = static_cast<PushInstruction*>((*instructions)[i + 1].get());
             pushInstruction->src = scratchReg;
         }
     }

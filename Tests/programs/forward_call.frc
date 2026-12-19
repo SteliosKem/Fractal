@@ -1,0 +1,10 @@
+<define>
+
+// Functions may be called before their definition (also recursively).
+fn main(): i32 { return fib(10); }
+fn fib(n: i32): i32 {
+    if n < 2 => return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+<!define>

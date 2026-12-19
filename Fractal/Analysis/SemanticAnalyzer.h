@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <set>
+#include <unordered_map>
 #include "Error/Error.h"
 #include "Parser/Nodes.h"
 #include "Parser/Visitor.h"
@@ -19,6 +21,11 @@ namespace Fractal {
     struct SymbolEntry {
         std::string name;
         TypePtr type;
+        bool isConst{ false };
+        // An array parameter: the caller's array, passed as (pointer, size).
+        bool isArrayParameter{ false };
+        // Where the name was defined, for "first defined here" notes.
+        Position position{};
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;
@@ -34,7 +41,9 @@ namespace Fractal {
         void visit(FloatLiteral& node) override;
         void visit(StringLiteral& node) override;
         void visit(CharacterLiteral& node) override;
+        void visit(NullPointer& node) override;
         void visit(ArrayList& node) override;
+        void visit(ObjectLiteral& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
         void visit(Identifier& node) override;
@@ -44,6 +53,7 @@ namespace Fractal {
         void visit(CastExpression& node) override;
         void visit(DereferenceExpression& node) override;
         void visit(AddressOfExpression& node) override;
+        void visit(IndexExpression& node) override;
 
         // StatementVisitor — plain statements
         void visit(NullStatement& node) override;
@@ -69,10 +79,36 @@ namespace Fractal {
         void analyze(StatementPtr& s);
         void analyzeDef(DefinitionPtr& d);
 
+        // Pass 1: register every class name and function signature before
+        // any body is analyzed, so definitions may be used before they appear.
+        void declareTypes(Definition* d);
+        void computeLayout(ClassDefinition& cls);
+        bool classNameClash(const std::string& what, const Token& nameToken);
+        void declareFunctions(Definition* d);
+
+        // Reports an error if `type` names a user type that was never defined.
+        bool validateType(TypePtr& type, const Position& pos);
+
+        // Innermost symbol named `name` (locals, then globals), or nullptr.
+        const SymbolEntry* lookup(const std::string& name);
+
+        // Type-checks `node` when either operand is a pointer.
+        void analyzePointerOperation(BinaryOperation& node);
+
+        // Checks an array literal against an array variable's declared type,
+        // converting elements to the element type. Returns the resolved type
+        // (an unsized [T] takes the literal's length), or nullptr on error.
+        TypePtr checkArrayLiteral(ArrayList& list, const TypePtr& target, const std::string& name);
+
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);
         int32_t findNameLocal(const Token& nameToken);
-        bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call);
+        bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
+                                 size_t hidden = 0, const std::string& name = "");
+        void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
+        void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
+        bool isImplicitMember(const Token& name);
+        void replaceWithThisMember(ExpressionPtr member, const Position& at);
 
         void pushScope();
         void popScope();
@@ -92,10 +128,26 @@ namespace Fractal {
         ProgramFile* m_program{ nullptr };
         SymbolTable m_globalTable{};
         std::shared_ptr<const FunctionType> m_currentFunction{ nullptr };
+        // "Function 'f'", or "The code of 'util.frc'" for a file's top-level code.
+        std::string m_currentFunctionLabel{};
+        // The class whose method is being analyzed (its private members are
+        // accessible), or null.
+        const StructLayout* m_currentClass{ nullptr };
+        // Declaring the functions of an <external> section / @external.
+        bool m_declaringExternal{ false };
+        // Functions declared @external / in <external> (C's calling rules).
+        std::set<std::string> m_externalFunctions{};
+        // Set by a visit that replaces its node; see analyze(ExpressionPtr&).
+        ExpressionPtr m_replacement{};
+        // The main file's top-level code: `return;` and falling off the end exit with 0.
+        bool m_inTopLevelMain{ false };
+        // Any file's top-level code (its return type comes from `expects`).
+        bool m_inFileCode{ false };
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};
-        std::vector<std::string> m_userDefinedTypes{};
+        // Class names and their definitions.
+        std::unordered_map<std::string, ClassDefinition*> m_userDefinedTypes{};
 
         // Per-analysis monotonic counters. Reset in analyze().
         uint64_t m_uniqueIndex{ 0 };
@@ -109,6 +161,14 @@ namespace Fractal {
         // mode (used by decorated definitions). Mirrors the previous toSave
         // parameter without threading it through every visit().
         bool m_saveMode{ false };
+
+        // True while analyzing an array variable's initializer: array
+        // literals are only allowed there.
+        bool m_allowArrayLiteral{ false };
+        // True when that variable declares its array type: elements are then
+        // converted straight to the declared element type (checkArrayLiteral)
+        // instead of being unified with each other first.
+        bool m_arrayLiteralHasTarget{ false };
 
         ErrorHandler* m_errorHandler{ nullptr };
     };

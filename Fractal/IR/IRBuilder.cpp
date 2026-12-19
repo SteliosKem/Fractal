@@ -1,0 +1,1381 @@
+// IRBuilder.cpp
+// AST -> three-address IR. See IRBuilder.h for the invariants.
+// Copyright (c) 2025-present, Stylianos Kementzetzidis
+
+#include <functional>
+#include "IRBuilder.h"
+#include "Analysis/BoundsCheckElimination.h"
+
+#include <algorithm>
+
+namespace Fractal {
+
+using IR::Cond;
+using IR::Instruction;
+using IR::Op;
+using IR::Value;
+
+// -- Small helpers ------------------------------------------------------------
+
+static Size sizeOf(const Expression& e) {
+    return e.expressionType ? typeSize(e.expressionType) : Size::DWord;
+}
+
+static Cond comparison(TokenType type) {
+    switch (type) {
+    case EQUAL_EQUAL:   return Cond::Equal;
+    case BANG_EQUAL:    return Cond::NotEqual;
+    case LESS:          return Cond::Less;
+    case LESS_EQUAL:    return Cond::LessEqual;
+    case GREATER:       return Cond::Greater;
+    default:            return Cond::GreaterEqual;
+    }
+}
+
+// True if evaluating `e` may assign to a variable: it contains an assignment
+// or a call (which may write globals or through pointers).
+static bool mayWrite(Expression* e) {
+    if (!e) return false;
+    if (dynamic_cast<Assignment*>(e) || dynamic_cast<Call*>(e)) return true;
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) return mayWrite(n->left.get()) || mayWrite(n->right.get());
+    if (auto* n = dynamic_cast<UnaryOperation*>(e)) return mayWrite(n->expression.get());
+    if (auto* n = dynamic_cast<CastExpression*>(e)) return mayWrite(n->expr.get());
+    if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return mayWrite(n->expr.get());
+    if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return mayWrite(n->expr.get());
+    if (auto* n = dynamic_cast<IndexExpression*>(e)) return mayWrite(n->expr.get()) || mayWrite(n->index.get());
+    if (auto* n = dynamic_cast<MemberAccess*>(e)) return mayWrite(n->left.get()); // right: a field name
+    if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
+        for (auto& field : n->fields)
+            if (mayWrite(field.value.get())) return true;
+        return false;
+    }
+    return false;
+}
+
+static Instruction make(Op op, Value dst = {}, Value a = {}, Value b = {}) {
+    Instruction in;
+    in.op = op;
+    in.dst = std::move(dst);
+    in.a = std::move(a);
+    in.b = std::move(b);
+    return in;
+}
+
+static Instruction jump(Op op, const std::string& label, Value a = {}) {
+    Instruction in = make(op, {}, std::move(a));
+    in.label = label;
+    return in;
+}
+
+void IRBuilder::emit(Instruction instruction) {
+    instruction.line = m_line;
+    if (m_function) m_function->body.push_back(std::move(instruction));
+}
+
+// How line markers name `path`: relative to the source folder when it is
+// inside it, else by file name. Always with '/' separators.
+std::string IRBuilder::displayPath(const std::filesystem::path& path) const {
+    if (path.empty()) return {};
+    if (!m_options.sourceRoot.empty()) {
+        std::error_code ec;
+        std::filesystem::path root = std::filesystem::weakly_canonical(m_options.sourceRoot, ec);
+        std::filesystem::path full = std::filesystem::weakly_canonical(path, ec);
+        if (!ec) {
+            std::filesystem::path relative = full.lexically_relative(root);
+            if (!relative.empty() && *relative.begin() != "..")
+                return relative.generic_string();
+        }
+    }
+    return path.filename().generic_string();
+}
+
+void IRBuilder::visitStatement(Statement* statement) {
+    if (!statement) return;
+    const uint32_t outer = m_line;
+    if (statement->line) m_line = statement->line;
+    statement->accept(*this);
+    m_line = outer;
+}
+
+Value IRBuilder::newTemp(Size size, const std::string& name) {
+    // The analyzer makes parameter names unique ("n.0"); show the source
+    // name in the IR listing. Lookups use the unique name via m_locals.
+    std::string display = name;
+    size_t dot = name.rfind('.');
+    if (dot != std::string::npos && dot + 1 < name.size()
+        && name.find_first_not_of("0123456789", dot + 1) == std::string::npos)
+        display = name.substr(0, dot);
+    m_function->temps.push_back({size, display, false});
+    return Value::makeTemp((uint32_t)m_function->temps.size() - 1, size);
+}
+
+std::string IRBuilder::newLabel(const std::string& prefix) {
+    return "." + prefix + std::to_string(++m_labelIndex);
+}
+
+Value IRBuilder::lookupVariable(const std::string& name) {
+    auto local = m_locals.find(name);
+    if (local != m_locals.end()) return local->second;
+    auto global = m_globals.find(name);
+    if (global != m_globals.end()) return global->second;
+    return {};
+}
+
+std::string IRBuilder::internString(const std::string& str) {
+    auto it = m_program.strings.find(str);
+    if (it != m_program.strings.end()) return it->second;
+    std::string label = "Lstr." + std::to_string(m_program.strings.size());
+    m_program.strings[str] = label;
+    return label;
+}
+
+void IRBuilder::notImplemented(const std::string& what, const Position& pos) {
+    if (m_errorHandler)
+        m_errorHandler->reportError(
+            {"Code generation for '" + what + "' is not implemented yet", pos});
+    m_result = {};
+}
+
+Value IRBuilder::generate(Expression* expression) {
+    if (!expression) return {};
+    Value saved = std::move(m_result);
+    m_result = {};
+    expression->accept(*this);
+    Value result = std::move(m_result);
+    m_result = std::move(saved);
+    return result;
+}
+
+Value IRBuilder::generateBefore(Expression* expression, Expression* later) {
+    Value value = generate(expression);
+    bool isVariable = (value.isTemp() && !m_function->temps[value.id].name.empty())
+                   || value.kind == IR::ValueKind::Global
+                   || value.kind == IR::ValueKind::StackObject;
+    if (isVariable && mayWrite(later)) {
+        Value copy = newTemp(value.size);
+        emit(make(Op::Copy, copy, value));
+        return copy;
+    }
+    return value;
+}
+
+// -- Entry point --------------------------------------------------------------
+
+IR::Program IRBuilder::build(const ProgramFile& program) {
+    m_program = IR::Program{};
+    m_globals.clear();
+    m_labelIndex = 0;
+    m_usesBoundsCheck = false;
+    for (auto& definition : program.definitions)
+        definition->accept(*this);
+    if (m_usesBoundsCheck) addBoundsErrorHandler();
+    return std::move(m_program);
+}
+
+// -- Definitions --------------------------------------------------------------
+
+void IRBuilder::visit(FunctionDefinition& node) {
+    m_program.functions.push_back({});
+    m_function = &m_program.functions.back();
+    m_function->name = node.nameToken.value;
+    m_function->line = node.line;
+    m_function->file = displayPath(node.nameToken.position.sourceFilePath);
+    m_line = node.line;
+    m_locals.clear();
+    m_arrayParameters.clear();
+    m_objectParameters.clear();
+    m_loops.clear();
+    m_returnSlot = {};
+
+    // A function returning an object builds it where its caller says.
+    if (isStructType(node.returnType)) {
+        m_returnSlot = newTemp(Size::QWord, "result");
+        m_function->params.push_back(m_returnSlot);
+    }
+
+    // Parameters are ordinary temps; the CodeGenerator fills them from the
+    // calling convention's registers and stack slots. An array parameter is
+    // two of them: the address of the first element and the element count.
+    for (auto& param : node.parameterList) {
+        if (isArrayType(param->type)) {
+            const std::string& name = param->nameToken.value;
+            std::string base = name.substr(0, name.rfind('.'));
+            ArrayParameter array{newTemp(Size::QWord, base), newTemp(Size::QWord, base + ".size")};
+            m_function->params.push_back(array.pointer);
+            m_function->params.push_back(array.size);
+            m_arrayParameters[name] = array;
+            continue;
+        }
+        // An object parameter is the address of the caller's copy.
+        if (isStructType(param->type)) {
+            Value pointer = newTemp(Size::QWord, param->nameToken.value);
+            m_function->params.push_back(pointer);
+            m_objectParameters[param->nameToken.value] = pointer;
+            continue;
+        }
+        Value temp = newTemp(typeSize(param->type), param->nameToken.value);
+        m_function->params.push_back(temp);
+        m_locals[param->nameToken.value] = temp;
+    }
+
+    // Drop the checks the function's own loop / if conditions make redundant.
+    if (m_options.boundsChecks && m_options.eliminateRedundantChecks) {
+        std::set<std::string> globals;
+        for (const auto& [name, value] : m_globals) globals.insert(name);
+        eliminateBoundsChecks(node, globals);
+    }
+
+    visitStatement(node.functionBody.get());
+
+    // Falling off the end returns 0 (only reachable for functions without a
+    // return type; the analyzer requires a return everywhere else).
+    if (m_function->body.empty() || m_function->body.back().op != Op::Return)
+        emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
+    m_function = nullptr;
+    m_line = 0;
+}
+
+void IRBuilder::visit(VariableDefinition& node) {
+    Size size = typeSize(node.variableType);
+
+    // Globals go to the data section with their analyzer-folded value.
+    if (node.isGlobal) {
+        GlobalVariable global{node.nameToken.value, size, {}, 0};
+        if (isStructType(leafElementType(node.variableType))) {
+            // An object (or array of them): zero, except fields with an
+            // initial value. The image is in 4-byte units (object sizes are
+            // multiples of 4).
+            int64_t bytes = typeByteSize(node.variableType);
+            std::vector<int64_t> image((size_t)(bytes / 4), 0);
+            bool any = false;
+            auto put = [&](int64_t offset, Size sz, int64_t value) {
+                any = true;
+                image[(size_t)(offset / 4)] = (int32_t)value;
+                if (sz == Size::QWord) image[(size_t)(offset / 4) + 1] = (int32_t)(value >> 32);
+            };
+            // An initializer's pieces already include the initial values of
+            // the fields it doesn't give.
+            if (node.initializer)
+                for (const auto& piece : node.constantPieces) put(piece.offset, piece.size, piece.value);
+            else
+                forEachInitialValue(node.variableType, 0, put);
+            global.elementSize = Size::DWord;
+            if (any) global.values = std::move(image);
+            else global.zeroBytes = bytes;
+        } else if (isArrayType(node.variableType)) {
+            global.elementSize = typeSize(leafElementType(node.variableType));
+            global.values = node.constantValues;
+            if (global.values.empty()) global.zeroBytes = typeByteSize(node.variableType);
+        } else {
+            global.values = {node.constantValue};
+        }
+        m_program.globals.push_back(std::move(global));
+        m_globals[node.nameToken.value] = Value::makeGlobal(node.nameToken.value, size);
+        return;
+    }
+
+    // Local arrays and class objects are stack objects: memory that is only
+    // reached through its address or a constant offset.
+    if (isAggregateType(node.variableType)) {
+        Value object = newStackObject(typeByteSize(node.variableType));
+        if (dynamic_cast<ArrayList*>(node.initializer.get())
+            || dynamic_cast<ObjectLiteral*>(node.initializer.get())) {
+            storeValue({object, {}}, node.initializer.get(), node.variableType);
+        } else if (node.initializer) {
+            // `let q = p;` copies; `let q = make();` builds in place.
+            auto* call = dynamic_cast<Call*>(node.initializer.get());
+            if (call && call->calleeType && isStructType(call->calleeType->returnType)) {
+                m_resultTarget = object;
+                generate(call);
+            } else {
+                copyObject({object, {}}, placeOf(node.initializer.get()),
+                           typeByteSize(node.variableType));
+            }
+        } else {
+            initializeObject({object, {}}, node.variableType);
+        }
+        // Declared after its initializer: `let p = p;` can't see itself.
+        m_locals[node.nameToken.value] = object;
+        return;
+    }
+
+    Value variable = newTemp(size, node.nameToken.value);
+    m_locals[node.nameToken.value] = variable;
+    if (node.initializer) {
+        Value init = generate(node.initializer.get());
+        if (init) emit(make(Op::Copy, variable, init));
+    }
+}
+
+void IRBuilder::visit(ClassDefinition& node) {
+    // Methods are functions named "Class.method" (see the SemanticAnalyzer);
+    // fields need no code.
+    for (auto& [definition, access] : node.definitions)
+        if (dynamic_cast<FunctionDefinition*>(definition.get())) definition->accept(*this);
+}
+
+void IRBuilder::visit(DecoratedDefinition& node) {
+    if (!node.definition) return;
+    if (node.decorator == Decorator::External) {
+        m_program.externals.push_back(node.definition->getName());
+        // External variables are accessed like globals defined elsewhere.
+        if (auto* var = dynamic_cast<VariableDefinition*>(node.definition.get()))
+            m_globals[var->nameToken.value] =
+                Value::makeGlobal(var->nameToken.value, typeSize(var->variableType));
+        return;
+    }
+    // @internal definitions are generated like undecorated ones.
+    node.definition->accept(*this);
+}
+
+// -- Statements ---------------------------------------------------------------
+
+void IRBuilder::visit(NullStatement& node) { (void)node; }
+
+void IRBuilder::visit(CompoundStatement& node) {
+    for (auto& s : node.statements)
+        visitStatement(s.get());
+}
+
+void IRBuilder::visit(ExpressionStatement& node) {
+    generate(node.expression.get());
+}
+
+void IRBuilder::visit(ReturnStatement& node) {
+    // `return;` in `main` (no return type) exits with 0, like falling off
+    // the end; elsewhere it returns nothing.
+    if (!node.expression && m_function->name == "main") {
+        emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
+        return;
+    }
+    // An object is built (or copied) at the caller's address.
+    if (m_returnSlot && node.expression) {
+        auto* call = dynamic_cast<Call*>(node.expression.get());
+        if (call && call->calleeType && isStructType(call->calleeType->returnType)) {
+            m_resultTarget = m_returnSlot;
+            generate(call);
+        } else if (auto* literal = dynamic_cast<ObjectLiteral*>(node.expression.get())) {
+            buildObject({{}, m_returnSlot}, *literal);
+        } else {
+            copyObject({{}, m_returnSlot}, placeOf(node.expression.get()),
+                       typeByteSize(node.expression->expressionType));
+        }
+        emit(make(Op::Return));
+        return;
+    }
+    emit(make(Op::Return, {}, generate(node.expression.get())));
+}
+
+void IRBuilder::visit(IfStatement& node) {
+    std::string elseLabel = newLabel("Else");
+    std::string endLabel = newLabel("EndIf");
+
+    emit(jump(Op::JumpIfZero, node.elseBody ? elseLabel : endLabel,
+              generate(node.condition.get())));
+    visitStatement(node.ifBody.get());
+    if (node.elseBody) {
+        emit(jump(Op::Jump, endLabel));
+        emit(jump(Op::Label, elseLabel));
+        visitStatement(node.elseBody.get());
+    }
+    emit(jump(Op::Label, endLabel));
+}
+
+void IRBuilder::visit(LoopStatement& node) {
+    std::string start = newLabel("Loop");
+    std::string exit = newLabel("EndLoop");
+    m_loops.push_back({start, exit});
+
+    emit(jump(Op::Label, start));
+    visitStatement(node.loopBody.get());
+    emit(jump(Op::Jump, start));
+    emit(jump(Op::Label, exit));
+
+    m_loops.pop_back();
+}
+
+void IRBuilder::visit(WhileStatement& node) {
+    std::string start = newLabel("While");
+    std::string exit = newLabel("EndWhile");
+    m_loops.push_back({start, exit});
+
+    emit(jump(Op::Label, start));
+    emit(jump(Op::JumpIfZero, exit, generate(node.condition.get())));
+    visitStatement(node.loopBody.get());
+    emit(jump(Op::Jump, start));
+    emit(jump(Op::Label, exit));
+
+    m_loops.pop_back();
+}
+
+void IRBuilder::visit(BreakStatement& node) {
+    (void)node;
+    if (!m_loops.empty()) emit(jump(Op::Jump, m_loops.back().breakLabel));
+}
+
+void IRBuilder::visit(ContinueStatement& node) {
+    (void)node;
+    if (!m_loops.empty()) emit(jump(Op::Jump, m_loops.back().continueLabel));
+}
+
+// -- Expressions: leaves ------------------------------------------------------
+
+void IRBuilder::visit(IntegerLiteral& node) {
+    m_result = Value::makeConstant(node.value, sizeOf(node));
+}
+
+void IRBuilder::visit(FloatLiteral& node) {
+    notImplemented("FloatLiteral", node.position);
+}
+
+void IRBuilder::visit(StringLiteral& node) {
+    Instruction in = make(Op::StringAddress, newTemp(Size::QWord));
+    in.label = internString(node.value);
+    m_result = in.dst;
+    emit(std::move(in));
+}
+
+void IRBuilder::visit(CharacterLiteral& node) {
+    notImplemented("CharacterLiteral", node.position);
+}
+
+void IRBuilder::visit(NullPointer& node) {
+    (void)node;
+    m_result = Value::makeConstant(0, Size::QWord);
+}
+
+// Literals are built in a fresh stack object (callers that know where the
+// value goes build it there directly instead, see storeValue()).
+void IRBuilder::visit(ArrayList& node) {
+    m_result = placeOf(&node).stack;
+}
+
+void IRBuilder::visit(ObjectLiteral& node) {
+    m_result = placeOf(&node).stack;
+}
+
+void IRBuilder::visit(Identifier& node) {
+    auto array = m_arrayParameters.find(node.idToken.value);
+    if (array != m_arrayParameters.end()) {
+        m_result = array->second.pointer;
+        return;
+    }
+    auto object = m_objectParameters.find(node.idToken.value);
+    if (object != m_objectParameters.end()) {
+        m_result = object->second;
+        return;
+    }
+    m_result = lookupVariable(node.idToken.value);
+    if (!m_result && m_errorHandler)
+        m_errorHandler->reportError(
+            {"Internal error: no storage for variable '" + node.idToken.value + "'",
+             node.idToken.position});
+}
+
+// -- Expressions: operators ---------------------------------------------------
+
+void IRBuilder::visit(UnaryOperation& node) {
+    Value inner = generate(node.expression.get());
+    if (!inner) return;
+    switch (node.operatorToken.type) {
+    case BANG:
+        m_result = newTemp(Size::DWord);
+        emit(make(Op::LogicalNot, m_result, inner));
+        return;
+    case MINUS:
+        m_result = newTemp(sizeOf(node));
+        emit(make(Op::Negate, m_result, inner));
+        return;
+    case TILDE:
+        m_result = newTemp(sizeOf(node));
+        emit(make(Op::BitNot, m_result, inner));
+        return;
+    default:
+        notImplemented("unary '" + node.operatorToken.value + "'", node.operatorToken.position);
+    }
+}
+
+void IRBuilder::visit(BinaryOperation& node) {
+    const TokenType op = node.operatorToken.type;
+
+    // Objects: `==` is true when every field is equal (padding is ignored).
+    if (node.left && isStructType(node.left->expressionType)) {
+        Place a = placeOf(node.left.get());
+        Place b = placeOf(node.right.get());
+        bool equal = op == EQUAL_EQUAL;
+        std::string differ = newLabel("NotEqual"), end = newLabel("EndEqual");
+        Value result = newTemp(Size::DWord);
+        compareObjects(a, b, node.left->expressionType, differ);
+        emit(make(Op::Copy, result, Value::makeConstant(equal ? 1 : 0, Size::DWord)));
+        emit(jump(Op::Jump, end));
+        emit(jump(Op::Label, differ));
+        emit(make(Op::Copy, result, Value::makeConstant(equal ? 0 : 1, Size::DWord)));
+        emit(jump(Op::Label, end));
+        m_result = result;
+        return;
+    }
+
+    // `and` / `or` short-circuit: the right side runs only when needed.
+    if (op == AND || op == OR) {
+        Value result = newTemp(Size::DWord);
+        std::string shortLabel = newLabel(op == AND ? "False" : "True");
+        std::string endLabel = newLabel("EndLogic");
+        Op test = op == AND ? Op::JumpIfZero : Op::JumpIfNotZero;
+
+        emit(jump(test, shortLabel, generate(node.left.get())));
+        emit(jump(test, shortLabel, generate(node.right.get())));
+        emit(make(Op::Copy, result, Value::makeConstant(op == AND ? 1 : 0, Size::DWord)));
+        emit(jump(Op::Jump, endLabel));
+        emit(jump(Op::Label, shortLabel));
+        emit(make(Op::Copy, result, Value::makeConstant(op == AND ? 0 : 1, Size::DWord)));
+        emit(jump(Op::Label, endLabel));
+        m_result = result;
+        return;
+    }
+
+    Value left = generateBefore(node.left.get(), node.right.get());
+    Value right = generate(node.right.get());
+    if (!left || !right) return;
+
+    switch (op) {
+    case LESS: case LESS_EQUAL: case GREATER: case GREATER_EQUAL:
+    case EQUAL_EQUAL: case BANG_EQUAL: {
+        Instruction in = make(Op::Compare, newTemp(Size::DWord), left, right);
+        in.cond = comparison(op);
+        m_result = in.dst;
+        emit(std::move(in));
+        return;
+    }
+    case PLUS: case MINUS: case STAR: case SLASH:
+        break;
+    default:
+        notImplemented("binary '" + node.operatorToken.value + "'", node.operatorToken.position);
+        return;
+    }
+
+    // Pointer arithmetic: scale the integer side by the pointee size.
+    auto scale = [&](Value v, int64_t factor) {
+        if (factor <= 1) return v;
+        if (v.isConstant()) return Value::makeConstant(v.constant * factor, Size::QWord);
+        Value scaled = newTemp(Size::QWord);
+        emit(make(Op::Mul, scaled, v, Value::makeConstant(factor, Size::QWord)));
+        return scaled;
+    };
+    left = scale(left, node.leftScale);
+    right = scale(right, node.rightScale);
+
+    // `p - q` is computed in bytes at pointer width, then divided below.
+    Size size = node.resultDivisor > 1 ? Size::QWord : sizeOf(node);
+    Op irOp = op == PLUS ? Op::Add : op == MINUS ? Op::Sub : op == STAR ? Op::Mul : Op::Div;
+    Value result = newTemp(size);
+    emit(make(irOp, result, left, right));
+
+    if (node.resultDivisor > 1) {
+        Value elements = newTemp(Size::QWord);
+        emit(make(Op::Div, elements, result,
+                  Value::makeConstant(node.resultDivisor, Size::QWord)));
+        result = elements;
+    }
+    m_result = result;
+}
+
+void IRBuilder::visit(Assignment& node) {
+    // `a = b` for objects and arrays copies b's bytes; the value is a's
+    // address.
+    if (isAggregateType(node.left->expressionType)) {
+        Place src = placeOf(node.right.get());
+        Place dst = placeOf(node.left.get());
+        copyObject(dst, src, typeByteSize(node.left->expressionType));
+        m_result = placeAddress(dst);
+        return;
+    }
+    // `@p = v` / `a[i] = v`: store through the computed address. The value
+    // is evaluated first and snapshotted if the address computation may
+    // change it.
+    if (dynamic_cast<DereferenceExpression*>(node.left.get())
+        || dynamic_cast<IndexExpression*>(node.left.get())
+        || dynamic_cast<MemberAccess*>(node.left.get())) {
+        Value value = generateBefore(node.right.get(), node.left.get());
+        if (!value) return;
+        if (Value element = directElement(node.left.get())) {
+            emit(make(Op::Copy, element, value));
+            m_result = value;
+            return;
+        }
+        Value addr = address(node.left.get());
+        if (!addr) return;
+        emit(make(Op::Store, {}, addr, value));
+        m_result = value;
+        return;
+    }
+
+    auto* id = dynamic_cast<Identifier*>(node.left.get());
+    if (!id) {
+        notImplemented("assignment to this expression", node.operatorToken.position);
+        return;
+    }
+    Value value = generate(node.right.get());
+    Value variable = generate(node.left.get());
+    if (!value || !variable) return;
+    emit(make(Op::Copy, variable, value));
+    m_result = variable;
+}
+
+void IRBuilder::visit(Call& node) {
+    // C functions taking or returning objects follow the platform's rules.
+    if (node.calleeExternal && node.calleeType) {
+        bool objects = isStructType(node.calleeType->returnType);
+        for (const auto& type : node.calleeType->parameterTypes) objects |= isStructType(type);
+        if (objects) {
+            externalCall(node);
+            return;
+        }
+    }
+
+    Instruction in = make(Op::Call);
+    in.label = node.funcToken.value;
+
+    // A call returning an object passes where to build it first: the
+    // target set by the caller of generate(), or a temporary.
+    Value result;
+    if (node.calleeType && isStructType(node.calleeType->returnType)) {
+        result = m_resultTarget ? m_resultTarget
+                                : newStackObject(typeByteSize(node.calleeType->returnType));
+        in.args.push_back(result.kind == IR::ValueKind::StackObject ? placeAddress({result, {}})
+                                                                    : result);
+    }
+    m_resultTarget = {}; // not for calls in the arguments
+
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        // An object argument is passed as the address of a copy.
+        if (node.calleeType && i < node.calleeType->parameterTypes.size()
+            && isStructType(node.calleeType->parameterTypes[i])) {
+            Value arg = objectArgument(node.argumentList[i]->expression.get(),
+                                       node.calleeType->parameterTypes[i]);
+            if (!arg) return;
+            in.args.push_back(arg);
+            continue;
+        }
+        // An array argument is passed as (address of first element, count).
+        bool arrayParameter = node.calleeType && i < node.calleeType->parameterTypes.size()
+                              && isArrayType(node.calleeType->parameterTypes[i]);
+        if (arrayParameter) {
+            Expression* array = node.argumentList[i]->expression.get();
+            Value pointer = address(array);
+            Value size = arraySize(array);
+            if (!pointer || !size) return;
+            in.args.push_back(pointer);
+            in.args.push_back(size);
+            continue;
+        }
+
+        // An argument must not observe a variable changed by a later one.
+        Expression* later = nullptr;
+        for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
+            if (mayWrite(node.argumentList[j]->expression.get()))
+                later = node.argumentList[j]->expression.get();
+        Value arg = generateBefore(node.argumentList[i]->expression.get(), later);
+        if (!arg) return;
+        in.args.push_back(arg);
+    }
+    if (result) {
+        emit(std::move(in));
+        m_result = result;
+        return;
+    }
+    in.dst = newTemp(sizeOf(node));
+    m_result = in.dst;
+    emit(std::move(in));
+}
+
+void IRBuilder::visit(MemberAccess& node) {
+    // `a.size`
+    if (node.left && isArrayType(node.left->expressionType)) {
+        m_result = arraySize(node.left.get());
+        return;
+    }
+    // A field: read straight from the stack when its offset is known,
+    // otherwise load from its address. An array or object field is only
+    // used through its address (indexing, `.size`, passing it on).
+    if (Value field = directElement(&node); field && !isAggregateType(node.expressionType)) {
+        m_result = field;
+        return;
+    }
+    Value addr = address(&node);
+    if (!addr) return;
+    if (isAggregateType(node.expressionType)) {
+        m_result = addr;
+        return;
+    }
+    m_result = newTemp(sizeOf(node));
+    emit(make(Op::Load, m_result, addr));
+}
+
+void IRBuilder::addExternal(const std::string& name) {
+    auto& externals = m_program.externals;
+    if (std::find(externals.begin(), externals.end(), name) == externals.end())
+        externals.push_back(name);
+}
+
+void IRBuilder::emitBoundsCheck(const Value& index, const Value& size, const Position& pos) {
+    m_usesBoundsCheck = true;
+    std::string ok = newLabel("InBounds");
+
+    // One unsigned comparison also rejects negative indexes. The compare and
+    // the jump fuse into `cmp index, size; jb ok` in the CodeGenerator.
+    Instruction test = make(Op::Compare, newTemp(Size::DWord), index, size);
+    test.cond = Cond::Below;
+    emit(test);
+    emit(jump(Op::JumpIfNotZero, ok, test.dst));
+
+    // Failure path: report where it happened. Only runs when out of bounds.
+    Instruction file = make(Op::StringAddress, newTemp(Size::QWord));
+    file.label = internString(pos.sourceFilePath.filename().string());
+    emit(file);
+
+    uint32_t column = pos.startIndex >= pos.lineIndexOffset ? pos.startIndex - pos.lineIndexOffset : 0;
+    Instruction call = make(Op::Call);
+    call.label = BoundsErrorHandler;
+    call.args = {index, size, file.dst,
+                 Value::makeConstant(pos.line, Size::QWord),
+                 Value::makeConstant(column + 1, Size::QWord)};
+    // Never returns, so values live at `ok` are not considered live across
+    // this call (they keep their caller-saved registers).
+    call.noReturn = true;
+    emit(std::move(call));
+    emit(jump(Op::Label, ok));
+}
+
+// fn __fractal_bounds_error(index, size, file, line, column) {
+//     dprintf(2, "<file>:<line>:<column>: index <i> is out of bounds for an
+//                 array of <n> elements\n", ...);   // printf on Windows
+//     exit(101);
+// }
+void IRBuilder::addBoundsErrorHandler() {
+    m_program.functions.push_back({});
+    m_function = &m_program.functions.back();
+    m_function->name = BoundsErrorHandler;
+    m_line = 0; // generated: no source line
+    m_locals.clear();
+    m_arrayParameters.clear();
+
+    Value index = newTemp(Size::QWord, "index");
+    Value size = newTemp(Size::QWord, "size");
+    Value file = newTemp(Size::QWord, "file");
+    Value line = newTemp(Size::QWord, "line");
+    Value column = newTemp(Size::QWord, "column");
+    m_function->params = {index, size, file, line, column};
+
+    Instruction format = make(Op::StringAddress, newTemp(Size::QWord));
+    format.label = internString(
+        "%s:%lld:%lld: index %lld is out of bounds for an array of %lld elements\n");
+    emit(format);
+
+    Instruction report = make(Op::Call);
+    if (m_options.reportWithDprintf) {
+        report.label = "dprintf";   // dprintf(2, format, ...) writes to stderr
+        report.args = {Value::makeConstant(2, Size::DWord), format.dst, file, line, column, index, size};
+    } else {
+        report.label = "printf";
+        report.args = {format.dst, file, line, column, index, size};
+    }
+    addExternal(report.label);
+    emit(std::move(report));
+
+    Instruction stop = make(Op::Call);
+    stop.label = "exit";
+    stop.args = {Value::makeConstant(BoundsErrorExitCode, Size::DWord)};
+    stop.noReturn = true;
+    addExternal("exit");
+    emit(std::move(stop));
+    emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
+    m_function = nullptr;
+}
+
+Value IRBuilder::arraySize(Expression* array) {
+    auto type = std::static_pointer_cast<const ArrayType>(array->expressionType);
+    if (type->size > 0) return Value::makeConstant((int64_t)type->size, Size::QWord);
+    // Only a [T] parameter has its size decided at runtime.
+    if (auto* id = dynamic_cast<Identifier*>(array)) {
+        auto it = m_arrayParameters.find(id->idToken.value);
+        if (it != m_arrayParameters.end()) return it->second.size;
+    }
+    notImplemented("size of this array", {});
+    return {};
+}
+
+void IRBuilder::visit(CastExpression& node) {
+    // Array -> pointer: the address of the first element.
+    if (node.expr && isArrayType(node.expr->expressionType)) {
+        m_result = address(node.expr.get());
+        return;
+    }
+
+    Value inner = generate(node.expr.get());
+    if (!inner) return;
+    Size target = typeSize(node.target);
+
+    // Casting a constant is folded at compile time.
+    if (inner.isConstant()) {
+        int64_t value = inner.constant;
+        if (target == Size::DWord) value = (int32_t)value;
+        m_result = Value::makeConstant(value, target);
+        return;
+    }
+    if (inner.size == target) {
+        m_result = inner;
+        return;
+    }
+    m_result = newTemp(target);
+    emit(make((int)target > (int)inner.size ? Op::SignExtend : Op::Truncate, m_result, inner));
+}
+
+// -- Memory -------------------------------------------------------------------
+
+Value IRBuilder::address(Expression* lvalue) {
+    // `@p`: the address is the pointer's value.
+    if (auto* deref = dynamic_cast<DereferenceExpression*>(lvalue))
+        return generate(deref->expr.get());
+
+    // `x`: the variable's address. A temp whose address is taken must live
+    // in memory from now on. An array parameter already is an address.
+    if (auto* id = dynamic_cast<Identifier*>(lvalue)) {
+        auto array = m_arrayParameters.find(id->idToken.value);
+        if (array != m_arrayParameters.end()) return array->second.pointer;
+        auto object = m_objectParameters.find(id->idToken.value);
+        if (object != m_objectParameters.end()) return object->second;
+        Value variable = lookupVariable(id->idToken.value);
+        if (!variable) {
+            notImplemented("address of unknown identifier '" + id->idToken.value + "'",
+                           id->idToken.position);
+            return {};
+        }
+        if (variable.isTemp()) m_function->temps[variable.id].addressTaken = true;
+        Value result = newTemp(Size::QWord);
+        emit(make(Op::AddressOf, result, variable));
+        return result;
+    }
+
+    // `a[i]`: base + i * element size, where base is the array's address or
+    // the pointer's value.
+    if (auto* index = dynamic_cast<IndexExpression*>(lvalue)) {
+        Value base = isArrayType(index->expr->expressionType)
+                         ? address(index->expr.get())
+                         : generateBefore(index->expr.get(), index->index.get());
+        if (!base) return {};
+        Value offset = generate(index->index.get()); // i64 (analyzer cast)
+        if (!offset) return {};
+
+        // Runtime bounds check for arrays (pointers carry no size). A
+        // constant index into a sized array was already checked statically.
+        if (m_options.boundsChecks && isArrayType(index->expr->expressionType)
+            && !index->provenInBounds) {
+            Value size = arraySize(index->expr.get());
+            if (!size) return {};
+            if (!(offset.isConstant() && size.isConstant()))
+                emitBoundsCheck(offset, size, index->bracketToken.position);
+        }
+
+        int64_t elementBytes = typeByteSize(index->expressionType);
+        if (offset.isConstant()) {
+            offset = Value::makeConstant(offset.constant * elementBytes, Size::QWord);
+            if (offset.constant == 0) return base;
+        } else if (elementBytes > 1) {
+            Value scaled = newTemp(Size::QWord);
+            emit(make(Op::Mul, scaled, offset, Value::makeConstant(elementBytes, Size::QWord)));
+            offset = scaled;
+        }
+        Value result = newTemp(Size::QWord);
+        emit(make(Op::Add, result, base, offset));
+        return result;
+    }
+
+    // `s.f` / `p->f`: the object's address (or the pointer's value) plus
+    // the field's offset.
+    // A chain like `p->a.b.c` adds its offsets up first: one addition.
+    if (auto* member = dynamic_cast<MemberAccess*>(lvalue)) {
+        int64_t offset = 0;
+        Value base;
+        while (true) {
+            offset += member->fieldOffset;
+            if (member->operatorToken.type == ARROW) {
+                base = generate(member->left.get());
+                break;
+            }
+            auto* inner = dynamic_cast<MemberAccess*>(member->left.get());
+            if (!inner || !isStructType(inner->expressionType)) {
+                base = address(member->left.get());
+                break;
+            }
+            member = inner;
+        }
+        if (!base) return {};
+        if (offset == 0) return base;
+        Value result = newTemp(Size::QWord);
+        emit(make(Op::Add, result, base, Value::makeConstant(offset, Size::QWord)));
+        return result;
+    }
+
+    // A call's result object, or an object assignment's destination.
+    if (dynamic_cast<Call*>(lvalue) || dynamic_cast<Assignment*>(lvalue)
+        || dynamic_cast<ObjectLiteral*>(lvalue))
+        return placeAddress(placeOf(lvalue));
+
+    notImplemented("address of this expression", {});
+    return {};
+}
+
+void IRBuilder::visit(AddressOfExpression& node) {
+    m_result = address(node.expr.get());
+}
+
+void IRBuilder::visit(DereferenceExpression& node) {
+    Value pointer = generate(node.expr.get());
+    if (!pointer) return;
+    m_result = newTemp(sizeOf(node));
+    emit(make(Op::Load, m_result, pointer));
+}
+
+Value IRBuilder::directElement(Expression* e) {
+    if (auto* id = dynamic_cast<Identifier*>(e)) {
+        Value v = lookupVariable(id->idToken.value);
+        return v.kind == IR::ValueKind::StackObject ? v : Value{};
+    }
+    // `s.f` on a local object: the field's slot inside it.
+    if (auto* member = dynamic_cast<MemberAccess*>(e)) {
+        if (member->operatorToken.type != DOT || !isStructType(member->left->expressionType))
+            return {};
+        Value base = directElement(member->left.get());
+        if (!base) return {};
+        return Value::makeStackObject(base.id, base.offset + member->fieldOffset,
+                                      typeSize(member->expressionType));
+    }
+    auto* index = dynamic_cast<IndexExpression*>(e);
+    if (!index || !isArrayType(index->expr->expressionType)) return {};
+    // Only a constant index qualifies; generating it emits no code.
+    if (mayWrite(index->index.get())) return {};
+    Value base = directElement(index->expr.get());
+    if (!base) return {};
+    Value offset = generate(index->index.get());
+    if (!offset.isConstant()) return {};
+    return Value::makeStackObject(base.id,
+                                  base.offset + offset.constant * typeByteSize(index->expressionType),
+                                  typeSize(index->expressionType));
+}
+
+void IRBuilder::visit(IndexExpression& node) {
+    if (Value element = directElement(&node)) {
+        m_result = element;
+        return;
+    }
+    Value addr = address(&node);
+    if (!addr) return;
+    m_result = newTemp(sizeOf(node));
+    emit(make(Op::Load, m_result, addr));
+}
+
+// -- Objects ------------------------------------------------------------------
+
+Value IRBuilder::newStackObject(int64_t bytes) {
+    m_function->stackObjects.push_back(bytes);
+    return Value::makeStackObject((uint32_t)m_function->stackObjects.size() - 1, 0, Size::QWord);
+}
+
+IRBuilder::Place IRBuilder::placeOf(Expression* object) {
+    // Literals are built in a fresh stack object.
+    if (dynamic_cast<ObjectLiteral*>(object) || dynamic_cast<ArrayList*>(object)) {
+        Place place{newStackObject(typeByteSize(object->expressionType)), {}};
+        storeValue(place, object, object->expressionType);
+        return place;
+    }
+    if (dynamic_cast<Call*>(object)) {
+        Value result = generate(object); // its result object
+        return result.kind == IR::ValueKind::StackObject ? Place{result, {}} : Place{{}, result};
+    }
+    if (dynamic_cast<Assignment*>(object)) return {{}, generate(object)};
+    if (Value direct = directElement(object); direct.kind == IR::ValueKind::StackObject)
+        return {direct, {}};
+    return {{}, address(object)};
+}
+
+IRBuilder::Place IRBuilder::shifted(const Place& place, int64_t offset) {
+    if (place.stack)
+        return {Value::makeStackObject(place.stack.id, place.stack.offset + offset, Size::QWord), {}};
+    return {{}, placeAddress(place, offset)};
+}
+
+Value IRBuilder::placeAddress(const Place& place, int64_t offset) {
+    Value base = place.address;
+    if (place.stack) {
+        base = newTemp(Size::QWord);
+        emit(make(Op::AddressOf, base, place.stack));
+    }
+    if (!base || offset == 0) return base;
+    Value result = newTemp(Size::QWord);
+    emit(make(Op::Add, result, base, Value::makeConstant(offset, Size::QWord)));
+    return result;
+}
+
+void IRBuilder::copyObject(const Place& dst, const Place& src, int64_t bytes) {
+    if ((!dst.stack && !dst.address) || (!src.stack && !src.address)) return;
+    if (dst.stack && src.stack && dst.stack.id == src.stack.id && dst.stack.offset == src.stack.offset)
+        return; // `p = p`
+
+    auto chunk = [&](const Place& to, const Place& from, int64_t offset, Size size) {
+        Value value = newTemp(size);
+        if (from.stack)
+            emit(make(Op::Copy, value,
+                      Value::makeStackObject(from.stack.id, from.stack.offset + offset, size)));
+        else
+            emit(make(Op::Load, value, placeAddress(from, offset)));
+        if (to.stack)
+            emit(make(Op::Copy, Value::makeStackObject(to.stack.id, to.stack.offset + offset, size),
+                      value));
+        else
+            emit(make(Op::Store, {}, placeAddress(to, offset), value));
+    };
+
+    int64_t whole = bytes / 8 * 8;
+    // Small objects: one load and store per 8 bytes.
+    if (bytes <= 128) {
+        for (int64_t offset = 0; offset < whole; offset += 8) chunk(dst, src, offset, Size::QWord);
+        if (bytes % 8) chunk(dst, src, whole, Size::DWord);
+        return;
+    }
+
+    // Large ones: a loop over the 8-byte words.
+    Value to = placeAddress(dst), from = placeAddress(src);
+    Value offset = newTemp(Size::QWord);
+    emit(make(Op::Copy, offset, Value::makeConstant(0, Size::QWord)));
+    std::string loop = newLabel("Copy"), done = newLabel("EndCopy");
+    emit(jump(Op::Label, loop));
+    Instruction more = make(Op::Compare, newTemp(Size::DWord), offset, Value::makeConstant(whole, Size::QWord));
+    more.cond = Cond::Less;
+    emit(more);
+    emit(jump(Op::JumpIfZero, done, more.dst));
+    Value fromAt = newTemp(Size::QWord), toAt = newTemp(Size::QWord), value = newTemp(Size::QWord);
+    emit(make(Op::Add, fromAt, from, offset));
+    emit(make(Op::Load, value, fromAt));
+    emit(make(Op::Add, toAt, to, offset));
+    emit(make(Op::Store, {}, toAt, value));
+    Value next = newTemp(Size::QWord);
+    emit(make(Op::Add, next, offset, Value::makeConstant(8, Size::QWord)));
+    emit(make(Op::Copy, offset, next));
+    emit(jump(Op::Jump, loop));
+    emit(jump(Op::Label, done));
+    if (bytes % 8) chunk({{}, to}, {{}, from}, whole, Size::DWord);
+}
+
+void IRBuilder::storeConstant(const Place& place, int64_t offset, Size size, int64_t value) {
+    Value constant = Value::makeConstant(value, size);
+    // x86 stores only 32-bit immediates (sign-extended).
+    if (size == Size::QWord && (value < INT32_MIN || value > INT32_MAX)) {
+        Value wide = newTemp(Size::QWord);
+        emit(make(Op::Copy, wide, constant));
+        constant = wide;
+    }
+    if (place.stack)
+        emit(make(Op::Copy, Value::makeStackObject(place.stack.id, place.stack.offset + offset, size),
+                  constant));
+    else
+        emit(make(Op::Store, {}, placeAddress(place, offset), constant));
+}
+
+void IRBuilder::initializeObject(const Place& place, TypePtr type) {
+    size_t count = 0;
+    forEachInitialValue(type, 0, [&](int64_t, Size, int64_t) { count++; });
+    if (count == 0) return;
+
+    // Few values (or a single object): store each one.
+    if (count <= 64 || !isArrayType(type)) {
+        forEachInitialValue(type, 0, [&](int64_t offset, Size size, int64_t value) {
+            storeConstant(place, offset, size, value);
+        });
+        return;
+    }
+
+    // A large array of objects: a loop that initializes each element.
+    auto array = std::static_pointer_cast<const ArrayType>(type);
+    int64_t elementBytes = typeByteSize(array->arrayType);
+    Value base = placeAddress(place);
+    Value index = newTemp(Size::QWord);
+    emit(make(Op::Copy, index, Value::makeConstant(0, Size::QWord)));
+    std::string loop = newLabel("Init"), done = newLabel("EndInit");
+    emit(jump(Op::Label, loop));
+    Instruction more = make(Op::Compare, newTemp(Size::DWord), index,
+                            Value::makeConstant((int64_t)array->size, Size::QWord));
+    more.cond = Cond::Less;
+    emit(more);
+    emit(jump(Op::JumpIfZero, done, more.dst));
+    Value offset = newTemp(Size::QWord), element = newTemp(Size::QWord);
+    emit(make(Op::Mul, offset, index, Value::makeConstant(elementBytes, Size::QWord)));
+    emit(make(Op::Add, element, base, offset));
+    initializeObject({{}, element}, array->arrayType);
+    Value next = newTemp(Size::QWord);
+    emit(make(Op::Add, next, index, Value::makeConstant(1, Size::QWord)));
+    emit(make(Op::Copy, index, next));
+    emit(jump(Op::Jump, loop));
+    emit(jump(Op::Label, done));
+}
+
+Value IRBuilder::objectArgument(Expression* argument, TypePtr type) {
+    auto* call = dynamic_cast<Call*>(argument);
+    if ((call && call->calleeType && isStructType(call->calleeType->returnType))
+        || dynamic_cast<ObjectLiteral*>(argument))
+        return placeAddress(placeOf(argument)); // already a fresh object
+    Value copy = newStackObject(typeByteSize(type));
+    copyObject({copy, {}}, placeOf(argument), typeByteSize(type));
+    return placeAddress({copy, {}});
+}
+
+Value IRBuilder::loadAt(const Place& place, int64_t offset, Size size) {
+    Value value = newTemp(size);
+    if (place.stack)
+        emit(make(Op::Copy, value,
+                  Value::makeStackObject(place.stack.id, place.stack.offset + offset, size)));
+    else
+        emit(make(Op::Load, value, placeAddress(place, offset)));
+    return value;
+}
+
+void IRBuilder::zeroFill(const Place& place, int64_t bytes) {
+    if (bytes <= 128) {
+        int64_t offset = 0;
+        for (; offset + 8 <= bytes; offset += 8) storeConstant(place, offset, Size::QWord, 0);
+        if (offset < bytes) storeConstant(place, offset, Size::DWord, 0);
+        return;
+    }
+    Value base = placeAddress(place);
+    Value offset = newTemp(Size::QWord);
+    emit(make(Op::Copy, offset, Value::makeConstant(0, Size::QWord)));
+    std::string loop = newLabel("Zero"), done = newLabel("EndZero");
+    emit(jump(Op::Label, loop));
+    Instruction more = make(Op::Compare, newTemp(Size::DWord), offset,
+                            Value::makeConstant(bytes / 8 * 8, Size::QWord));
+    more.cond = Cond::Less;
+    emit(more);
+    emit(jump(Op::JumpIfZero, done, more.dst));
+    Value at = newTemp(Size::QWord);
+    emit(make(Op::Add, at, base, offset));
+    emit(make(Op::Store, {}, at, Value::makeConstant(0, Size::QWord)));
+    Value next = newTemp(Size::QWord);
+    emit(make(Op::Add, next, offset, Value::makeConstant(8, Size::QWord)));
+    emit(make(Op::Copy, offset, next));
+    emit(jump(Op::Jump, loop));
+    emit(jump(Op::Label, done));
+    if (bytes % 8) storeConstant({{}, base}, bytes / 8 * 8, Size::DWord, 0);
+}
+
+void IRBuilder::storeValue(const Place& place, Expression* value, TypePtr type) {
+    if (auto* object = dynamic_cast<ObjectLiteral*>(value)) {
+        buildObject(place, *object);
+        return;
+    }
+    if (auto* list = dynamic_cast<ArrayList*>(value)) {
+        storeArrayLiteral(place, *list, type);
+        return;
+    }
+    if (isAggregateType(type)) {
+        auto* call = dynamic_cast<Call*>(value);
+        if (call && call->calleeType && isStructType(call->calleeType->returnType)) {
+            m_resultTarget = place.stack ? place.stack : place.address; // built in place
+            generate(call);
+            return;
+        }
+        copyObject(place, placeOf(value), typeByteSize(type));
+        return;
+    }
+    Value v = generate(value);
+    if (!v) return;
+    if (v.isConstant()) {
+        storeConstant(place, 0, typeSize(type), v.constant);
+        return;
+    }
+    if (place.stack)
+        emit(make(Op::Copy, Value::makeStackObject(place.stack.id, place.stack.offset, v.size), v));
+    else
+        emit(make(Op::Store, {}, place.address, v));
+}
+
+void IRBuilder::storeArrayLiteral(const Place& place, ArrayList& list, TypePtr arrayType) {
+    TypePtr element = std::static_pointer_cast<const ArrayType>(arrayType)->arrayType;
+    int64_t elementBytes = typeByteSize(element);
+    for (size_t k = 0; k < list.elements.size(); k++)
+        storeValue(shifted(place, (int64_t)k * elementBytes), list.elements[k].expression.get(), element);
+}
+
+void IRBuilder::buildObject(const Place& place, ObjectLiteral& literal) {
+    const StructLayout* layout = structLayout(literal.expressionType);
+    if (!layout) return;
+    // Fields not given: their initial value, or zero.
+    for (const auto& field : layout->fields) {
+        bool given = std::any_of(literal.fields.begin(), literal.fields.end(),
+                                 [&](const auto& f) { return f.name.value == field.name; });
+        if (given) continue;
+        if (!field.initial.empty()) {
+            Size size = typeSize(leafElementType(field.type));
+            for (size_t k = 0; k < field.initial.size(); k++)
+                storeConstant(place, field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+            continue;
+        }
+        Place at = shifted(place, field.offset);
+        zeroFill(at, typeByteSize(field.type));
+        forEachInitialValue(field.type, 0, [&](int64_t offset, Size size, int64_t value) {
+            storeConstant(at, offset, size, value);
+        });
+    }
+    // Given fields, in the order they are written.
+    for (auto& field : literal.fields)
+        storeValue(shifted(place, field.offset), field.value.get(), field.type);
+}
+
+void IRBuilder::compareObjects(const Place& a, const Place& b, TypePtr type,
+                               const std::string& notEqual) {
+    if (const StructLayout* layout = structLayout(type)) {
+        for (const auto& field : layout->fields)
+            compareObjects(shifted(a, field.offset), shifted(b, field.offset), field.type, notEqual);
+        return;
+    }
+    if (isArrayType(type)) {
+        auto array = std::static_pointer_cast<const ArrayType>(type);
+        int64_t elementBytes = typeByteSize(array->arrayType);
+        if (array->size <= 16) {
+            for (size_t k = 0; k < array->size; k++)
+                compareObjects(shifted(a, (int64_t)k * elementBytes), shifted(b, (int64_t)k * elementBytes),
+                               array->arrayType, notEqual);
+            return;
+        }
+        Value baseA = placeAddress(a), baseB = placeAddress(b);
+        Value index = newTemp(Size::QWord);
+        emit(make(Op::Copy, index, Value::makeConstant(0, Size::QWord)));
+        std::string loop = newLabel("CompareLoop"), done = newLabel("EndCompareLoop");
+        emit(jump(Op::Label, loop));
+        Instruction more = make(Op::Compare, newTemp(Size::DWord), index,
+                                Value::makeConstant((int64_t)array->size, Size::QWord));
+        more.cond = Cond::Less;
+        emit(more);
+        emit(jump(Op::JumpIfZero, done, more.dst));
+        Value offset = newTemp(Size::QWord), atA = newTemp(Size::QWord), atB = newTemp(Size::QWord);
+        emit(make(Op::Mul, offset, index, Value::makeConstant(elementBytes, Size::QWord)));
+        emit(make(Op::Add, atA, baseA, offset));
+        emit(make(Op::Add, atB, baseB, offset));
+        compareObjects({{}, atA}, {{}, atB}, array->arrayType, notEqual);
+        Value next = newTemp(Size::QWord);
+        emit(make(Op::Add, next, index, Value::makeConstant(1, Size::QWord)));
+        emit(make(Op::Copy, index, next));
+        emit(jump(Op::Jump, loop));
+        emit(jump(Op::Label, done));
+        return;
+    }
+    Size size = typeSize(type);
+    Value left = loadAt(a, 0, size), right = loadAt(b, 0, size);
+    Instruction differs = make(Op::Compare, newTemp(Size::DWord), left, right);
+    differs.cond = Cond::NotEqual;
+    emit(differs);
+    emit(jump(Op::JumpIfNotZero, notEqual, differs.dst));
+}
+
+// C's rules for objects (only integer and pointer fields reach here):
+//   System V (macOS, Linux): an object of up to 16 bytes travels in one or
+//     two integer registers, one per 8 bytes, or on the stack if not enough
+//     registers are left; larger ones are copied onto the stack. A result of
+//     up to 16 bytes comes back in rax (and rdx); larger ones are built at
+//     an address passed as a hidden first argument.
+//   Windows x64: objects of 4 or 8 bytes travel (and come back) in a
+//     register; others are passed as the address of a copy, and returned
+//     through a hidden first argument.
+void IRBuilder::externalCall(Call& node) {
+    const FunctionType& type = *node.calleeType;
+    const bool windows = m_options.windowsABI;
+    const size_t integerRegisters = 6; // System V
+    auto pieceSize = [](int64_t bytes) { return bytes >= 8 ? Size::QWord : Size::DWord; };
+
+    Instruction in = make(Op::Call);
+    in.label = node.funcToken.value;
+    auto pass = [&](Value v, bool onStack) {
+        in.args.push_back(v);
+        in.argOnStack.push_back(onStack);
+    };
+
+    int64_t resultBytes = isStructType(type.returnType) ? typeByteSize(type.returnType) : 0;
+    bool resultInRegisters = resultBytes
+        && (windows ? (resultBytes == 4 || resultBytes == 8) : resultBytes <= 16);
+    Value result;
+    if (resultBytes) {
+        result = m_resultTarget ? m_resultTarget : newStackObject(resultBytes);
+        if (!resultInRegisters)
+            pass(result.kind == IR::ValueKind::StackObject ? placeAddress({result, {}}) : result, false);
+    }
+    m_resultTarget = {};
+
+    size_t usedRegisters = in.args.size();
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        Expression* argument = node.argumentList[i]->expression.get();
+        TypePtr parameter = type.parameterTypes[i];
+        if (isArrayType(parameter)) { // (address, size), as for any call
+            Value pointer = address(argument), size = arraySize(argument);
+            if (!pointer || !size) return;
+            pass(pointer, false);
+            pass(size, false);
+            usedRegisters += 2;
+            continue;
+        }
+        if (!isStructType(parameter)) {
+            Expression* later = nullptr;
+            for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
+                if (mayWrite(node.argumentList[j]->expression.get()))
+                    later = node.argumentList[j]->expression.get();
+            Value value = generateBefore(argument, later);
+            if (!value) return;
+            pass(value, false);
+            usedRegisters++;
+            continue;
+        }
+        int64_t bytes = typeByteSize(parameter);
+        if (windows) {
+            if (bytes == 4 || bytes == 8) pass(loadAt(placeOf(argument), 0, pieceSize(bytes)), false);
+            else pass(objectArgument(argument, parameter), false);
+            usedRegisters++;
+            continue;
+        }
+        // System V: the object's 8-byte pieces, loaded now (a snapshot, as a
+        // copy would be).
+        Place object = placeOf(argument);
+        std::vector<Value> pieces;
+        for (int64_t offset = 0; offset < bytes; offset += 8)
+            pieces.push_back(loadAt(object, offset, pieceSize(bytes - offset)));
+        bool inMemory = bytes > 16 || usedRegisters + pieces.size() > integerRegisters;
+        for (const Value& piece : pieces) pass(piece, inMemory);
+        if (!inMemory) usedRegisters += pieces.size();
+    }
+
+    if (resultInRegisters) {
+        in.dst = newTemp(pieceSize(resultBytes));
+        if (resultBytes > 8) in.dst2 = newTemp(pieceSize(resultBytes - 8));
+    } else if (!resultBytes) {
+        in.dst = newTemp(sizeOf(node));
+    }
+    Value first = in.dst, second = in.dst2;
+    emit(std::move(in));
+
+    if (!resultBytes) {
+        m_result = first;
+        return;
+    }
+    if (resultInRegisters) {
+        Place place = result.kind == IR::ValueKind::StackObject ? Place{result, {}} : Place{{}, result};
+        auto store = [&](int64_t offset, const Value& v) {
+            if (place.stack)
+                emit(make(Op::Copy,
+                          Value::makeStackObject(place.stack.id, place.stack.offset + offset, v.size), v));
+            else
+                emit(make(Op::Store, {}, placeAddress(place, offset), v));
+        };
+        store(0, first);
+        if (second) store(8, second);
+    }
+    m_result = result;
+}
+
+} // namespace Fractal
+

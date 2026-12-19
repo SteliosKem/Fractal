@@ -1,0 +1,71 @@
+<define>
+
+// Arrays are passed as (address of first element, number of elements).
+
+// [i32]: an array of any length; .size is its element count (i64).
+fn sum(a: [i32]): i32 {
+    let total: i32 = 0;
+    let i: i64 = 0;
+    while i < a.size => {
+        total = total + a[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+// The function sees the caller's array: writes are visible to the caller.
+fn fill(a: [i64], value: i64): i64 {
+    let i: i64 = 0;
+    while i < a.size => {
+        a[i] = value + i;
+        i = i + 1;
+    }
+    return a.size;
+}
+
+// [i32, 3]: exactly three elements; the size is known at compile time.
+fn dot3(a: [i32, 3], b: [i32, 3]): i32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a.size;
+}
+
+// A [T] parameter can be passed on, and converts to a pointer.
+fn sumPlusFirst(a: [i32]): i32 {
+    let p: (i32) = a;
+    return sum(a) + @p;
+}
+
+// Rows of a 2D array: m[r] is an [i32, 3].
+fn total(m: [[i32, 3]]): i32 {
+    let t: i32 = 0;
+    let r: i64 = 0;
+    while r < m.size => {
+        t = t + sum(m[r]);
+        r = r + 1;
+    }
+    return t;
+}
+
+let g: [i32, 3] = [7, 8, 9];
+
+fn main(): i32 {
+    let a: [i32, 4] = [1, 2, 3, 4];
+    let b: [i32, 2] = [5, 6];
+    let w: [i64, 5];
+    let n: i64 = fill(w, 10);                 // w = [10, 11, 12, 13, 14]
+    let x: [i32, 3] = [1, 2, 3];
+    let y: [i32, 3] = [4, 5, 6];
+    let m: [[i32, 3], 2] = [[1, 2, 3], [4, 5, 6]];
+
+    let r: i64 = sum(a)                       // 10
+               + sum(b)                       // 11
+               + n + w[4]                     // 5 + 14
+               + dot3(x, y)                   // 32 + 3
+               + sumPlusFirst(a)              // 11
+               + total(m)                     // 21
+               + sum(g)                       // 24
+               + a.size;                      // 4
+    let result: i32 = r;
+    return result;                            // 135
+}
+
+<!define>

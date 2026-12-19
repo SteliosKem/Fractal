@@ -21,11 +21,22 @@ set(FRACTAL_CORE_SOURCES
     Parser/Nodes.h
     Parser/Parser.h
     Parser/Parser.cpp
+    Parser/CombineFiles.h
+    Parser/CombineFiles.cpp
 
     Analysis/SemanticAnalyzer.h
     Analysis/SemanticAnalyzer.cpp
+    Analysis/BoundsCheckElimination.h
+    Analysis/BoundsCheckElimination.cpp
+
+    IR/IR.h
+    IR/IR.cpp
+    IR/IRBuilder.h
+    IR/IRBuilder.cpp
 
     CodeGeneration/Instructions.h
+    CodeGeneration/RegisterAllocator.h
+    CodeGeneration/RegisterAllocator.cpp
     CodeGeneration/CodeGenerator.h
     CodeGeneration/CodeGenerator.cpp
 

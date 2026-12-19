@@ -58,7 +58,7 @@ int extractExitCode(int rawStatus) {
 
 // Compiles `progName.frc` from the programs directory and runs the resulting
 // binary. Returns the exit code, or -2 if compilation itself failed.
-int compileAndRun(const std::string &progName) {
+int compileAndRun(const std::string &progName, bool registerAllocation = true) {
     auto programDir = std::filesystem::path(FRACTAL_TEST_PROGRAMS_DIR);
     auto sourceFile = programDir / (progName + ".frc");
 
@@ -69,6 +69,7 @@ int compileAndRun(const std::string &progName) {
     Fractal::BuildOptions opts;
     opts.verbose = false;
     opts.keepAsm = false;
+    opts.registerAllocation = registerAllocation;
 
     if (!Fractal::buildSingleFile(sourceFile, outDir, opts)) {
         return -2;
@@ -145,4 +146,232 @@ TEST_CASE("e2e: store i32 through (i64) pointer widens correctly") {
 TEST_CASE("e2e: nested deref-assign @@pp = 99 mutates the leaf") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("assign_through_nested_pointer"), 99);
+}
+
+// -- Regression tests for the bug-fix pass (one program per fixed bug) ----
+
+TEST_CASE("e2e: nested call arguments keep earlier arguments") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("nested_call_args"), 7);
+}
+
+TEST_CASE("e2e: comparing two call results") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("compare_calls"), 1);
+}
+
+TEST_CASE("e2e: cast does not resize the source variable") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("cast_keeps_variable"), 1);
+}
+
+TEST_CASE("e2e: or treats any non-zero value as true") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("logical_or_nonzero"), 1);
+}
+
+TEST_CASE("e2e: logical not") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("logical_not"), 1);
+}
+
+TEST_CASE("e2e: 64-bit division") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("div_i64"), 6);
+}
+
+TEST_CASE("e2e: 64-bit multiply with a large literal") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("mul_i64_large_literal"), 10);
+}
+
+TEST_CASE("e2e: global variables") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("globals"), 12);
+}
+
+TEST_CASE("e2e: forward and recursive calls") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("forward_call"), 55);
+}
+
+TEST_CASE("e2e: pointer arithmetic") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("pointer_arithmetic"), 8);
+}
+
+TEST_CASE("e2e: null pointer") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("null_pointer"), 9);
+}
+
+TEST_CASE("e2e: arguments passed on the stack") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("stack_arguments"), 91);
+}
+
+TEST_CASE("e2e: printf with an aligned stack") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("printf_aligned"), 2);
+}
+
+// -- Arrays and indexing ----------------------------------------------------
+
+TEST_CASE("e2e: local array literal summed in a loop") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_sum"), 15);
+}
+
+TEST_CASE("e2e: array elements assigned and read back") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_assign_elements"), 30);
+}
+
+TEST_CASE("e2e: index is a full expression") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_index_expression"), 70);
+}
+
+TEST_CASE("e2e: array converts to pointer; pointers index") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_to_pointer"), 110);
+}
+
+TEST_CASE("e2e: two-dimensional array") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_2d"), 64);
+}
+
+TEST_CASE("e2e: address of an array element") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_element_address"), 44);
+}
+
+TEST_CASE("e2e: global arrays, initialized and zero-filled") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_global"), 13);
+}
+
+TEST_CASE("e2e: array of pointers and widened i64 array") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_of_pointers"), 17);
+}
+
+TEST_CASE("e2e: array literals never truncate wide values") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_wide_literal"), 2);
+}
+
+// -- Register allocation ----------------------------------------------------
+
+TEST_CASE("e2e: register pressure (spills) and callee-saved registers across calls") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("register_pressure"), 88);
+}
+
+// The stack-only path (`--no-regalloc`) must keep producing the same results.
+TEST_CASE("e2e: programs give the same results without register allocation") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("nested_call_args", false), 7);
+    CHECK_EQ(compileAndRun("forward_call", false), 55);
+    CHECK_EQ(compileAndRun("pointer_arithmetic", false), 8);
+    CHECK_EQ(compileAndRun("stack_arguments", false), 91);
+    CHECK_EQ(compileAndRun("array_to_pointer", false), 110);
+    CHECK_EQ(compileAndRun("array_2d", false), 64);
+    CHECK_EQ(compileAndRun("globals", false), 12);
+    CHECK_EQ(compileAndRun("register_pressure", false), 88);
+}
+
+// Parameters passed on in another order: the argument registers are filled
+// as a parallel move, including a cycle (rdi <-> rsi) broken through r10.
+TEST_CASE("e2e: arguments passed on in rotated and swapped order") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("argument_shuffle"), 58);
+    CHECK_EQ(compileAndRun("argument_shuffle", false), 58);
+}
+
+// -- Array parameters ([T] any length, [T, N] fixed) and .size ------------
+
+TEST_CASE("e2e: arrays passed as (pointer, size) parameters") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("array_parameters"), 135);
+    CHECK_EQ(compileAndRun("array_parameters", false), 135);
+}
+
+// -- Runtime bounds checks (exit code 101 on an out-of-bounds index) ------
+
+TEST_CASE("e2e: out-of-bounds read stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_read"), 101);
+}
+
+TEST_CASE("e2e: negative index write stops the program") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_negative_write"), 101);
+}
+
+TEST_CASE("e2e: [T] parameter index is checked against its size") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_parameter"), 101);
+    CHECK_EQ(compileAndRun("bounds_parameter", false), 101);
+}
+
+TEST_CASE("e2e: return; leaves a function without a return type early") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("early_return"), 10);
+}
+
+TEST_CASE("e2e: count-down and inclusive-bound loops (checks eliminated)") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("loop_shapes"), 31);
+}
+
+TEST_CASE("e2e: class objects, fields and pointers to them") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("classes"), 42);
+    CHECK_EQ(compileAndRun("classes", false), 42);
+}
+
+TEST_CASE("e2e: methods on objects, pointers, nested objects and array elements") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("methods"), 42);
+    CHECK_EQ(compileAndRun("methods", false), 42);
+}
+
+TEST_CASE("e2e: objects by value, field initial values and implicit members") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("objects_by_value"), 42);
+    CHECK_EQ(compileAndRun("objects_by_value", false), 42);
+}
+
+// The program calls C functions passing and returning structs by value, so
+// it is linked with a C file: Fractal's own link step fails (missing
+// symbols), but leaves the object file behind.
+TEST_CASE("e2e: C functions taking and returning structs by value") {
+    if (!toolchainAvailable()) return;
+    auto programDir = std::filesystem::path(FRACTAL_TEST_PROGRAMS_DIR);
+    auto outDir = std::filesystem::temp_directory_path() / "fractal_e2e_c_structs";
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    Fractal::BuildOptions opts;
+    Fractal::buildSingleFile(programDir / "c_structs.frc", outDir, opts);
+    auto object = outDir / "c_structs.o";
+    REQUIRE(std::filesystem::exists(object));
+#ifdef _WIN32
+    const std::string cc = "gcc ";
+    auto binary = outDir / "c_structs.exe";
+#else
+    const std::string cc = "arch -x86_64 gcc ";
+    auto binary = outDir / "c_structs";
+#endif
+    std::string link = cc + "\"" + object.string() + "\" \"" + (programDir / "c_structs.c").string()
+                     + "\" -o \"" + binary.string() + "\" > /dev/null 2>&1";
+    REQUIRE(std::system(link.c_str()) == 0);
+    CHECK_EQ(extractExitCode(std::system(("\"" + binary.string() + "\"").c_str())), 42);
+}
+
+TEST_CASE("e2e: object literals, object equality and array copies") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("object_literals"), 42);
+    CHECK_EQ(compileAndRun("object_literals", false), 42);
 }

@@ -6,6 +6,15 @@
 #include <iostream>
 #include "Utilities.h"
 #include <stdlib.h>
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include "json.hpp"
+#if defined(_WIN32) || defined(_WIN64)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace Fractal {
 	uint32_t trimLeadingWhitespace(std::string& string) {
@@ -19,7 +28,19 @@ namespace Fractal {
 		return i;
 	}
 
+	// Colors only when stderr is a terminal, so redirected output and logs
+	// do not fill up with escape codes.
+	static bool useColor() {
+#if defined(_WIN32) || defined(_WIN64)
+		static const bool enabled = _isatty(_fileno(stderr));
+#else
+		static const bool enabled = isatty(fileno(stderr));
+#endif
+		return enabled;
+	}
+
 	std::string color(Color color) {
+		if (!useColor()) return "";
 		switch (color)
 		{
 		case Color::Red:       return "\033[91m";
@@ -32,6 +53,7 @@ namespace Fractal {
 	}
 
 	std::string attribute(Attribute attribute) {
+		if (!useColor()) return "";
 		switch (attribute)
 		{
 		case Attribute::Bold:          return "\033[1m";
@@ -42,12 +64,25 @@ namespace Fractal {
 		}
 	}
 
+	const char* stageName(Stage stage) {
+		switch (stage) {
+		case Stage::Build:    return "build";
+		case Stage::Lexer:    return "lexer";
+		case Stage::Parser:   return "parser";
+		case Stage::Analyzer: return "analyzer";
+		case Stage::CodeGen:  return "codegen";
+		}
+		return "build";
+	}
+
 	void ErrorHandler::reportError(const Error& error) {
 		m_errorList.push_back(error);
+		m_errorList.back().stage = m_stage;
 	}
 
 	void ErrorHandler::reportWarning(const Error& error) {
 		m_warningList.push_back(error);
+		m_warningList.back().stage = m_stage;
 	}
 
 	void ErrorHandler::outputErrors() const {
@@ -60,56 +95,213 @@ namespace Fractal {
 			print(warning, ErrorType::Warning);
 	}
 
+	void ErrorHandler::outputSummary() const {
+		if (m_errorList.empty() && m_warningList.empty()) return;
+		auto plural = [](size_t n, const std::string& word) {
+			return std::to_string(n) + " " + word + (n == 1 ? "" : "s");
+		};
+		std::string summary;
+		if (!m_errorList.empty()) summary = plural(m_errorList.size(), "error");
+		if (!m_warningList.empty())
+			summary += (summary.empty() ? "" : " and ") + plural(m_warningList.size(), "warning");
+		std::cerr << summary << " generated.\n";
+	}
+
 	bool ErrorHandler::hasErrors() const {
 		return !m_errorList.empty();
 	}
 
+	void ErrorHandler::clearErrors() {
+		m_errorList.clear();
+		m_warningList.clear();
+	}
+
+	// Output format (file:line:column is 1-based, so editors can jump to it):
+	//
+	//   Error: Undefined name 'missing'
+	//   test.frc:2:25:  return missing + 1;
+	//                          ^~~~~~~
+	//
+	// Notes follow their diagnostic in the same shape, headed "Note:"; a
+	// detail (e.g. linker output) follows indented.
+	static void printSnippet(std::ostream& out, const Position& pos, const std::string& _color);
+
 	void ErrorHandler::print(const Error& error, ErrorType type) const {
-		std::string _color;
-		if (type == ErrorType::Error) {
-			_color = color(Color::Red);
-			std::cout << _color << attribute(Attribute::Underlined) << "Error"
-				<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
+		std::ostream& out = std::cerr;
+
+		std::string _color = type == ErrorType::Error ? color(Color::Red) : color(Color::LightBlue);
+		out << _color << attribute(Attribute::Underlined)
+			<< (type == ErrorType::Error ? "Error" : "Warning")
+			<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
+		out << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
+		printSnippet(out, error.position, _color);
+
+		for (const Note& note : error.notes) {
+			out << color(Color::Purple) << "Note: " << attribute(Attribute::Reset)
+				<< note.message << '\n';
+			printSnippet(out, note.position, color(Color::Purple));
 		}
-		else if (type == ErrorType::Warning) {
-			_color = color(Color::LightBlue);
-			std::cout << _color << attribute(Attribute::Underlined) << "Warning"
-				<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
+
+		if (!error.detail.empty()) {
+			std::string line;
+			for (char c : error.detail) {
+				if (c != '\n') { line += c; continue; }
+				out << "    " << line << '\n';
+				line.clear();
+			}
+			if (!line.empty()) out << "    " << line << '\n';
+		}
+	}
+
+	static void printSnippet(std::ostream& out, const Position& pos, const std::string& _color) {
+		// Messages that are not tied to a source location have nothing to underline.
+		if (pos.sourceFilePath.empty()) return;
+
+		std::string line = readLine(pos.sourceFilePath, pos.line);
+
+		// Columns of the highlighted range inside `line`, clamped so a range
+		// that runs past the line (or a default position) can never throw.
+		size_t start = pos.startIndex >= pos.lineIndexOffset ? pos.startIndex - pos.lineIndexOffset : 0;
+		size_t end = pos.endIndex >= pos.lineIndexOffset ? pos.endIndex - pos.lineIndexOffset : start;
+		start = std::min(start, line.size());
+		end = std::min(std::max(end, start), line.size());
+
+		std::string location = pos.sourceFilePath.filename().string() + ":"
+			+ std::to_string(pos.line) + ":" + std::to_string(start + 1) + ":  ";
+		out << location;
+
+		if (line.find_first_not_of(" \t\r") == std::string::npos) {
+			// Errors at the end of the file land on an empty line.
+			out << "(end of file)\n";
+			return;
 		}
 
-		std::cout << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
+		// Show the line without its indentation, highlighting the range.
+		size_t indent = trimLeadingWhitespace(line);
+		size_t s = start > indent ? start - indent : 0;
+		size_t e = end > indent ? end - indent : s;
+		out << line.substr(0, s) << _color << line.substr(s, e - s)
+			<< color(Color::Default) << line.substr(e) << '\n';
 
-		// Starting and ending indices of the error in the 'line' string
-		uint32_t startIndex = error.position.startIndex - error.position.lineIndexOffset;
-		uint32_t endIndex = error.position.endIndex - error.position.lineIndexOffset;
-		std::string filename = error.position.sourceFilePath.filename().string();
+		// Caret line: keep tabs so the caret lines up with the text above.
+		out << std::string(location.size(), ' ');
+		for (size_t i = 0; i < s; i++)
+			out << (line[i] == '\t' ? '\t' : ' ');
+		out << _color << "^";
+		if (e > s + 1) out << std::string(e - s - 1, '~');
+		out << color(Color::Default) << "\n";
+	}
+}
 
-		// Name of the file, line:position of the error that occured
-		std::string paddingString = filename + " " + std::to_string(error.position.line) + ":" + std::to_string(startIndex) + ":  ";
+namespace Fractal {
+	namespace {
+		// Line and column (both 1-based) of a byte offset in `text`.
+		struct LineColumn { uint32_t line; uint32_t column; };
 
-		std::cout << paddingString;
-
-		// Get the line in which the error occured from the file
-		std::string line = readLine(error.position.sourceFilePath, error.position.line);
-
-		// Will use this to compute the new starting index, after leading whitespace is removed
-		uint32_t startingIndexOffset = trimLeadingWhitespace(line);
-		std::cout << line.substr(0, startIndex - startingIndexOffset) << _color
-			<< line.substr(startIndex - startingIndexOffset, (endIndex - startingIndexOffset) - (startIndex - startingIndexOffset))
-			<< color(Color::Default) << line.substr(endIndex - startingIndexOffset) << '\n';
-
-		for (size_t i = 0; i < paddingString.size(); i++)
-			std::cout << " ";
-
-		for (size_t i = 0; i < startIndex - startingIndexOffset; i++) {
-			if (line[i] == '\t')
-				std::cout << '\t';
-			else
-				std::cout << " ";
+		LineColumn lineColumnAt(const std::string& text, size_t offset) {
+			uint32_t line = 1;
+			size_t lineStart = 0;
+			for (size_t i = 0; i < offset; i++)
+				if (text[i] == '\n') { line++; lineStart = i + 1; }
+			return { line, (uint32_t)(offset - lineStart + 1) };
 		}
-		std::cout << _color << "^";
-		for (int32_t i = 0; i < int32_t(endIndex) - int32_t(startIndex + 1); i++)
-			std::cout << "~";
-		std::cout << color(Color::Default) << "\n";
+
+		// The whole line containing `offset`, without its line ending.
+		std::string lineAt(const std::string& text, size_t offset) {
+			size_t begin = 0;
+			for (size_t i = 0; i < offset; i++)
+				if (text[i] == '\n') begin = i + 1;
+			size_t end = text.find('\n', begin);
+			std::string line = text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			return line;
+		}
+
+		class JsonWriter {
+		public:
+			// {"file", "range", "sourceLine"} for a position; nulls if it has none.
+			void addLocation(nlohmann::ordered_json& j, const Position& pos) {
+				if (pos.sourceFilePath.empty()) {
+					j["file"] = nullptr;
+					j["range"] = nullptr;
+					return;
+				}
+				std::error_code ec;
+				std::filesystem::path absolute = std::filesystem::absolute(pos.sourceFilePath, ec);
+				j["file"] = (ec ? pos.sourceFilePath : absolute).lexically_normal().string();
+
+				const std::string& text = source(pos.sourceFilePath);
+				size_t start = std::min<size_t>(pos.startIndex, text.size());
+				size_t end = std::min<size_t>(std::max(pos.endIndex, pos.startIndex), text.size());
+				LineColumn s = lineColumnAt(text, start);
+				LineColumn e = lineColumnAt(text, end);
+				j["range"] = {
+					{"start", {{"line", s.line}, {"column", s.column}, {"offset", start}}},
+					{"end", {{"line", e.line}, {"column", e.column}, {"offset", end}}},
+				};
+				j["sourceLine"] = lineAt(text, start);
+			}
+
+			nlohmann::ordered_json diagnostic(const Error& error, const char* severity) {
+				nlohmann::ordered_json j;
+				j["severity"] = severity;
+				j["stage"] = stageName(error.stage);
+				j["message"] = error.message;
+				addLocation(j, error.position);
+				nlohmann::ordered_json notes = nlohmann::ordered_json::array();
+				for (const Note& note : error.notes) {
+					nlohmann::ordered_json n;
+					n["message"] = note.message;
+					addLocation(n, note.position);
+					notes.push_back(n);
+				}
+				j["notes"] = notes;
+				if (!error.detail.empty()) j["detail"] = error.detail;
+				return j;
+			}
+
+		private:
+			// Files are read once each; a file that cannot be read gives "".
+			const std::string& source(const std::filesystem::path& path) {
+				auto it = m_sources.find(path.string());
+				if (it != m_sources.end()) return it->second;
+				std::string text;
+				try { text = readFile(path); } catch (...) {}
+				return m_sources.emplace(path.string(), std::move(text)).first->second;
+			}
+
+			std::map<std::string, std::string> m_sources;
+		};
+	}
+
+	std::string ErrorHandler::toJson(const std::filesystem::path& output) const {
+		JsonWriter writer;
+		struct Entry { const Error* error; const char* severity; };
+		std::vector<Entry> entries;
+		for (const Error& e : m_errorList) entries.push_back({ &e, "error" });
+		for (const Error& w : m_warningList) entries.push_back({ &w, "warning" });
+		// Source order: diagnostics without a file first, then by file and offset.
+		std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+			const Position& pa = a.error->position;
+			const Position& pb = b.error->position;
+			if (pa.sourceFilePath.empty() != pb.sourceFilePath.empty())
+				return pa.sourceFilePath.empty();
+			if (pa.sourceFilePath != pb.sourceFilePath) return pa.sourceFilePath < pb.sourceFilePath;
+			return pa.startIndex < pb.startIndex;
+		});
+
+		nlohmann::ordered_json diagnostics = nlohmann::ordered_json::array();
+		for (const Entry& entry : entries)
+			diagnostics.push_back(writer.diagnostic(*entry.error, entry.severity));
+
+		nlohmann::ordered_json root;
+		root["version"] = 1;
+		root["success"] = m_errorList.empty();
+		root["errorCount"] = m_errorList.size();
+		root["warningCount"] = m_warningList.size();
+		root["output"] = output.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(output.string());
+		root["diagnostics"] = diagnostics;
+		// Invalid UTF-8 (e.g. in a quoted source token) must not throw.
+		return root.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
 	}
 }

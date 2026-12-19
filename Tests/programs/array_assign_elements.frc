@@ -1,0 +1,13 @@
+<define>
+
+// Uninitialized i64 array; elements written and read back.
+fn main(): i32 {
+    let a: [i64, 3];
+    a[0] = 10;
+    a[1] = 20;
+    a[2] = a[0] + a[1];
+    let r: i32 = a[2];
+    return r;
+}
+
+<!define>

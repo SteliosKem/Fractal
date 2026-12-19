@@ -1,0 +1,10 @@
+<define>
+
+// &null converts to any pointer type and compares equal to itself.
+fn main(): i32 {
+    let p: (i32) = &null;
+    if p == &null => return 9;
+    return 0;
+}
+
+<!define>

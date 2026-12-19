@@ -1,0 +1,10 @@
+<define>
+
+// `!0` is 1 and `!5` is 0.
+fn main(): i32 {
+    let a: i32 = 0;
+    let b: i32 = 5;
+    return !a + !b * 10;
+}
+
+<!define>

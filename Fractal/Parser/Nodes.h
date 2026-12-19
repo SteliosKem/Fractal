@@ -36,6 +36,10 @@ namespace Fractal {
 		virtual ~Statement() = default;
 		virtual void accept(StatementVisitor& v) = 0;
 		virtual void print(uint8_t indent = 0) const {}
+		// 1-based source line the statement (or definition) starts on; 0 if
+		// unknown. Set by the parser; carried into the IR and the assembly as
+		// line markers.
+		uint32_t line{ 0 };
 	};
 
 	// Derives from Statement in order to be able to create variables in local scope
@@ -68,6 +72,15 @@ namespace Fractal {
 	public:
 		int64_t value;
 		Size size{Size::DWord};
+		Position position;
+	};
+
+	class NullPointer : public Expression {
+	public:
+		NullPointer(const Position& position) : position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override { std::cout << "Null Pointer"; }
+	public:
 		Position position;
 	};
 
@@ -109,7 +122,8 @@ namespace Fractal {
 
 	class ArrayList : public Expression {
 	public:
-		ArrayList(std::vector<ArrayElement> elements) : elements{ std::move(elements) } {}
+		ArrayList(std::vector<ArrayElement> elements, const Position& position = {})
+			: elements{ std::move(elements) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Array [";
@@ -122,6 +136,36 @@ namespace Fractal {
 	public:
 		std::vector<ArrayElement> elements;
 		TypePtr elementType{ nullptr };
+		Position position; // the opening '['
+	};
+
+	// `Vec { x: 1, y: 2 }`: an object of a class with some fields given;
+	// the others get their initial value (or 0).
+	struct ObjectLiteralField {
+		Token name;
+		ExpressionPtr value;
+		// Set by the SemanticAnalyzer.
+		int64_t offset{ 0 };
+		TypePtr type{ nullptr };
+	};
+
+	class ObjectLiteral : public Expression {
+	public:
+		ObjectLiteral(const Token& classToken, std::vector<ObjectLiteralField> fields)
+			: classToken{ classToken }, fields{ std::move(fields) } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << classToken.value << " {";
+			for (auto& field : fields) {
+				std::cout << ' ' << field.name.value << ": ";
+				field.value->print();
+				std::cout << ',';
+			}
+			std::cout << " }";
+		}
+	public:
+		Token classToken;
+		std::vector<ObjectLiteralField> fields;
 	};
 
 	class UnaryOperation : public Expression {
@@ -159,6 +203,13 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+
+		// Pointer arithmetic, filled in by the SemanticAnalyzer. `p + n`
+		// multiplies n by the pointee size (rightScale); `n + p` sets
+		// leftScale; `p - q` divides the byte difference by resultDivisor.
+		int64_t leftScale{ 1 };
+		int64_t rightScale{ 1 };
+		int64_t resultDivisor{ 1 };
 	};
 
 	class Identifier : public Expression {
@@ -212,6 +263,29 @@ namespace Fractal {
 		ExpressionPtr left;
 		ExpressionPtr right;
 		Token operatorToken;
+		// Set by the analyzer for a class field: its byte offset in the object.
+		int64_t fieldOffset = 0;
+	};
+
+	class IndexExpression : public Expression {
+	public:
+		IndexExpression(ExpressionPtr expr, Token bracketToken, ExpressionPtr index)
+			: expr{ std::move(expr) }, bracketToken{ std::move(bracketToken) }, index{ std::move(index) } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << "Index ";
+			expr->print();
+			std::cout << "[";
+			index->print();
+			std::cout << "]";
+		}
+	public:
+		ExpressionPtr expr;
+		Token bracketToken;
+		ExpressionPtr index;
+		// Set by eliminateBoundsChecks() when the access cannot be out of
+		// bounds; the IRBuilder then emits no runtime check.
+		bool provenInBounds{ false };
 	};
 
 	class CastExpression : public Expression {
@@ -230,7 +304,8 @@ namespace Fractal {
 
 	class DereferenceExpression : public Expression {
 	public:
-		DereferenceExpression(ExpressionPtr expression) : expr{ std::move(expression) } {}
+		DereferenceExpression(ExpressionPtr expression, const Position& position = {})
+			: expr{ std::move(expression) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Dereference ";
@@ -238,11 +313,13 @@ namespace Fractal {
 		}
 	public:
 		ExpressionPtr expr;
+		Position position;
 	};
 
 	class AddressOfExpression : public Expression {
 	public:
-		AddressOfExpression(ExpressionPtr expression) : expr{ std::move(expression) } {}
+		AddressOfExpression(ExpressionPtr expression, const Position& position = {})
+			: expr{ std::move(expression) }, position{ position } {}
 		EXPR_ACCEPT()
 		void print() const override {
 			std::cout << "Address of ";
@@ -250,6 +327,7 @@ namespace Fractal {
 		}
 	public:
 		ExpressionPtr expr;
+		Position position;
 	};
 
 	// MISC
@@ -289,6 +367,11 @@ namespace Fractal {
 	public:
 		Token funcToken;
 		ArgumentList argumentList;
+		// The callee's signature, set by the SemanticAnalyzer. The IRBuilder
+		// uses it to pass array arguments as (pointer, size).
+		std::shared_ptr<const FunctionType> calleeType;
+		// The callee is a C function (@external): objects follow C's rules.
+		bool calleeExternal{ false };
 	};
 
 	//
@@ -425,7 +508,7 @@ namespace Fractal {
 			std::cout << '\n';
 		}
 	public:
-		ExpressionPtr expression;
+		ExpressionPtr expression; // nullptr for `return;`
 		Token token;
 	};
 
@@ -474,6 +557,14 @@ namespace Fractal {
 		TypePtr returnType;
 		ParameterList parameterList;
 		StatementPtr functionBody;
+		// Set when the function was made from the top-level code of this file
+		// (see combineFiles): `main` for the main file, the file's name otherwise.
+		std::filesystem::path topLevelOf{};
+		// For a class method: the class's name, and the method's own name.
+		// The analyzer renames nameToken to "Class.method" and adds the hidden
+		// `this` parameter.
+		std::string methodOf{};
+		std::string methodName{};
 	};
 
 	class VariableDefinition : public Definition {
@@ -494,6 +585,15 @@ namespace Fractal {
 		ExpressionPtr initializer;
 		bool isConst;
 		bool isGlobal;
+		// Value a global is initialized with in the data section. Computed by
+		// the SemanticAnalyzer, which only accepts constant initializers.
+		int64_t constantValue{ 0 };
+		// For a global array initialized by a literal: every leaf element,
+		// flattened in memory order. Empty means zero-initialized.
+		std::vector<int64_t> constantValues;
+		// For a global object (or array of objects) with an initializer: the
+		// scalars it sets, at byte offsets; everything else is 0.
+		std::vector<ConstantPiece> constantPieces;
 	};
 
 	enum class ClassDecoration {
@@ -506,8 +606,8 @@ namespace Fractal {
 
 	class ClassDefinition : public Definition {
 	public:
-		ClassDefinition(const std::string& className, MemberList definitions)
-			: className{ className }, definitions{ std::move(definitions) } {}
+		ClassDefinition(const Token& nameToken, MemberList definitions)
+			: className{ nameToken.value }, nameToken{ nameToken }, definitions{ std::move(definitions) } {}
 		STMT_ACCEPT()
 		void print(uint8_t indent = 0) const override {
 			std::cout << "=>  " << "Class '" << className << "': {\n";
@@ -519,7 +619,10 @@ namespace Fractal {
 		}
 	public:
 		std::string className;
+		Token nameToken;
 		MemberList definitions;
+		// Filled in by the SemanticAnalyzer; types of this class point here.
+		StructLayout layout;
 	};
 
 	class DecoratedDefinition : public Definition {
@@ -537,11 +640,25 @@ namespace Fractal {
 		DefinitionPtr definition;
 	};
 
+	// `expects(a: i32, b: (i32)): i32;` at the top of a file: the parameters
+	// and return type of the function made from the file's top-level code.
+	struct ExpectsClause {
+		Token keyword;
+		ParameterList parameters;
+		TypePtr returnType;
+	};
+
 	struct ProgramFile {
 		DefinitionList definitions;
 
-		// Statements that are run when 'filename'() function is called from another file.
-		// In the case of the main project file, those statements act as the innards of the main() function that is called at execution
+		// The code outside <define> / <external>. In the main file it becomes
+		// `main`; in any other file a function named after the file, called
+		// from other files (see combineFiles).
 		StatementList statements;
+
+		// Where the top-level code starts (for errors about the whole of it).
+		Position codePosition{};
+		std::unique_ptr<ExpectsClause> expects{};
+		std::filesystem::path sourcePath{};
 	};
 }

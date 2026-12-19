@@ -1,0 +1,29 @@
+<define>
+
+// More values live at once than there are allocatable registers (spills),
+// across a call to a function that uses the same callee-saved registers.
+fn clobber(x: i32): i32 {
+    let a: i32 = x + 1;
+    let b: i32 = a * 2;
+    let c: i32 = b + a;
+    let d: i32 = c * c;
+    let e: i32 = d - b;
+    let f: i32 = e + c;
+    return a + b + c + d + e + f;
+}
+
+fn main(): i32 {
+    let v1: i32 = 1;
+    let v2: i32 = 2;
+    let v3: i32 = 3;
+    let v4: i32 = 4;
+    let v5: i32 = 5;
+    let v6: i32 = 6;
+    let v7: i32 = 7;
+    let v8: i32 = 8;
+    let c: i32 = clobber(3);
+    let s: i32 = v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8;
+    return s + c - 400;
+}
+
+<!define>

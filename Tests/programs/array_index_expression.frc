@@ -1,0 +1,11 @@
+<define>
+
+// The index is a full expression: a[i + 1], a[n - 1].
+fn main(): i32 {
+    let a = [10, 20, 30, 40];
+    let i: i32 = 1;
+    let n: i32 = 4;
+    return a[i + 1] + a[n - 1];
+}
+
+<!define>

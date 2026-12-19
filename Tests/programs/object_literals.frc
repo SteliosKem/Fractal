@@ -1,0 +1,81 @@
+<define>
+
+// Object literals (locals, globals, arrays of objects, nested, returned,
+// passed, called on), == / != on objects, and copying whole arrays.
+
+class Vec {
+    public x: i64 = 1;
+    public y: i64 = 2;
+}
+
+class Body {
+    public pos: Vec;
+    public mass: i32 = 10;
+    public tags: [i32, 3];
+    public next: (Body) = &null;
+
+    public scaled(k: i64): Body {
+        return Body { pos: Vec { x: pos.x * k, y: pos.y * k }, mass: mass };
+    }
+}
+
+class Big {
+    public data: [i64, 30];
+    public tag: i32 = 5;
+}
+
+let gv = Vec { y: 7 };
+let gb: [Body, 2] = [Body { mass: 3 }, Body { tags: [4, 5, 6] }];
+
+fn mk(a: i64): Vec {
+    return Vec { x: a };
+}
+
+fn sum(v: Vec): i64 {
+    return v.x + v.y;
+}
+
+<!define>
+
+let a = Vec { x: 3, y: 4 };
+let b = Vec { };
+if a.x != 3 or a.y != 4 or b.x != 1 or b.y != 2 => return 1;
+if gv.x != 1 or gv.y != 7 => return 2;
+if gb[0].mass != 3 or gb[1].tags[2] != 6 or gb[1].mass != 10 or gb[1].next != &null => return 3;
+
+let body = Body { pos: a, tags: [7, 8, 9] };
+if body.pos.y != 4 or body.mass != 10 or body.tags[1] != 8 => return 4;
+
+let s = body.scaled(2);
+if s.pos.x != 6 or s.pos.y != 8 or s.mass != 10 => return 5;
+if mk(9).y != 2 or sum(Vec { x: 5 }) != 7 or Vec { x: 11 }.x != 11 => return 6;
+
+if a != Vec { x: 3, y: 4 } => return 7;
+if a == b => return 8;
+
+let big1: Big;
+let big2: Big;
+let i: i64 = 0;
+while i < 30 => {
+    big1.data[i] = i;
+    big2.data[i] = i;
+    i = i + 1;
+}
+big1.tag = 0;
+big2.tag = 0;
+if big1 != big2 => return 9;
+big2.data[29] = 0;
+if big1 == big2 => return 10;
+
+let arr = [1, 2, 3];
+let arr2 = arr;
+arr2[0] = 100;
+arr = [arr[2], arr[1], arr[0]];
+if arr[0] != 3 or arr[2] != 1 or arr2[0] != 100 or arr2[1] != 2 => return 11;
+
+let vs = [Vec { x: 1 }, Vec { x: 2 }];
+vs[0] = vs[1];
+body.tags = [1, 1, 1];
+if vs[0].x != 2 or body.tags[0] + body.tags[2] != 2 => return 12;
+
+return 42;

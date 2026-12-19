@@ -1,0 +1,154 @@
+// IR.h
+// Fractal's three-address intermediate representation (IR).
+//
+// The IRBuilder lowers the analyzed AST into this IR; the CodeGenerator then
+// lowers the IR to x86 instructions. Every IR instruction does one operation
+// on at most two inputs and writes at most one output:
+//
+//     t3:i32 = t1 + t2
+//     if t3 == 0 goto .L2
+//
+// Values live in an unlimited supply of virtual registers ("temps"), each
+// with a fixed size. Local variables are temps too. Memory is only reached
+// through explicit AddressOf / Load / Store, globals and stack objects (local
+// arrays), so a later register allocator can place any temp that is not
+// address-taken in a machine register.
+// Copyright (c) 2025-present, Stylianos Kementzetzidis
+
+#pragma once
+
+#include "Common.h"
+
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace Fractal {
+
+// A global variable to be emitted into the data section: `values` holds
+// every element (one for a scalar, all leaf elements of an array in memory
+// order). If `values` is empty, `zeroBytes` bytes are zero-filled instead.
+struct GlobalVariable {
+    std::string name;
+    Size elementSize;
+    std::vector<int64_t> values;
+    int64_t zeroBytes{ 0 };
+};
+
+namespace IR {
+
+enum class ValueKind {
+    None,        // no value (e.g. a void call's result)
+    Constant,    // an integer immediate
+    Temp,        // virtual register `id`
+    Global,      // global variable `symbol` (memory)
+    StackObject, // `offset` bytes into stack object `id` (local arrays; memory)
+};
+
+// An instruction operand. Small and copyable: compare with ==.
+struct Value {
+    ValueKind kind{ ValueKind::None };
+    Size size{ Size::DWord };
+    int64_t constant{ 0 };  // Constant
+    uint32_t id{ 0 };       // Temp, StackObject
+    int64_t offset{ 0 };    // StackObject
+    std::string symbol;     // Global
+
+    static Value makeConstant(int64_t value, Size size) {
+        Value v; v.kind = ValueKind::Constant; v.constant = value; v.size = size; return v;
+    }
+    static Value makeTemp(uint32_t id, Size size) {
+        Value v; v.kind = ValueKind::Temp; v.id = id; v.size = size; return v;
+    }
+    static Value makeGlobal(const std::string& symbol, Size size) {
+        Value v; v.kind = ValueKind::Global; v.symbol = symbol; v.size = size; return v;
+    }
+    static Value makeStackObject(uint32_t id, int64_t offset, Size size) {
+        Value v; v.kind = ValueKind::StackObject; v.id = id; v.offset = offset; v.size = size;
+        return v;
+    }
+
+    explicit operator bool() const { return kind != ValueKind::None; }
+    bool isConstant() const { return kind == ValueKind::Constant; }
+    bool isTemp() const { return kind == ValueKind::Temp; }
+
+    bool operator==(const Value& o) const {
+        return kind == o.kind && size == o.size && constant == o.constant && id == o.id
+            && offset == o.offset && symbol == o.symbol;
+    }
+};
+
+enum class Op {
+    Copy,          // dst = a              (same size)
+    SignExtend,    // dst = a              (dst wider than a)
+    Truncate,      // dst = a              (dst narrower than a: low bits)
+    Negate,        // dst = -a
+    BitNot,        // dst = ~a
+    LogicalNot,    // dst = (a == 0)
+    Add,           // dst = a + b
+    Sub,           // dst = a - b
+    Mul,           // dst = a * b
+    Div,           // dst = a / b          (signed)
+    Compare,       // dst = (a <cond> b)   (0 or 1, i32)
+    Jump,          // goto label
+    JumpIfZero,    // if a == 0 goto label
+    JumpIfNotZero, // if a != 0 goto label
+    Label,         // label:
+    Call,          // dst = label(args...) (dst may be None)
+    Return,        // return a             (a may be None)
+    AddressOf,     // dst = &a             (a: Temp, Global or StackObject)
+    StringAddress, // dst = &label         (string literal in the data section)
+    Load,          // dst = *a
+    Store,         // *a = b
+};
+
+// Signed comparisons, plus the unsigned Below (used by bounds checks: one
+// `index <u size` test also rejects negative indexes).
+enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Below };
+
+struct Instruction {
+    Op op;
+    Value dst;
+    Value a;
+    Value b;
+    Cond cond{ Cond::Equal };
+    std::string label;        // Jump*, Label, Call (function), StringAddress
+    std::vector<Value> args;  // Call
+    // Call: args passed on the stack even if a register is free (System V
+    // passes a C struct there when it is large or doesn't fit in the
+    // registers left). Empty: none.
+    std::vector<bool> argOnStack;
+    // Call: a second result, from rdx (a C struct returned in rax:rdx).
+    Value dst2;
+    bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
+    uint32_t line{ 0 };       // source line it came from (0: generated, no line)
+};
+
+struct TempInfo {
+    Size size;
+    std::string name;          // source variable name, empty for temporaries
+    bool addressTaken{ false }; // must live in memory (its address escapes)
+};
+
+struct Function {
+    std::string name;
+    uint32_t line{ 0 };                // source line of the definition (0: generated)
+    std::string file;                  // its source file, for line markers ("" if generated)
+    std::vector<Value> params;         // temps, in parameter order
+    std::vector<TempInfo> temps;       // indexed by temp id
+    std::vector<int64_t> stackObjects; // byte size, indexed by stack object id
+    std::vector<Instruction> body;
+};
+
+struct Program {
+    std::vector<Function> functions;
+    std::vector<GlobalVariable> globals;
+    std::unordered_map<std::string, std::string> strings; // contents -> label
+    std::vector<std::string> externals;
+};
+
+// Human-readable listing, printed by `Fractal -v`.
+std::string toString(const Program& program);
+
+} // namespace IR
+} // namespace Fractal

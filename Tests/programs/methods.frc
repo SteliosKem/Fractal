@@ -1,0 +1,82 @@
+<define>
+
+// Methods: called on objects (`.`), through pointers (`->`), on nested
+// objects and array elements; private members used from the class's own
+// methods; a method calling another; recursion through `this`.
+
+class Counter {
+    private count: i64;
+    public step: i64;
+
+    public reset() {
+        this->count = 0;
+    }
+    public add(n: i64): i64 {
+        this->count = this->count + n * this->step;
+        return this->count;
+    }
+    public get(): i64 {
+        return this->count;
+    }
+    public twice(n: i64): i64 {
+        this->add(n);
+        return this->add(n);
+    }
+}
+
+class Pair {
+    public a: Counter;
+    public b: Counter;
+    public total(): i64 {
+        return this->a.get() + this->b.get();
+    }
+}
+
+class Node {
+    public value: i32;
+    public next: (Node);
+    // Sum of this node and the ones after it.
+    public sum(): i32 {
+        if this->next == &null => return this->value;
+        return this->value + this->next->sum();
+    }
+}
+
+<!define>
+
+let c: Counter;
+c.reset();
+c.step = 2;
+c.add(5);
+let p: (Counter) = &c;
+p->twice(1);
+if c.get() != 14 => return 1;
+
+let pair: Pair;
+pair.a.reset();
+pair.a.step = 1;
+pair.b.reset();
+pair.b.step = 10;
+pair.a.add(3);
+pair.b.add(4);
+if pair.total() != 43 => return 2;
+
+let cs: [Counter, 2];
+let i: i64 = 0;
+while i < cs.size => {
+    cs[i].reset();
+    cs[i].step = i + 1;
+    cs[i].add(7);
+    i = i + 1;
+}
+if cs[0].get() + cs[1].get() != 21 => return 3;
+
+let n2: Node;
+n2.value = 5;
+n2.next = &null;
+let n1: Node;
+n1.value = 37;
+n1.next = &n2;
+if n1.sum() != 42 => return 4;
+
+return 42;

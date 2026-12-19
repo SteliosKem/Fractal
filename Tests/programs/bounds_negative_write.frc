@@ -1,0 +1,11 @@
+<define>
+
+// A negative index is caught by the same (unsigned) check.
+fn main(): i32 {
+    let a: [i32, 3] = [1, 2, 3];
+    let i: i32 = -1;
+    a[i] = 5;
+    return 0;
+}
+
+<!define>

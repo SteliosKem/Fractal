@@ -1,0 +1,100 @@
+<define>
+
+// Objects by value: copies, assignment, parameters, results, field initial
+// values (locals, globals, arrays of objects), and members used by name
+// alone inside methods.
+
+class Vec {
+    public x: i64 = 1;
+    public y: i64 = -2;
+
+    public add(o: Vec): Vec {
+        let r: Vec;
+        r.x = x + o.x;
+        r.y = y + o.y;
+        return r;
+    }
+    public scaled(k: i64): Vec {
+        let r = add(@this);       // this + this
+        r.x = r.x * k / 2;
+        r.y = r.y * k / 2;
+        return r;
+    }
+    public len1(): i64 {
+        return abs(x) + abs(y);
+    }
+    private abs(v: i64): i64 {
+        if v < 0 => return -v;
+        return v;
+    }
+}
+
+// 336 bytes: copied with a loop.
+class Big {
+    public data: [i64, 40] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                              21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40];
+    public tag: i32 = 7;
+    public big: i64 = 5000000000;
+}
+
+let g: Vec;
+let gbig: Big;
+
+fn make(x: i64, y: i64): Vec {
+    let v: Vec;
+    v.x = x;
+    v.y = y;
+    return v;
+}
+
+fn sumBig(b: Big): i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < b.data.size => {
+        total = total + b.data[i];
+        i = i + 1;
+    }
+    b.data[0] = 1000;             // changes only this function's copy
+    return total + b.tag;
+}
+
+fn mutate(v: Vec): i64 {
+    v.x = 99;
+    return v.x;
+}
+
+<!define>
+
+let d: Vec;
+if d.x != 1 or d.y != -2 => return 1;
+if g.x != 1 or g.y != -2 => return 2;
+
+let a = make(3, 4);
+let b = a.add(d);
+if b.x != 4 or b.y != 2 => return 3;
+
+let c: Vec;
+c = b;
+c.x = 50;
+if b.x != 4 or c.x != 50 or c.y != 2 => return 4;
+
+if mutate(a) != 99 or a.x != 3 => return 5;
+
+let s = b.scaled(3);
+if s.x != 12 or s.y != 6 => return 6;
+
+if d.len1() != 3 or make(-5, 7).add(d).len1() != 9 => return 7;
+
+let big: Big;
+if sumBig(big) != 827 or big.data[0] != 1 => return 8;
+if gbig.big != 5000000000 or gbig.tag != 7 or gbig.data[39] != 40 => return 9;
+
+let vs: [Vec, 3];
+if vs[2].x != 1 or vs[2].y != -2 => return 10;
+
+let bigs: [Big, 2];
+let copy: Big;
+copy = bigs[1];
+if copy.data[39] != 40 or copy.big != 5000000000 => return 11;
+
+return 42;

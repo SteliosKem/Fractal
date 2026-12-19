@@ -29,7 +29,7 @@ namespace Fractal {
 		void emitAdd(const Instruction* instruction);
 		void emitSub(const Instruction* instruction);
 		void emitMul(const Instruction* instruction);
-		void emitCdq();
+		void emitCdq(const Instruction* instruction);
 		void emitCmp(const Instruction* instruction);
 		void emitSet(const Instruction* instruction);
 		void emitIdiv(const Instruction* instruction);

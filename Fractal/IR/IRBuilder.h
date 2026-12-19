@@ -1,0 +1,201 @@
+// IRBuilder.h
+// Lowers the analyzed AST into the three-address IR (see IR.h). This is the
+// target-independent half of code generation: it decides evaluation order,
+// control flow and memory accesses, but knows nothing about x86 registers,
+// calling conventions or instruction encodings (that is CodeGenerator's job).
+//
+// Invariants the CodeGenerator relies on:
+//   * Every arithmetic / comparison / load result goes into a fresh temp, so
+//     an instruction's dst never aliases its b operand.
+//   * Operand sizes match the instruction (the analyzer inserted casts; the
+//     builder turns them into SignExtend / Truncate).
+// Copyright (c) 2025-present, Stylianos Kementzetzidis
+
+#pragma once
+
+#include "Error/Error.h"
+#include "IR.h"
+#include "Parser/Nodes.h"
+#include "Parser/Visitor.h"
+
+namespace Fractal {
+
+struct IRBuilderOptions {
+    // Check every array index at runtime (not pointer indexing, and not
+    // constant indexes into sized arrays, which the analyzer checks).
+    bool boundsChecks{ true };
+    // How the bounds-check handler reports: dprintf to stderr (POSIX) or
+    // printf (Windows, which has no dprintf).
+    bool reportWithDprintf{ true };
+    // Calls to C functions taking or returning objects use the Windows x64
+    // rules instead of System V's.
+    bool windowsABI{ false };
+    // Skip checks that a loop / if condition already proves (see
+    // Analysis/BoundsCheckElimination.h).
+    bool eliminateRedundantChecks{ true };
+    // Line markers name files relative to this folder (the project's source
+    // folder); empty: by file name only.
+    std::filesystem::path sourceRoot{};
+};
+
+class IRBuilder : public ExpressionVisitor, public StatementVisitor {
+public:
+    using Options = IRBuilderOptions;
+
+    // Name of the generated function called when an index is out of bounds.
+    static constexpr const char* BoundsErrorHandler = "__fractal_bounds_error";
+    // Exit code of a program stopped by a failed bounds check.
+    static constexpr int BoundsErrorExitCode = 101;
+
+    explicit IRBuilder(ErrorHandler* errorHandler, Options options = {})
+        : m_errorHandler{ errorHandler }, m_options{ options } {}
+
+    IR::Program build(const ProgramFile& program);
+
+    // ExpressionVisitor
+    void visit(IntegerLiteral& node) override;
+    void visit(FloatLiteral& node) override;
+    void visit(StringLiteral& node) override;
+    void visit(CharacterLiteral& node) override;
+    void visit(NullPointer& node) override;
+    void visit(ArrayList& node) override;
+    void visit(ObjectLiteral& node) override;
+    void visit(BinaryOperation& node) override;
+    void visit(UnaryOperation& node) override;
+    void visit(Identifier& node) override;
+    void visit(Call& node) override;
+    void visit(Assignment& node) override;
+    void visit(MemberAccess& node) override;
+    void visit(CastExpression& node) override;
+    void visit(DereferenceExpression& node) override;
+    void visit(AddressOfExpression& node) override;
+    void visit(IndexExpression& node) override;
+
+    // StatementVisitor
+    void visit(NullStatement& node) override;
+    void visit(CompoundStatement& node) override;
+    void visit(IfStatement& node) override;
+    void visit(LoopStatement& node) override;
+    void visit(WhileStatement& node) override;
+    void visit(BreakStatement& node) override;
+    void visit(ContinueStatement& node) override;
+    void visit(ExpressionStatement& node) override;
+    void visit(ReturnStatement& node) override;
+    void visit(FunctionDefinition& node) override;
+    void visit(VariableDefinition& node) override;
+    void visit(ClassDefinition& node) override;
+    void visit(DecoratedDefinition& node) override;
+
+private:
+    // Evaluates `expression` and returns the value holding its result.
+    IR::Value generate(Expression* expression);
+
+    // Like generate(), but if the result is a variable and `later` may
+    // write to variables, copies it to a fresh temp first. Keeps `x + (x = 5)`
+    // and `f(x, x = 2)` from seeing the updated value on the left.
+    IR::Value generateBefore(Expression* expression, Expression* later);
+
+    // Address of an lvalue (`x`, `@p`, `a[i]`) as a QWord temp.
+    IR::Value address(Expression* lvalue);
+
+    // Number of elements of an array-typed expression: a constant for sized
+    // arrays, the size temp for a [T] parameter.
+    IR::Value arraySize(Expression* array);
+
+    // `if index <u size goto ok; call handler(...) noreturn; ok:`
+    void emitBoundsCheck(const IR::Value& index, const IR::Value& size, const Position& pos);
+    // Adds the handler function (once, if any check was emitted).
+    void addBoundsErrorHandler();
+    void addExternal(const std::string& name);
+
+    // If `e` is a local array element at a constant index (`a[2]`,
+    // `m[1][0]`), the element as a direct stack-object operand; else None.
+    // Saves computing an address and loading through it.
+    IR::Value directElement(Expression* e);
+
+
+    // -- Objects (class values) -------------------------------------------
+    // Where an object is: a stack object (read and written in place) or an
+    // address in a temp.
+    struct Place {
+        IR::Value stack;   // a StackObject value, or None
+        IR::Value address; // a QWord temp, or None
+    };
+    // The place of an object-typed expression: a variable, field, element,
+    // `@p`, a call's result, or an assignment (its destination).
+    Place placeOf(Expression* object);
+    Place shifted(const Place& place, int64_t offset);
+    IR::Value placeAddress(const Place& place, int64_t offset = 0);
+    IR::Value newStackObject(int64_t bytes);
+    // Copies `bytes` bytes (a multiple of 4) from `src` to `dst`.
+    void copyObject(const Place& dst, const Place& src, int64_t bytes);
+    // Gives every field of an object (or array of objects) of `type` that
+    // has an initial value that value.
+    void initializeObject(const Place& place, TypePtr type);
+    void storeConstant(const Place& place, int64_t offset, Size size, int64_t value);
+    // Passes an object argument: a fresh copy's address (a call's result
+    // is already a fresh object).
+    IR::Value objectArgument(Expression* argument, TypePtr type);
+    // Stores `value` (of `type`) at `place`: builds object and array
+    // literals in place, copies other objects and arrays, stores scalars.
+    void storeValue(const Place& place, Expression* value, TypePtr type);
+    void storeArrayLiteral(const Place& place, ArrayList& list, TypePtr arrayType);
+    // An object literal: zero, then initial values, then the given fields.
+    void buildObject(const Place& place, ObjectLiteral& literal);
+    void zeroFill(const Place& place, int64_t bytes);
+    IR::Value loadAt(const Place& place, int64_t offset, Size size);
+    // Jumps to `notEqual` unless the objects (or arrays) at `a` and `b`
+    // have equal fields.
+    void compareObjects(const Place& a, const Place& b, TypePtr type, const std::string& notEqual);
+    // A call of a C function taking or returning objects (System V / Win64).
+    void externalCall(Call& node);
+
+    void emit(IR::Instruction instruction);
+    // Visits a statement with its line as the current line, then restores
+    // the enclosing statement's (so a loop's closing jump keeps its line).
+    void visitStatement(Statement* statement);
+    std::string displayPath(const std::filesystem::path& path) const;
+    IR::Value newTemp(Size size, const std::string& name = "");
+    std::string newLabel(const std::string& prefix);
+    IR::Value lookupVariable(const std::string& name);
+    std::string internString(const std::string& str);
+
+    void notImplemented(const std::string& what, const Position& pos);
+
+private:
+    struct LoopLabels {
+        std::string continueLabel;
+        std::string breakLabel;
+    };
+
+    IR::Program m_program;
+    IR::Function* m_function{ nullptr };
+    uint32_t m_line{ 0 };   // source line stamped on emitted instructions
+    std::unordered_map<std::string, IR::Value> m_locals;
+    std::unordered_map<std::string, IR::Value> m_globals;
+
+    // Array parameters: the caller's array, as its first element's address
+    // and its element count (two IR parameters).
+    struct ArrayParameter {
+        IR::Value pointer;
+        IR::Value size;
+    };
+    std::unordered_map<std::string, ArrayParameter> m_arrayParameters;
+    // Object parameters: the address of the caller's copy.
+    std::unordered_map<std::string, IR::Value> m_objectParameters;
+    // A function returning an object gets the address to build it at as a
+    // hidden first parameter.
+    IR::Value m_returnSlot;
+    // Where the next call returning an object should build it (a stack
+    // object or an address), instead of a temporary; consumed by visit(Call).
+    IR::Value m_resultTarget;
+    std::vector<LoopLabels> m_loops;
+    uint64_t m_labelIndex{ 0 };
+
+    IR::Value m_result;  // set by expression visit() methods
+    ErrorHandler* m_errorHandler{ nullptr };
+    Options m_options;
+    bool m_usesBoundsCheck{ false };
+};
+
+} // namespace Fractal
