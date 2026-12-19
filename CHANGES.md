@@ -1461,3 +1461,22 @@ with `f32` / `f64` fields is an error for C functions).
   everywhere, global literals, `==` / `!=` including a 248-byte object with
   a 30-element array, array copies and literal assignment), with and
   without register allocation.
+
+---
+
+# `--check`: report problems without building
+
+`Fractal build --check` and `Fractal -f file.frc --check` run the whole
+pipeline up to code generation (so codegen's own errors are still
+reported), then stop: no `.asm` is written and neither `nasm` nor the linker
+runs. With `--json` the document's `output` is `null`. Editors use it to
+check a project on every pause in typing (Fractal Editor checks whole
+projects this way, since a file can't be checked on its own when it uses
+another file's definitions). With `-v` the IR and register dump are still
+printed.
+
+- `BuildOptions::checkOnly`, set by `--check`; `compilePipeline` returns
+  after code generation.
+- **Tests: 307 → 308** (`Tests/test_files.cpp`): a two-file project checks
+  clean without creating `build/`, and an error in the second file is
+  reported in that file, again without writing anything.

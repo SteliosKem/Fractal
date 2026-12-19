@@ -28,6 +28,9 @@ namespace Fractal {
         // Print every diagnostic as one JSON document on stdout instead of
         // text on stderr (all other stdout output moves to stderr).
         bool jsonDiagnostics{ false };
+        // Stop after code generation: report errors and warnings, but write
+        // no files and run neither the assembler nor the linker (editors).
+        bool checkOnly{ false };
     };
 
     // Returns a default architecture string for the host machine.

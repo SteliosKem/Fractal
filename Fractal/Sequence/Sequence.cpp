@@ -192,6 +192,12 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     // Unsupported features report errors during codegen; never assemble the
     // incomplete output.
     if (errorHandler.hasErrors()) return false;
+    if (options.checkOnly) {
+        if (options.verbose)
+            std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir())
+                      << "-- Registers --\n" << codeGenerator.allocationSummary() << '\n';
+        return true;
+    }
     errorHandler.setStage(Stage::Build);
     if (options.verbose) {
         std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir())

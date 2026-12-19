@@ -86,6 +86,8 @@ Options:
   --diagnostics-format <text|json>
                          How errors and warnings are reported (default text)
   --json                 Same as --diagnostics-format json
+  --check                Only report errors and warnings: write no files,
+                         don't assemble or link (for editors)
 ```
 
 ### Diagnostics

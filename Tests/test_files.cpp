@@ -35,7 +35,8 @@ bool toolsAvailable() {
 
 // Writes a project named "app" whose sources are `files` (paths relative to
 // src/; "app.frc" is the main file), builds it, and runs it if it built.
-ProjectBuild buildProject(const std::string &name, const std::map<std::string, std::string> &files) {
+ProjectBuild buildProject(const std::string &name, const std::map<std::string, std::string> &files,
+                          bool checkOnly = false) {
     fs::path dir = fs::temp_directory_path() / ("fractal_files_" + name);
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -51,13 +52,14 @@ ProjectBuild buildProject(const std::string &name, const std::map<std::string, s
 
     Fractal::BuildOptions options;
     options.jsonDiagnostics = true;
+    options.checkOnly = checkOnly;
     std::ostringstream captured;
     std::streambuf *saved = std::cout.rdbuf(captured.rdbuf());
     bool ok = Fractal::buildProject(dir, options);
     std::cout.rdbuf(saved);
 
     ProjectBuild result{ ok, json::parse(captured.str()), dir };
-    if (ok) {
+    if (ok && !checkOnly) {
         int raw = std::system(("\"" + result.doc["output"].get<std::string>() + "\"").c_str());
 #if defined(_WIN32) || defined(_WIN64)
         result.exitCode = raw;
@@ -318,4 +320,24 @@ TEST_CASE("files: the main file must exist") {
     auto r = buildProject("errors_no_main_file", {{"other.frc", "return 0;\n"}});
     CHECK(!r.ok);
     CHECK(findDiagnostic(r.doc, "app.frc does not exist") != nullptr);
+}
+
+TEST_CASE("files: --check reports errors without writing or linking anything") {
+    auto ok = buildProject("check_only_ok", {
+        {"app.frc", "return square(7) - 49;\n"},
+        {"square.frc", "expects(x: i32): i32;\nreturn x * x;\n"},
+    }, true);
+    CHECK(ok.ok);
+    CHECK(ok.doc["output"].is_null());
+    CHECK(!fs::exists(ok.dir / "build"));
+
+    auto bad = buildProject("check_only_errors", {
+        {"app.frc", "return square(7);\n"},
+        {"square.frc", "expects(x: i32): i32;\nreturn y;\n"},
+    }, true);
+    CHECK(!bad.ok);
+    const json *d = findDiagnostic(bad.doc, "Undefined name 'y'");
+    REQUIRE(d != nullptr);
+    CHECK(fileOf(*d) == "square.frc");
+    CHECK(!fs::exists(bad.dir / "build"));
 }
