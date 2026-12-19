@@ -527,10 +527,31 @@ loop stmt                   // infinite loop
 break;
 continue;
 
+// Match: the first arm with an equal value runs (no fallthrough)
+match expr {
+    1 => stmt;                  // any statement, a { block }, or just `;`
+    2, 3 => { stmt; stmt; }     // several values
+    else => stmt;               // anything else (optional, last)
+};                              // the `;` after `}` is optional
+
 // Return / expression
 return expr;
 expr;
 ```
+
+#### match
+
+- The matched value is an integer, a bool or an enum. Each arm's values are
+  constants of that type (`Color.Red`, `-1`, `1 << 3`, `true`), and a value
+  can appear in only one arm.
+- The value is compared with the arms in order, and the first equal one
+  runs; then the match ends (no fallthrough). With no equal arm, `else`
+  runs, or nothing.
+- `break` and `continue` inside an arm belong to the enclosing loop.
+- A match on an enum without `else` warns about the values it leaves out
+  ("This match doesn't handle Color.Blue"). A match that covers every value
+  (an `else`, every value of an enum, or both bools) and returns in every
+  arm counts as returning, so a function can end with it.
 
 ### Expressions
 
@@ -543,6 +564,7 @@ expr;
 | Logical        | `and`  `or`  `!`                            | full; short-circuit; result is `bool`; any non-zero number or pointer is true |
 | Unary          | `-x`  `~x`                                  | full (integers) |
 | Assignment     | `=`                                         | full |
+| Conversion     | `i32(x)`  `i64(x)`  `bool(x)`  `Color(x)` … | full; see below |
 | Compound assignment | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | full; the target is evaluated once; `p += n` moves a pointer |
 | Array size     | `a.size`                                    | full; `i64`, read-only |
 | Member access  | `obj.field`  `ptr->field`  `obj.m()`  `ptr->m()` | full (fields: read, assign, `&`); `a.size` on arrays |
@@ -561,8 +583,16 @@ bools keep `==` `!=` `&` `|` `^` as bools), and a number or pointer converts
 to `bool` wherever one is expected (`let b: bool = n;` is `n != 0`). Conditions
 take a bool, a number or a pointer.
 
+**Conversions:** a type's name followed by a value in parentheses converts
+the value: `i32(w)` wraps an `i64` to 32 bits, `i64(n)` sign-extends,
+`bool(n)` is `n != 0`, `i32(flag)` is 0 or 1, `i64(p)` is a pointer's
+address, `i32(Color.Blue)` is an enum value's number and `Color(2)` makes
+an enum value from a number (not checked: it can be outside the enum).
+Anything else, like `i32("text")`, `i32(p)` or one enum to another, is an
+error. Built-in types: `i8` … `u64`, `bool`, `f32`, `f64`.
+
 Constant expressions (global initializers, field initial values) can use
-every operator on literals: `const FLAGS: i32 = 1 << 4 | 3;`.
+every operator on literals, and conversions: `const FLAGS: i32 = 1 << 4 | 3;`.
 
 ### Semantic rules
 

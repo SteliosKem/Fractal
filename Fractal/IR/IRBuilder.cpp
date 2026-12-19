@@ -386,6 +386,41 @@ void IRBuilder::visit(IfStatement& node) {
     emit(jump(Op::Label, endLabel));
 }
 
+// The subject is compared with each arm's values in order; the first match
+// jumps to its arm, and no match goes to `else` (or past the match).
+void IRBuilder::visit(MatchStatement& node) {
+    Value subject = generate(node.subject.get());
+    if (!subject) return;
+    if (subject.isConstant()) { // `cmp imm, imm` doesn't exist
+        Value copy = newTemp(subject.size);
+        emit(make(Op::Copy, copy, subject));
+        subject = copy;
+    }
+    std::string end = newLabel("EndMatch");
+    std::vector<std::string> labels;
+    std::string otherwise = end;
+    for (auto& arm : node.arms) {
+        labels.push_back(newLabel(arm.isElse ? "MatchElse" : "MatchArm"));
+        if (arm.isElse) otherwise = labels.back();
+    }
+    for (size_t a = 0; a < node.arms.size(); a++) {
+        for (int64_t constant : node.arms[a].constants) {
+            Instruction test = make(Op::Compare, newTemp(Size::DWord), subject,
+                                    Value::makeConstant(constant, subject.size));
+            test.cond = Cond::Equal;
+            emit(test);
+            emit(jump(Op::JumpIfNotZero, labels[a], test.dst));
+        }
+    }
+    emit(jump(Op::Jump, otherwise));
+    for (size_t a = 0; a < node.arms.size(); a++) {
+        emit(jump(Op::Label, labels[a]));
+        visitStatement(node.arms[a].body.get());
+        emit(jump(Op::Jump, end));
+    }
+    emit(jump(Op::Label, end));
+}
+
 void IRBuilder::visit(LoopStatement& node) {
     std::string start = newLabel("Loop");
     std::string exit = newLabel("EndLoop");

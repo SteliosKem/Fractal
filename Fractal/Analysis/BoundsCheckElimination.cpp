@@ -86,6 +86,9 @@ void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
         forEachExpression(n->condition.get(), f);
         forEachInStatement(n->ifBody.get(), f, def);
         forEachInStatement(n->elseBody.get(), f, def);
+    } else if (auto* n = dynamic_cast<MatchStatement*>(s)) {
+        forEachExpression(n->subject.get(), f);
+        for (auto& arm : n->arms) forEachInStatement(arm.body.get(), f, def);
     } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
         forEachExpression(n->condition.get(), f);
         forEachInStatement(n->loopBody.get(), f, def);
@@ -452,6 +455,15 @@ private:
             // Afterwards: what held before, minus anything either branch changed.
             kill(facts, assignedIn(n->ifBody.get()));
             kill(facts, assignedIn(n->elseBody.get()));
+        } else if (auto* n = dynamic_cast<MatchStatement*>(s)) {
+            // Each arm starts from what held before; afterwards, anything any
+            // arm changed is unknown.
+            step(n->subject.get(), facts);
+            for (auto& arm : n->arms) {
+                auto armFacts = facts;
+                block(arm.body.get(), armFacts);
+            }
+            for (auto& arm : n->arms) kill(facts, assignedIn(arm.body.get()));
         } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
             // Each iteration starts at the condition after any number of
             // earlier iterations: facts about what the loop assigns are stale.

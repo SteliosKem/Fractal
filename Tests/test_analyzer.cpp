@@ -1155,3 +1155,79 @@ TEST_CASE("analyzer: enum definition errors") {
     CHECK(firstError(*analyze("<define>\nenum E { B }\nfn E() { }\n<!define>\nreturn 0;", "enum_function"))
           == "Function 'E' has the same name as an enum");
 }
+
+// -- Casts ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: explicit casts") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { S }\n<!define>\n"
+                            "let n: i32 = 1; let w: i64 = 2; let p: (i32) = &n; let c = Color.Red;\n";
+    CHECK(analyze(pre + "let a = i32(w); let b = i64(n); let t = bool(w); let u = bool(p); let v = i32(t);"
+                        " let x = i64(p); let y = i32(c); let z = Color(n); let q = Color(c); return a;",
+                  "cast_ok")->analyzeOk);
+    CHECK(typeOf("i32(w)", "cast_type_i32") == "i32");
+    CHECK(typeOf("bool(a)", "cast_type_bool") == "bool");
+    CHECK(firstError(*analyze(pre + "return i32(\"s\");", "cast_string")) == "Cannot convert 'str' to 'i32'");
+    CHECK(firstError(*analyze(pre + "return i32(p);", "cast_pointer_narrow")) == "Cannot convert '(i32)' to 'i32'");
+    CHECK(firstError(*analyze(pre + "let s = Size(c); return 0;", "cast_enum_enum")) == "Cannot convert 'Color' to 'Size'");
+    CHECK(firstError(*analyze(pre + "return Color(1, 2);", "cast_enum_two")) == "'Color(...)' converts one value, got 2");
+}
+
+TEST_CASE("analyzer: constant casts fold") {
+    auto r = analyze("<define>\nenum Color { Red, Green, Blue }\nconst A: i32 = i32(5000000000);\n"
+                     "const B: bool = bool(7);\nconst C: Color = Color(2);\n<!define>\nreturn 0;", "cast_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)705032704);
+    CHECK_EQ(values["B"], (int64_t)1);
+    CHECK_EQ(values["C"], (int64_t)2);
+}
+
+// -- match ----------------------------------------------------------------------
+
+TEST_CASE("analyzer: match values are constants of the subject's type") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\nenum Size { S }\n<!define>\n"
+                            "let c = Color.Red; let n: i32 = 1; let w: i64 = 2; let k: i32 = 2; let b = true;\n";
+    CHECK(analyze(pre + "match c { Color.Red => n = 2; Color.Green => ; } match w { 1, 2 => ; -3 => ; else => ; }"
+                        " match b { true => ; false => ; } match n { 1 << 2 => ; } return n;", "match_ok")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "match c { Size.S => ; } return 0;", "match_other_enum"))
+          == "Expected a value of type 'Color', got 'Size'");
+    CHECK(firstError(*analyze(pre + "match n { Color.Red => ; } return 0;", "match_enum_in_int"))
+          == "Expected a value of type 'i32', got 'Color'");
+    CHECK(firstError(*analyze(pre + "match n { k => ; } return 0;", "match_variable")) == "Match values must be constants");
+    CHECK(firstError(*analyze(pre + "match n { 1 => ; 2, 1 => ; } return 0;", "match_twice")) == "This value is already matched");
+    CHECK(firstError(*analyze(pre + "match n { else => ; 1 => ; } return 0;", "match_else_first"))
+          == "'else' must be the last arm of a match");
+    CHECK(firstError(*analyze(pre + "match \"s\" { else => ; } return 0;", "match_string"))
+          == "Can only match integers, bools and enums, got 'str'");
+}
+
+TEST_CASE("analyzer: a match on an enum warns about values it leaves out") {
+    auto r = analyze("<define>\nenum Color { Red, Green, Blue }\n<!define>\nlet c = Color.Red;\n"
+                     "match c { Color.Green => ; }\nmatch c { Color.Red => ; else => ; }\nreturn 0;", "match_missing");
+    CHECK(r->analyzeOk);
+    REQUIRE(r->eh.warnings().size() == 1);
+    CHECK(r->eh.warnings()[0].message == "This match doesn't handle Color.Red, Color.Blue; add arms or an 'else'");
+}
+
+TEST_CASE("analyzer: a match returns on every path only when it covers every value") {
+    const std::string pre = "<define>\nenum Color { Red, Green }\n";
+    CHECK(analyze(pre + "fn f(c: Color): i32 { match c { Color.Red => return 1; Color.Green => return 2; } }\n"
+                        "fn g(n: i32): i32 { match n { 1 => return 1; else => return 2; } }\n"
+                        "fn h(b: bool): i32 { match b { true => return 1; false => return 0; } }\n<!define>\nreturn 0;",
+                  "match_returns")->analyzeOk);
+    CHECK(firstError(*analyze(pre + "fn f(n: i32): i32 { match n { 1 => return 1; 2 => return 2; } }\n<!define>\nreturn 0;",
+                              "match_not_all"))
+          == "Function 'f' does not return a value on every path");
+    CHECK(firstError(*analyze(pre + "fn f(c: Color): i32 { match c { Color.Red => return 1; Color.Green => ; } }\n"
+                                    "<!define>\nreturn 0;", "match_arm_falls"))
+          == "Function 'f' does not return a value on every path");
+}
+
+TEST_CASE("analyzer: break in a match arm leaves the enclosing loop") {
+    CHECK(analyze("let i: i32 = 0; loop { match i { 3 => break; else => i += 1; } } return i;", "match_break")->analyzeOk);
+    CHECK(firstError(*analyze("let i: i32 = 0; match i { 3 => break; } return 0;", "match_break_outside"))
+          .find("break") != std::string::npos);
+}

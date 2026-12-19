@@ -96,7 +96,9 @@ namespace Fractal {
 		DefinitionPtr definitionFunction();
 		DefinitionPtr functionAfterKeyword();
 		DefinitionPtr definitionEnum();
+		StatementPtr statementMatch();
 		ExpressionPtr expressionObject(const Token& classToken);
+		ExpressionPtr expressionCast(const Token& token, TypePtr target);
 		DefinitionPtr classMember();
 		DefinitionPtr definitionVariable(bool isGlobal = true);
 		DefinitionPtr definitionClass();
@@ -109,6 +111,8 @@ namespace Fractal {
 
 		// True between a reported error and the next synchronize().
 		bool m_panicMode{ false };
+		// Set while parsing a match's subject: `x {` there is not an object literal.
+		bool m_noObjectLiteral{ false };
 
 		ErrorHandler* m_errorHandler{ nullptr };
 	};

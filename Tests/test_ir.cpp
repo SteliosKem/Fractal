@@ -655,3 +655,29 @@ TEST_CASE("ir: an enum value is a constant") {
         if (in.op == Op::Return && in.a.isConstant() && in.a.constant == 404) found = true;
     CHECK(found);
 }
+
+// -- match ----------------------------------------------------------------------
+
+TEST_CASE("ir: match compares the subject once per value, then runs one arm") {
+    auto program = buildIR("fn f(n: i32): i32 { let r: i32 = 0; match n { 1, 2 => r = 10; 5 => r = 50; else => r = 99; }"
+                           " return r; }", "ir_match");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    size_t compares = 0;
+    for (const auto &in : f->body)
+        if (in.op == Op::Compare && in.cond == Fractal::IR::Cond::Equal) compares++;
+    CHECK_EQ(compares, size_t{3});
+}
+
+TEST_CASE("ir: an assignment in a match arm keeps the bounds check after it") {
+    // `i < a.size` holds when the arm starts, but the arm may move i.
+    auto program = buildIR("fn f(a: [i32], k: i32): i32 { let i: i64 = 0; let t: i32 = 0;"
+                           " if i < a.size => { match k { 1 => i = i + 5; else => ; } t = a[i]; } return t; }",
+                           "ir_match_bce");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool checked = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Call && in.label == "__fractal_bounds_error") checked = true;
+    CHECK(checked);
+}

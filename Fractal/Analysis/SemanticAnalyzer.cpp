@@ -5,6 +5,7 @@
 // static_pointer_cast) and reports errors through m_ok rather than returning
 // bool down a deep call chain.
 
+#include <map>
 #include <set>
 #include "SemanticAnalyzer.h"
 #include "Parser/Nodes.h"
@@ -57,7 +58,8 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return n->bracketToken.position;
     if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return n->position;
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return n->position;
-    if (auto* n = dynamic_cast<CastExpression*>(e)) return exprPosition(n->expr.get());
+    if (auto* n = dynamic_cast<CastExpression*>(e))
+        return n->isExplicit ? n->position : exprPosition(n->expr.get());
     return {};
 }
 
@@ -179,6 +181,11 @@ static bool containsBreak(Statement* s) {
     }
     if (auto* i = dynamic_cast<IfStatement*>(s))
         return containsBreak(i->ifBody.get()) || containsBreak(i->elseBody.get());
+    if (auto* m = dynamic_cast<MatchStatement*>(s)) {
+        for (auto& arm : m->arms)
+            if (containsBreak(arm.body.get())) return true;
+        return false;
+    }
     return false;
 }
 
@@ -193,6 +200,13 @@ static bool alwaysReturns(Statement* s) {
     }
     if (auto* i = dynamic_cast<IfStatement*>(s))
         return i->elseBody && alwaysReturns(i->ifBody.get()) && alwaysReturns(i->elseBody.get());
+    // A match returns when every value has an arm and every arm returns.
+    if (auto* m = dynamic_cast<MatchStatement*>(s)) {
+        if (!m->exhaustive) return false;
+        for (auto& arm : m->arms)
+            if (!alwaysReturns(arm.body.get())) return false;
+        return true;
+    }
     // `loop` never falls through unless something breaks out of it.
     if (auto* l = dynamic_cast<LoopStatement*>(s)) return !containsBreak(l->loopBody.get());
     return false;
@@ -1018,6 +1032,29 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
 }
 
 void SemanticAnalyzer::visit(Call& node) {
+    // `Color(1)`: a conversion to an enum, which parses like a call.
+    if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
+        if (auto e = m_enums.find(node.funcToken.value); e != m_enums.end()) {
+            if (node.argumentList.size() != 1) {
+                m_errorHandler->reportError({"'" + node.funcToken.value + "(...)' converts one value, got "
+                                                 + std::to_string(node.argumentList.size()),
+                                             node.funcToken.position});
+                m_ok = false;
+                return;
+            }
+            if (SymbolIndex* symbols = index())
+                symbols->refer(node.funcToken.position, symbols->find("e:" + node.funcToken.value));
+            auto cast = std::make_unique<CastExpression>(std::move(node.argumentList[0]->expression),
+                                                         std::make_shared<EnumType>(e->first, &e->second->info));
+            cast->isExplicit = true;
+            cast->position = node.funcToken.position;
+            ExpressionPtr converted = std::move(cast);
+            analyze(converted);
+            if (m_ok) m_replacement = std::move(converted);
+            return;
+        }
+    }
+
     // `f()` inside a method of a class with a method `f`: `this->f()`.
     if (isImplicitMember(node.funcToken) && m_currentClass->findMethod(node.funcToken.value)) {
         replaceWithThisMember(std::make_unique<Call>(node.funcToken, std::move(node.argumentList)),
@@ -1462,10 +1499,31 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
     }
 }
 
+// `type(x)`: an explicit conversion. Allowed:
+//   integer <-> integer (wraps or sign-extends), bool <-> integer (an
+//   integer is true when not 0), pointer -> bool, pointer -> i64 / u64 (its
+//   address), enum <-> integer (an integer to an enum is not checked: it can
+//   make a value outside the enum), and any type to itself.
 void SemanticAnalyzer::visit(CastExpression& node) {
-    // CastExpression is a marker the analyzer inserts itself; nothing to do
-    // beyond ensuring the inner expression is analyzed.
     analyze(node.expr);
+    if (!m_ok || !node.isExplicit) return;
+    const TypePtr from = node.expr->expressionType;
+    const TypePtr& to = node.target;
+    auto integer = [](const TypePtr& t) { return (bool)isNumType(t); };
+    bool allowed = sameType(from, to)
+        || (integer(from) && integer(to))
+        || (isBoolType(to) && (integer(from) || isPointerType(from)))
+        || (isBoolType(from) && integer(to))
+        || (isPointerType(from) && typeSize(to) == Size::QWord && integer(to))
+        || (isEnumType(from) && integer(to))
+        || (integer(from) && isEnumType(to));
+    if (!allowed) {
+        m_errorHandler->reportError({"Cannot convert '" + from->typeName() + "' to '" + to->typeName() + "'",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
+    node.expressionType = to;
 }
 
 void SemanticAnalyzer::visit(DereferenceExpression& node) {
@@ -1587,7 +1645,7 @@ void SemanticAnalyzer::visit(CompoundStatement& node) {
 // Conditions must be numbers or pointers; codegen compares them against 0.
 static bool checkCondition(Expression* condition, ErrorHandler* errorHandler) {
     if (isScalarType(condition->expressionType)) return true;
-    errorHandler->reportError({"Condition must be a number or a pointer, got '"
+    errorHandler->reportError({"Condition must be a bool, a number or a pointer, got '"
                                    + condition->expressionType->typeName() + "'",
                                exprPosition(condition)});
     return false;
@@ -1599,6 +1657,85 @@ void SemanticAnalyzer::visit(IfStatement& node) {
     if (!checkCondition(node.condition.get(), m_errorHandler)) { m_ok = false; return; }
     analyze(node.ifBody);
     if (node.elseBody) analyze(node.elseBody);
+}
+
+// `match subject { values => body ... }`: the subject is an integer, bool
+// or enum; each value is a constant of its type, matched at most once.
+void SemanticAnalyzer::visit(MatchStatement& node) {
+    analyze(node.subject);
+    if (!m_ok) return;
+    const TypePtr type = node.subject->expressionType;
+    if (!(bool)isNumType(type) && !isBoolType(type) && !isEnumType(type)) {
+        m_errorHandler->reportError({"Can only match integers, bools and enums, got '" + type->typeName() + "'",
+                                     exprPosition(node.subject.get())});
+        m_ok = false;
+        return;
+    }
+
+    std::map<int64_t, Position> seen;
+    bool hasElse = false;
+    for (size_t a = 0; a < node.arms.size(); a++) {
+        MatchArm& arm = node.arms[a];
+        if (arm.isElse) {
+            if (hasElse || a + 1 != node.arms.size()) {
+                m_errorHandler->reportError({hasElse ? "A match can have only one 'else'"
+                                                     : "'else' must be the last arm of a match",
+                                             arm.position});
+                m_ok = false;
+                return;
+            }
+            hasElse = true;
+        }
+        for (auto& value : arm.values) {
+            Position at = exprPosition(value.get());
+            analyze(value);
+            if (!m_ok) return;
+            bool fits = isEnumType(type) ? sameType(value->expressionType, type)
+                                         : !isEnumType(value->expressionType) && tryCast(&value, type);
+            if (!fits) {
+                m_errorHandler->reportError({"Expected a value of type '" + type->typeName() + "', got '"
+                                                 + value->expressionType->typeName() + "'",
+                                             at});
+                m_ok = false;
+                return;
+            }
+            int64_t constant = 0;
+            if (!evalConstant(value.get(), constant)) {
+                m_errorHandler->reportError({"Match values must be constants", at});
+                m_ok = false;
+                return;
+            }
+            if (auto first = seen.find(constant); first != seen.end()) {
+                m_errorHandler->reportError({"This value is already matched", at,
+                                             {{"It was first matched here", first->second}}});
+                m_ok = false;
+                return;
+            }
+            seen.emplace(constant, at);
+            arm.constants.push_back(constant);
+        }
+        analyze(arm.body);
+        if (!m_ok) return;
+    }
+
+    // Values left out: every value of an enum, or both bools.
+    node.exhaustive = hasElse;
+    if (!hasElse && isEnumType(type)) {
+        const EnumInfo* info = std::static_pointer_cast<const EnumType>(type)->info;
+        std::string missing;
+        size_t count = 0;
+        for (const auto& [name, value] : info->values)
+            if (!seen.count(value)) {
+                missing += (count++ ? ", " : "") + info->name + "." + name;
+            }
+        if (count)
+            m_errorHandler->reportWarning({"This match doesn't handle " + missing
+                                               + "; add arms or an 'else'",
+                                           node.keyword.position});
+        node.exhaustive = count == 0;
+    } else if (!hasElse && isBoolType(type)) {
+        node.exhaustive = seen.count(0) && seen.count(1);
+    }
 }
 
 void SemanticAnalyzer::visit(LoopStatement& node) {

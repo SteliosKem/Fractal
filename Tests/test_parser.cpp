@@ -465,3 +465,55 @@ TEST_CASE("parser: enums can't be external") {
     CHECK(!r.ok);
     CHECK(r.errors[0].message.find("Enums cannot be external") != std::string::npos);
 }
+
+// -- Casts ----------------------------------------------------------------------
+
+TEST_CASE("parser: type(expr) is an explicit cast") {
+    auto r = parse("let x = i32(a + 1); let b = bool(n); let c = Color(2);", "cast_parse");
+    REQUIRE(r.ok);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *cast = dynamic_cast<Fractal::CastExpression *>(let->initializer.get());
+    REQUIRE(cast != nullptr);
+    CHECK(cast->isExplicit);
+    CHECK(cast->target->typeName() == "i32");
+    // An enum's conversion looks like a call; the analyzer turns it into a cast.
+    auto *enumLet = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[2].get());
+    CHECK(dynamic_cast<Fractal::Call *>(enumLet->initializer.get()) != nullptr);
+    auto bare = parse("let x = i32 + 1;", "cast_bare");
+    CHECK(!bare.ok);
+    CHECK(bare.errors[0].message.find("Expected '(' after 'i32'") != std::string::npos);
+}
+
+// -- match ----------------------------------------------------------------------
+
+TEST_CASE("parser: match arms, several values per arm, else and a trailing ;") {
+    auto r = parse("match x { 1 => ; 2, 3 => { y = 1; } else => y = 2; };", "match_parse");
+    REQUIRE(r.ok);
+    REQUIRE(r.program.statements.size() == 1);
+    auto *m = dynamic_cast<Fractal::MatchStatement *>(r.program.statements[0].get());
+    REQUIRE(m != nullptr);
+    REQUIRE(m->arms.size() == 3);
+    CHECK(m->arms[0].values.size() == 1);
+    CHECK(dynamic_cast<Fractal::NullStatement *>(m->arms[0].body.get()) != nullptr);
+    CHECK(m->arms[1].values.size() == 2);
+    CHECK(m->arms[2].isElse);
+}
+
+TEST_CASE("parser: a match subject followed by { is not an object literal") {
+    auto r = parse("match v { a => ; }", "match_not_literal");
+    REQUIRE(r.ok);
+    auto *m = dynamic_cast<Fractal::MatchStatement *>(r.program.statements[0].get());
+    REQUIRE(m != nullptr);
+    CHECK(dynamic_cast<Fractal::Identifier *>(m->subject.get()) != nullptr);
+}
+
+TEST_CASE("parser: match errors") {
+    auto empty = parse("match x { }", "match_empty");
+    CHECK(!empty.ok);
+    CHECK(empty.errors[0].message == "A match needs at least one arm");
+    auto missing = parse("match x { 1 => ; 2 => }\nreturn 0;", "match_missing_body");
+    CHECK(!missing.ok);
+    REQUIRE(missing.errorCount == 1);
+    CHECK(missing.errors[0].message == "Expected a statement after '=>'; write ';' for an arm that does nothing");
+}

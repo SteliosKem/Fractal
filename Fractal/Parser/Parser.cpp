@@ -81,6 +81,7 @@ void Parser::synchronize() {
         if (match(SEMICOLON)) { advance(); break; }
         if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
             || match(CLASS) || match(ENUM) || match(RETURN) || match(IF) || match(WHILE)
+            || match(MATCH)
             || match(LOOP) || match(AT) || match(EXPECTS))
             break;
         // `<define>` / `<external>` and their `<!...>` ends delimit sections.
@@ -205,6 +206,11 @@ ExpressionPtr Parser::nud(const Token& token) {
         case STRING_LITERAL:
         case CHARACTER_LITERAL:
             return expressionLiteral(token);
+        // `i32(x)`: a cast to a built-in type.
+        case KEY_I8: case KEY_I16: case KEY_I32: case KEY_I64:
+        case KEY_U8: case KEY_U16: case KEY_U32: case KEY_U64:
+        case KEY_F32: case KEY_F64: case KEY_BOOL:
+            return expressionCast(token, fundamental(getBasicType(token)));
         case TRUE:
         case FALSE: {
             auto literal = std::make_unique<IntegerLiteral>(token.type == TRUE ? 1 : 0, token.position);
@@ -293,7 +299,10 @@ ExpressionPtr Parser::expressionUnary(const Token& token) {
 
 ExpressionPtr Parser::expressionGroup(const Token& token) {
     (void)token;
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false; // `match (Vec { }) {` is fine
     ExpressionPtr expression = parseExpression();
+    m_noObjectLiteral = saved;
     if (currentToken().type != RIGHT_PARENTHESIS) {
         reportError({ "Expected ')' to close '(', found " + describe(currentToken()),
                       currentToken().position });
@@ -304,13 +313,31 @@ ExpressionPtr Parser::expressionGroup(const Token& token) {
     return expression;
 }
 
+// `type(expr)`; `token` (the type's name) was consumed.
+ExpressionPtr Parser::expressionCast(const Token& token, TypePtr target) {
+    if (!match(LEFT_PARENTHESIS)) {
+        reportError({ "Expected '(' after '" + token.value + "' to convert a value, as in "
+                          + token.value + "(x)",
+                      currentToken().position });
+        return nullptr;
+    }
+    advance();
+    ExpressionPtr value = parseExpression();
+    if (!value) return nullptr;
+    consume(RIGHT_PARENTHESIS, "Expected ')' to close '" + token.value + "('");
+    auto cast = std::make_unique<CastExpression>(std::move(value), target);
+    cast->isExplicit = true;
+    cast->position = token.position;
+    return cast;
+}
+
 ExpressionPtr Parser::expressionIdentifier(const Token& token) {
     if (match(LEFT_PARENTHESIS))
         return expressionCall(token);
     // `Name { }` or `Name { field: ...`: an object literal. (A `{` after a
     // name starts nothing else in an expression; the lookahead keeps typos
     // from turning into confusing object-literal errors.)
-    if (match(LEFT_BRACE)
+    if (match(LEFT_BRACE) && !m_noObjectLiteral
         && (peek().type == RIGHT_BRACE || (peek().type == IDENTIFIER && peek(2).type == COLON)))
         return expressionObject(token);
     return std::make_unique<Identifier>(token);
@@ -339,11 +366,14 @@ ExpressionPtr Parser::expressionCall(const Token& token) {
     ArgumentList argList;
 
     // Parse arguments
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false;
     while (!match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
         argList.push_back(std::make_unique<Argument>("", parseExpression()));
         if (match(COMMA)) advance();
         else if (!match(RIGHT_PARENTHESIS)) break;
     }
+    m_noObjectLiteral = saved;
 
     consume(RIGHT_PARENTHESIS, "Expected ')'");
     return std::make_unique<Call>(token, std::move(argList));
@@ -442,6 +472,7 @@ StatementPtr Parser::parseStatementAt() {
         case LEFT_BRACE:  return statementCompound();
         case RETURN:      return statementReturn();
         case IF:          return statementIf();
+        case MATCH:       return statementMatch();
         case LOOP:        return statementLoop();
         case WHILE:       return statementWhile();
         case BREAK:       return statementBreak();
@@ -526,6 +557,47 @@ StatementPtr Parser::statementIf() {
         elseBody = parseStatement();
     }
     return std::make_unique<IfStatement>(std::move(condition), std::move(ifBody), std::move(elseBody));
+}
+
+StatementPtr Parser::statementMatch() {
+    Token keyword = currentToken();
+    advance();
+    // `match x {`: the `{` opens the arms, not an object literal `x { }`.
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = true;
+    ExpressionPtr subject = parseExpression();
+    m_noObjectLiteral = saved;
+    consume(LEFT_BRACE, "Expected '{' after the value to match");
+
+    std::vector<MatchArm> arms;
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF) && !atSectionEnd()) {
+        MatchArm arm;
+        arm.position = currentToken().position;
+        if (match(ELSE)) {
+            advance();
+            arm.isElse = true;
+        } else {
+            while (true) {
+                ExpressionPtr value = parseExpression();
+                if (!value) break;
+                arm.values.push_back(std::move(value));
+                if (!match(COMMA)) break;
+                advance();
+            }
+        }
+        CONSUME_DOUBLE_ARROW();
+        if (!m_panicMode && match(RIGHT_BRACE))
+            reportError({ "Expected a statement after '=>'; write ';' for an arm that does nothing",
+                          currentToken().position });
+        if (!m_panicMode) arm.body = parseStatement();
+        arms.push_back(std::move(arm));
+        if (m_panicMode) synchronize();
+    }
+    consume(RIGHT_BRACE, "Expected '}' to close the match");
+    if (match(SEMICOLON)) advance(); // `match x { ... };`
+    if (arms.empty())
+        reportError({ "A match needs at least one arm", keyword.position });
+    return std::make_unique<MatchStatement>(keyword, std::move(subject), std::move(arms));
 }
 
 StatementPtr Parser::statementLoop() {

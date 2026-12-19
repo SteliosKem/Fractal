@@ -47,6 +47,7 @@ class IndexExpression;
 class NullStatement;
 class CompoundStatement;
 class IfStatement;
+class MatchStatement;
 class LoopStatement;
 class WhileStatement;
 class BreakStatement;
@@ -93,6 +94,7 @@ public:
     virtual void visit(NullStatement &) = 0;
     virtual void visit(CompoundStatement &) = 0;
     virtual void visit(IfStatement &) = 0;
+    virtual void visit(MatchStatement &) = 0;
     virtual void visit(LoopStatement &) = 0;
     virtual void visit(WhileStatement &) = 0;
     virtual void visit(BreakStatement &) = 0;

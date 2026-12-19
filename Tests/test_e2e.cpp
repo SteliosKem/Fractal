@@ -387,3 +387,9 @@ TEST_CASE("e2e: enums") {
     CHECK_EQ(compileAndRun("enums"), 42);
     CHECK_EQ(compileAndRun("enums", false), 42);
 }
+
+TEST_CASE("e2e: match and casts") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("match"), 42);
+    CHECK_EQ(compileAndRun("match", false), 42);
+}

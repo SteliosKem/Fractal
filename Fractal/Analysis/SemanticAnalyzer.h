@@ -63,6 +63,7 @@ namespace Fractal {
         void visit(NullStatement& node) override;
         void visit(CompoundStatement& node) override;
         void visit(IfStatement& node) override;
+        void visit(MatchStatement& node) override;
         void visit(LoopStatement& node) override;
         void visit(WhileStatement& node) override;
         void visit(BreakStatement& node) override;

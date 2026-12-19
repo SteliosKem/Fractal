@@ -316,6 +316,10 @@ namespace Fractal {
 	public:
 		ExpressionPtr expr;
 		TypePtr target;
+		// A cast written in the source, `i32(x)` (the analyzer inserts the
+		// others itself, already checked): where its type name is.
+		bool isExplicit{ false };
+		Position position{};
 	};
 
 	class DereferenceExpression : public Expression {
@@ -416,6 +420,47 @@ namespace Fractal {
 		}
 	public:
 		StatementList statements;
+	};
+
+	// `match subject { 1, 2 => stmt  3 => stmt  else => stmt }`
+	struct MatchArm {
+		std::vector<ExpressionPtr> values; // empty for `else`
+		bool isElse{ false };
+		StatementPtr body;
+		Position position;                 // the arm's first token
+		std::vector<int64_t> constants;    // the values, set by the analyzer
+	};
+
+	class MatchStatement : public Statement {
+	public:
+		MatchStatement(const Token& keyword, ExpressionPtr subject, std::vector<MatchArm> arms)
+			: keyword{ keyword }, subject{ std::move(subject) }, arms{ std::move(arms) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "->  Match ";
+			subject->print();
+			std::cout << " {\n";
+			for (auto& arm : arms) {
+				std::cout << "      ";
+				if (arm.isElse) std::cout << "else";
+				for (size_t i = 0; i < arm.values.size(); i++) {
+					if (i) std::cout << ", ";
+					arm.values[i]->print();
+				}
+				std::cout << " => ";
+				if (arm.body) arm.body->print();
+				std::cout << '\n';
+			}
+			std::cout << "    }\n";
+		}
+	public:
+		Token keyword;
+		ExpressionPtr subject;
+		std::vector<MatchArm> arms;
+		// Every value of the subject's type has an arm (an `else`, every
+		// value of an enum, or both bools). Set by the analyzer.
+		bool exhaustive{ false };
 	};
 
 	class IfStatement : public Statement {

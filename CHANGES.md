@@ -1693,3 +1693,91 @@ weights[Color.Blue] = 3;
   in `Color.Green` and in a comparison.
 - **End to end (1):** `Tests/programs/enums.frc`, with and without register
   allocation.
+
+---
+
+# Casts and `match`
+
+## Casts: `type(expr)`
+
+A built-in type's name followed by a value in parentheses converts it:
+`i32(w)`, `i64(n)`, `bool(x)`, and `Color(2)` for enums (it parses as a call;
+the analyzer turns it into a conversion).
+
+| From → to | Meaning |
+|---|---|
+| integer → integer | wraps to fewer bits, sign-extends to more |
+| integer / pointer → `bool` | not zero |
+| `bool` → integer | 0 or 1 |
+| pointer → `i64` / `u64` | its address |
+| enum → integer | the value's number |
+| integer → enum | the value with that number (not checked) |
+| a type → itself | nothing |
+
+Anything else is "Cannot convert 'X' to 'Y'". Explicit casts fold in
+constants (`const A: i32 = i32(5000000000);`). They use the existing
+`CastExpression` node with `isExplicit` set; the IR builder already handled
+every conversion above.
+
+## `match`
+
+```frc
+match expr {
+    1 => stmt;
+    2, 3 => { ... }
+    else => ;
+};
+```
+
+- **Matched value and arms:** the value is an integer, bool or enum. Arm
+  values are constants of its type. Each arm has one or more values, and a
+  value may appear in only one arm. `else` is optional and must be last.
+  An arm's body is any statement, `;` included. The `;` after the closing
+  `}` is optional.
+- **Evaluation:** the value is computed once and compared with the arms in
+  order; the first equal one runs, with no fallthrough. With no match,
+  `else` runs, or nothing. `break` / `continue` in an arm belong to the
+  enclosing loop.
+- **Warnings and returns:** a match on an enum without `else` warns about
+  the values it leaves out. A match covering every value (an `else`, all
+  of an enum's values, or both bools) whose arms all return counts as
+  returning on every path.
+- **Errors:**
+  - "Can only match integers, bools and enums";
+  - a value of the wrong type (another enum, an enum in an integer match);
+  - non-constant values;
+  - a value matched twice (with a note);
+  - `else` not last, or given twice;
+  - an empty match;
+  - an arm without a statement.
+
+**How:**
+- **Parser:** `MatchStatement` / `MatchArm` nodes. While the matched value
+  is parsed, `x {` isn't read as an object literal (inside parentheses and
+  call arguments it still is). Errors inside a match recover at the next
+  arm.
+- **Analyzer:** checks and folds the values, and computes `exhaustive`.
+  `alwaysReturns` and `containsBreak` look into the arms.
+- **IR:** one compare-and-jump per value, then a jump to `else` (or past
+  the match), then each arm's code. A constant matched value goes into a
+  temp first, since x86 has no `cmp imm, imm`.
+- **Bounds-check elimination:** each arm starts from the facts that held
+  before the match. Afterwards, anything any arm assigned is forgotten.
+  Without this, an assignment inside an arm could have left a bounds check
+  wrongly removed; a test covers it.
+
+## Tests: 341 → 354
+
+- **Casts (3):** the parser (and `i32 + 1` needing parentheses); allowed
+  and rejected conversions; constant folding.
+- **Parser (3):** arms, several values, `else`, the trailing `;`; the matched
+  value followed by `{` isn't an object literal; empty match and missing
+  arm statement.
+- **Analyzer (4):** value rules and six errors; the missing-values warning;
+  returning on every path (enum, `else`, bool; not when a value is missing
+  or an arm falls through); `break` in an arm.
+- **IR (2):** one compare per value; an assignment in an arm keeps the
+  bounds check after it.
+- **End to end (1):** `Tests/programs/match.frc`, which covers match on
+  enums, integers, bools and constants, `break` from an arm, and casts.
+  Run with and without register allocation.
