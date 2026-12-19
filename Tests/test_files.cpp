@@ -294,6 +294,16 @@ TEST_CASE("files: a method defined in one file is called from another") {
     CHECK_EQ(r.exitCode, 75);
 }
 
+TEST_CASE("files: a file's code can take and return objects by value") {
+    auto r = buildProject("objects_across_files", {
+        {"app.frc", "let v: Vec;\nlet w = double(v);\nreturn w.x + w.y + v.x;\n"},
+        {"vec.frc", "<define>\nclass Vec {\n    public x: i32 = 2;\n    public y: i32 = 10;\n}\n<!define>\n"},
+        {"double.frc", "expects(v: Vec): Vec;\nv.x = v.x * 2;\nv.y = v.y * 2;\nreturn v;\n"},
+    });
+    REQUIRE(r.ok);
+    CHECK_EQ(r.exitCode, 26); // 4 + 20 + 2: the caller's v is unchanged
+}
+
 TEST_CASE("files: a program without code to run") {
     auto r = buildProject("errors_no_main", {
         {"app.frc", "<define>\nfn f(): i32 { return 1; }\n<!define>\n"},

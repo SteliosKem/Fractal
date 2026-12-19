@@ -336,10 +336,15 @@ TEST_CASE("parser: let / fn in a class point to the new syntax") {
     CHECK(method.errors[0].message.find("without 'fn'") != std::string::npos);
 }
 
-TEST_CASE("parser: fields cannot have initial values") {
-    auto r = parse("<define> class P { public x: i32 = 3; } <!define>", "class_field_init");
-    CHECK(!r.ok);
-    CHECK(r.errors[0].message.find("initial values") != std::string::npos);
+TEST_CASE("parser: fields can have initial values") {
+    auto r = parse("<define> class P { public x: i32 = 3; public xs: [i32, 2] = [1, 2]; } <!define>",
+                   "class_field_init");
+    CHECK(r.ok);
+    auto *cls = dynamic_cast<Fractal::ClassDefinition *>(r.program.definitions[0].get());
+    REQUIRE(cls != nullptr);
+    auto *x = dynamic_cast<Fractal::VariableDefinition *>(cls->definitions[0].first.get());
+    REQUIRE(x != nullptr);
+    CHECK(x->initializer != nullptr);
 }
 
 TEST_CASE("parser: this is an expression") {

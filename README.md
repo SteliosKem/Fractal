@@ -335,7 +335,7 @@ class Point {
     public  x: i32;
     public  y: i32;
     private id: i32;
-    public  len(): i32 { return this->x + this->y; }
+    public  len(): i32 { return x + y; }       // x is this->x
 }
 
 // Decorators
@@ -352,46 +352,57 @@ A class lays out its fields in memory like a C struct: in order, each
 aligned to its own size, the whole rounded up to its largest alignment.
 
 ```frc
-class Vec { public x: i32; public y: i32; }       // 8 bytes
-class Body { public pos: Vec; public mass: i64; public next: (Body); }
+class Vec { public x: i32 = 0; public y: i32 = 0; }   // 8 bytes
+class Body { public pos: Vec; public mass: i64 = 1; public next: (Body) = &null; }
 
-let b: Body;                  // a local object (on the stack); fields start undefined
+let b: Body;                  // a local object (on the stack)
 b.pos.x = 3;                  // `.` on an object
 let p: (Body) = &b;
 p->mass = 10;                 // `->` through a pointer
 let list: [Body, 4];          // arrays of objects: list[i].pos.y
+let c = b;                    // a copy
+c = list[2];                  // copied again
 ```
 
 - Fields: `public name: type;` or `private name: type;`. Any type except
   `null` and `[T]`; a class can contain another class, but not itself
   (use a pointer: `next: (Body)`).
+- **Initial values:** `public mass: i64 = 1;` gives the field that value in
+  every new object: locals, globals, array elements and objects inside
+  objects. It must be an integer constant (or `&null`); an array field
+  takes an array literal of constants. Fields without one start at zero in
+  globals and undefined in locals, like other variables.
 - `.` reaches a member of an object, `->` a member through a pointer.
   Fields can be read, assigned, and have their address taken (`&b.pos.x`).
 - `private` members can be used only inside the class's own methods.
-- Global objects start zeroed; local objects start undefined, like other
-  locals.
-- Not yet: copying or assigning whole objects, objects as parameters or
-  return values (pass a pointer `(Body)`; arrays of objects `[Body]` work),
-  and field initial values.
+- **Objects are values:** `let c = b;` and `c = b;` copy every byte,
+  objects are passed to functions as copies (changes inside don't reach the
+  caller), and functions can return them. Use a pointer `(Body)` to share
+  one object instead. Arrays are still not values (arrays of objects `[Body]`
+  are passed like other arrays, by address).
+- Functions declared `@external` / in `<external>` can't take or return
+  objects by value: C's rules for that differ. Pass pointers.
 - Classes from every file of a project are visible everywhere.
 
 #### Methods
 
 ```frc
 class Counter {
-    private count: i64;
-    public step: i64;
+    private count: i64 = 0;
+    public step: i64 = 1;
 
-    public reset() { this->count = 0; }
     public add(n: i64): i64 {
-        this->count = this->count + n * this->step;
-        return this->count;
+        count = count + n * step;     // this->count, this->step
+        return count;
     }
-    public get(): i64 { return this->count; }
+    public get(): i64 { return count; }
+    public addTwice(n: i64): i64 {
+        add(n);                       // this->add(n)
+        return this->add(n);          // the same, written out
+    }
 }
 
-let c: Counter;               // fields start undefined, like other locals
-c.reset();
+let c: Counter;
 c.step = 2;
 c.add(5);                     // on an object
 let p: (Counter) = &c;
@@ -399,15 +410,26 @@ p->add(1);                    // through a pointer
 ```
 
 - A method is `public name(params): type { ... }` (or `private`). Inside
-  it, `this` is a pointer to the object it was called on: fields and other
-  methods are reached with `this->x` / `this->f()`. `this` can't be
-  reassigned.
+  it, `this` is a pointer to the object it was called on, and a member's
+  name alone means that member of `this`: `count` is `this->count`,
+  `add(n)` is `this->add(n)`. Locals and parameters come first, then the
+  class's members, then globals: a parameter `x` hides the field `x`
+  (still reachable as `this->x`). `this` can't be reassigned.
 - A method is compiled as an ordinary function named `Class.method` with
   `this` as a hidden first parameter: `c.add(5)` is `Counter.add(&c, 5)`,
   `p->add(1)` is `Counter.add(p, 1)`. The name shows up in `-v` output and
   the assembly (`_Counter.add` on macOS); no source function can have it.
 - Fields and methods share one namespace per class. A method may have the
   same name as a function or another class's method.
+- Methods can take and return objects like functions: `public add(o: Vec): Vec`.
+
+#### How objects are passed
+
+Fractal uses its own convention for objects (functions written in Fractal
+only): an object argument is copied by the caller into a temporary and its
+address is passed; a function returning an object receives, as a hidden
+first parameter, the address to build the result at. `let v = make();`
+passes `v` itself, so the result is built in place without a copy.
 
 ### Statements
 

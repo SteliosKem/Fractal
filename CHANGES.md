@@ -1258,9 +1258,112 @@ p->add(1);         // Counter.add(p, 1)
 
 ## Next steps
 
-1. **Copies:** whole-object copy and assignment.
-2. **Objects by value** across calls and as return values.
-3. **Field initial values** and object literals (or constructors).
-4. **Implicit `this`:** allowing `x` for `this->x` inside methods, if
-   wanted; it is explicit for now so a local can never silently shadow a
-   field.
+All four were done next (see below), except object literals.
+
+---
+
+# Objects as values, field initial values, implicit members
+
+## Members by name inside methods
+
+Inside a method, a member's name alone now means that member of `this`:
+`count` is `this->count` and `add(n)` is `this->add(n)`. Lookup order:
+locals and parameters, then the class's members, then globals. So a
+parameter `x` hides the field `x` (still reachable as `this->x`), and a
+field or method hides a global or function with the same name. Outside
+methods nothing changes. The "use 'this->x'" hint is gone.
+
+**How:** `visit(Identifier)` / `visit(Call)` replace the node with
+`this->name` (`replaceWithThisMember`, using the node-replacement mechanism
+from methods) when `isImplicitMember` says the name is not a local but a
+member. The assignment check for constants skips such names, so a field
+named like a global constant can be assigned.
+
+## Copies
+
+`let q = p;`, `let q: P = p;` and `q = p;` copy every byte of the object.
+Copies work between any objects: locals, globals, fields, array elements,
+`@ptr`, parameters and call results. Objects of different classes don't
+convert into each other.
+
+**How:** `IRBuilder::copyObject` emits one load and one store per 8 bytes
+(plus 4 for a tail; object sizes are multiples of 4). Between local
+objects the loads and stores are direct stack-slot moves. Objects over
+128 bytes are copied with a loop instead, to keep the code small. An
+object's location is a `Place` (a stack object, or an address in a temp);
+`placeOf` finds it for variables, fields, elements, `@p`, calls and
+assignments.
+
+## Objects as parameters and results
+
+Functions (and methods, and a file's code through `expects`) can take and
+return objects by value. A parameter is the function's own copy: changes
+don't reach the caller.
+
+**Calling convention** (Fractal's own; C's differs, so `@external` /
+`<external>` functions taking or returning objects are an error):
+
+- **Parameters:** the caller copies the argument into a temporary stack
+  object and passes its address. An argument that is itself a call's
+  result is already a fresh object and is passed without a copy.
+- **Results:** the caller passes the address to build the result at as a
+  hidden first parameter (before `this` for methods). `let v = make();`
+  passes `v`'s own storage, and `return make();` passes the caller's
+  address on, so neither copies. Other uses get a temporary.
+
+## Field initial values
+
+```frc
+class Body {
+    public mass: i64 = 1;
+    public next: (Body) = &null;
+    public tags: [i32, 3] = [1, 2, 3];
+}
+```
+
+- The value must be an integer constant (literals, `-5`, `~0`, `&null`),
+  like a global's initializer; array fields take an array literal of
+  constants. Errors: non-constant values, the wrong type, array literal
+  length, and initial values for object fields (their own class's values
+  apply instead).
+- Every new object gets them: locals (at their declaration), globals (in
+  the data section), array elements, and objects inside objects. Fields
+  without one start at zero in globals and undefined in locals, as before.
+  Copies, parameters and results are copied whole and not re-initialized.
+
+**How:** `StructField::initial` holds the analyzed constants
+(`analyzeFieldInitial`, run in pass 2 before the methods).
+`forEachInitialValue` walks a type's (nested) fields with initial values.
+Locals store them directly into their stack slots (values that don't fit
+a 32-bit immediate go through a register first); a large array of objects
+(more than 64 values) gets a loop over its elements. Globals are emitted
+as a 4-byte-unit image of the object with the values filled in.
+
+## Tests: 288 → 298
+
+- **Analyzer:** copies, assignment, by-value parameters and results (and
+  mixing two classes is an error); `@external` restrictions; implicit
+  members; lookup order (parameter hides field, field hides global
+  constant and function, nothing changes outside methods); field initial
+  values (stored constants and five errors). The old "not supported yet"
+  test and the "use 'this->x'" check were rewritten.
+- **IR (4):** a call's result built at the caller's address (`let a =
+  make()` copies nothing); small copies as direct slot moves and large
+  ones as a loop; an object argument copied by the caller; initial values
+  stored at declaration, including a 64-bit one.
+- **Parser:** the initial-value test now checks they parse.
+- **End to end:** `Tests/programs/objects_by_value.frc` (copies, a 336-byte
+  object through the copy loop, by-value parameters not leaking back,
+  chained calls on results like `make(-5, 7).add(d).len1()`, initial values
+  in locals, globals and arrays of objects, implicit members and a private
+  method called by name), with and without register allocation.
+- **Projects:** a file's code taking and returning an object by value
+  through `expects(v: Vec): Vec`.
+
+## Next steps
+
+1. **Object literals or constructors:** `let v = Vec { x: 1, y: 2 };`.
+2. **Comparing objects** (`==` field by field), if wanted.
+3. **Copying arrays** as values, now that objects can be.
+4. **C-compatible struct passing** for `@external` functions (System V:
+   small structs in registers; Win64: by reference over 8 bytes).

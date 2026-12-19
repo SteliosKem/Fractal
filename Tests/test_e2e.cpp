@@ -337,3 +337,9 @@ TEST_CASE("e2e: methods on objects, pointers, nested objects and array elements"
     CHECK_EQ(compileAndRun("methods"), 42);
     CHECK_EQ(compileAndRun("methods", false), 42);
 }
+
+TEST_CASE("e2e: objects by value, field initial values and implicit members") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("objects_by_value"), 42);
+    CHECK_EQ(compileAndRun("objects_by_value", false), 42);
+}

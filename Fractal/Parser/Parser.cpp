@@ -633,13 +633,13 @@ DefinitionPtr Parser::classMember() {
     advance();
     consume(COLON, "Expected ':' and a type after field name '" + nameToken->value + "'");
     TypePtr fieldType = parseType();
+    ExpressionPtr initial = nullptr;
     if (match(EQUAL)) {
-        reportError({ "Fields cannot have initial values yet", currentToken().position });
         advance();
-        parseExpression();
+        initial = parseExpression();
     }
     CONSUME_SEMICOLON();
-    return std::make_unique<VariableDefinition>(*nameToken, fieldType, nullptr, false, false);
+    return std::make_unique<VariableDefinition>(*nameToken, fieldType, std::move(initial), false, false);
 }
 
 DefinitionPtr Parser::definitionFunction() {

@@ -508,3 +508,60 @@ TEST_CASE("ir: a method call passes the object's address first") {
     CHECK(found);
     CHECK_EQ(countOps(*f, Op::AddressOf), size_t{1});
 }
+
+TEST_CASE("ir: a call returning an object builds it where the caller says") {
+    auto program = buildIR("class V { public x: i64; public y: i64; } "
+                           "fn make(): V { let v: V; v.x = 1; v.y = 2; return v; } "
+                           "fn f(): i64 { let a = make(); return a.y; }", "ir_result_slot");
+    const auto *make = findFunction(program, "make");
+    REQUIRE(make != nullptr);
+    CHECK_EQ(make->params.size(), size_t{1}); // the result's address
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    // `a` itself is passed: one stack object, nothing copied afterwards.
+    CHECK_EQ(f->stackObjects.size(), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Load), size_t{0});
+    CHECK_EQ(countOps(*f, Op::Store), size_t{0});
+}
+
+TEST_CASE("ir: small object copies are a load and store per 8 bytes; large ones loop") {
+    auto small = buildIR("class V { public x: i64; public y: i64; public z: i32; } "
+                         "fn f(): i64 { let a: V; let b = a; return b.x; }", "ir_copy_small");
+    const auto *f = findFunction(small, "f");
+    REQUIRE(f != nullptr);
+    size_t copies = 0;
+    for (const auto &in : f->body)
+        if (in.op == Op::Copy && in.dst.kind == ValueKind::StackObject) copies++;
+    CHECK_EQ(copies, size_t{3}); // 8 + 8 + 4 bytes, straight between stack slots
+
+    auto large = buildIR("class B { public xs: [i64, 40]; } "
+                         "fn f(): i64 { let a: B; let b = a; return b.xs[0]; }", "ir_copy_large");
+    const auto *g = findFunction(large, "f");
+    REQUIRE(g != nullptr);
+    CHECK_EQ(countOps(*g, Op::Load), size_t{1});
+    CHECK_EQ(countOps(*g, Op::Store), size_t{1});
+}
+
+TEST_CASE("ir: an object parameter is the address of a copy made by the caller") {
+    auto program = buildIR("class V { public x: i64; } fn g(v: V): i64 { v.x = 5; return v.x; } "
+                           "fn f(): i64 { let a: V; a.x = 1; return g(a) + a.x; }", "ir_object_param");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f->stackObjects.size(), size_t{2}); // a and its copy
+}
+
+TEST_CASE("ir: fields with initial values are set when an object is declared") {
+    auto program = buildIR("class V { public x: i64 = 7; public y: i64; public big: i64 = 5000000000; } "
+                           "fn f(): i64 { let a: V; return a.x; }", "ir_initial_values");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool storedX = false, storedBig = false;
+    for (const auto &in : f->body) {
+        if (in.op != Op::Copy) continue;
+        if (in.dst.kind == ValueKind::StackObject && in.dst.offset == 0 && in.a.isConstant() && in.a.constant == 7)
+            storedX = true;
+        if (in.a.isConstant() && in.a.constant == 5000000000) storedBig = true;
+    }
+    CHECK(storedX);
+    CHECK(storedBig);
+}

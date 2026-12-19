@@ -806,20 +806,28 @@ TEST_CASE("analyzer: field access types and errors") {
     CHECK(analyze(classes + "let p: P; let px: (i32) = &p.x; @px = 2; return p.x;", "field_address")->analyzeOk);
 }
 
-TEST_CASE("analyzer: objects are not copied, assigned or passed by value yet") {
-    const std::string classes = "<define>\nclass P { public x: i32; }\n";
-    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q = p; return 0;", "copy_infer"))
-          .find("cannot be copied yet") != std::string::npos);
-    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: P = p; return 0;", "copy_typed"))
-          .find("cannot be copied yet") != std::string::npos);
-    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: P; q = p; return 0;", "assign_whole"))
-          .find("cannot be assigned as a whole") != std::string::npos);
-    CHECK(firstError(*analyze(classes + "fn f(p: P) { }\n<!define>\nreturn 0;", "param_by_value"))
-          .find("pass a pointer '(P)'") != std::string::npos);
-    CHECK(firstError(*analyze(classes + "fn f(): P { }\n<!define>\nreturn 0;", "return_by_value"))
-          .find("return a pointer '(P)'") != std::string::npos);
+TEST_CASE("analyzer: objects are copied, assigned, passed and returned by value") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\nclass Q { public x: i32; }\n";
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q = p; return q.x;", "copy_infer")->analyzeOk);
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q: P = p; return 0;", "copy_typed")->analyzeOk);
+    CHECK(analyze(classes + "<!define>\nlet p: P; let q: P; q = p; return 0;", "assign_whole")->analyzeOk);
+    CHECK(analyze(classes + "fn f(p: P): i32 { return p.x; }\nfn g(): P { let r: P; return r; }\n"
+                            "<!define>\nreturn f(g()) + g().x;", "by_value")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "<!define>\nlet p: P; let q: Q = p; return 0;", "copy_other_class"))
+          == "Cannot initialize 'q' of type 'Q' with a value of type 'P'");
+    CHECK(firstError(*analyze(classes + "fn g(): P { let r: Q; return r; }\n<!define>\nreturn 0;", "return_other_class"))
+          .find("'Q'") != std::string::npos);
     CHECK(analyze(classes + "fn f(ps: [P]): i32 { return ps[0].x; }\n<!define>\nlet a: [P, 2]; return f(a);",
                   "array_of_objects_param")->analyzeOk);
+}
+
+TEST_CASE("analyzer: external functions don't take or return objects by value") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\n<!define>\n";
+    auto param = analyze(classes + "<external>\nfn f(p: P): i32;\n<!external>\nreturn 0;", "external_object_param");
+    CHECK(firstError(*param).find("of external function 'f' cannot take an object of class 'P'") != std::string::npos);
+    auto result = analyze(classes + "<external>\nfn f(): P;\n<!external>\nreturn 0;", "external_object_return");
+    CHECK(firstError(*result).find("External function 'f' cannot return an object") != std::string::npos);
+    CHECK(analyze(classes + "<external>\nfn f(p: (P)): (P);\n<!external>\nreturn 0;", "external_pointer")->analyzeOk);
 }
 
 TEST_CASE("analyzer: the address of an array's .size cannot be taken") {
@@ -888,9 +896,6 @@ TEST_CASE("analyzer: this inside and outside methods") {
     CHECK(firstError(*analyze("return this->x;", "this_outside")) == "'this' can only be used inside a method");
     auto reassign = analyze("<define>\nclass A { public f() { this = &null; } }\n<!define>\nreturn 0;", "this_const");
     CHECK(firstError(*reassign) == "Cannot assign to constant 'this'");
-    auto bare = analyze("<define>\nclass A { public x: i32; public f(): i32 { return x; } }\n<!define>\nreturn 0;",
-                        "bare_field");
-    CHECK(firstError(*bare) == "Undefined name 'x'; use 'this->x' for the field");
     auto noReturn = analyze("<define>\nclass A { public f(): i32 { } }\n<!define>\nreturn 0;", "method_no_return");
     CHECK(firstError(*noReturn) == "Method 'f' of class 'A' does not return a value on every path");
 }
@@ -911,4 +916,49 @@ TEST_CASE("analyzer: a method may share its name with a function or another clas
                      "<!define>\nlet a: A; let b: B; return get() + a.get() + b.get();",
                      "method_names");
     CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: inside a method, a member's name alone means this->member") {
+    auto r = analyze("<define>\nclass A {\n    public x: i32;\n    private y: i32;\n"
+                     "    public f(): i32 { x = 2; y = x + 1; return g() + y; }\n"
+                     "    private g(): i32 { return x; }\n}\n<!define>\nreturn 0;",
+                     "implicit_this");
+    CHECK(r->analyzeOk);
+}
+
+TEST_CASE("analyzer: locals and parameters hide members; members hide globals") {
+    // `x` is the parameter; `this->x` is still the field.
+    CHECK(analyze("<define>\nclass A { public x: i64; public set(x: i32) { this->x = x; } }\n<!define>\nreturn 0;",
+                  "param_hides_field")->analyzeOk);
+    // The global constant x is hidden by the field x, which can be assigned.
+    CHECK(analyze("<define>\nconst x: i32 = 1;\nfn g(): i32 { return 1; }\n"
+                  "class A { public x: i32; public g(): (A) { return this; } public f() { x = 5; let a: (A) = g(); } }\n"
+                  "<!define>\nreturn x;",
+                  "field_hides_global")->analyzeOk);
+    // Outside methods nothing changes.
+    CHECK(firstError(*analyze("<define>\nclass A { public x: i32; }\n<!define>\nreturn x;", "no_implicit_outside"))
+          == "Undefined name 'x'");
+}
+
+TEST_CASE("analyzer: field initial values are checked constants") {
+    auto r = analyze("<define>\nclass A { public x: i32 = 3; public p: (A) = &null; public xs: [i64, 3] = [1, -2, 3]; }\n"
+                     "<!define>\nreturn 0;", "field_initial");
+    REQUIRE(r->analyzeOk);
+    const auto *a = layoutOf(*r, "A");
+    REQUIRE(a != nullptr);
+    CHECK(a->fields[0].initial == std::vector<int64_t>{3});
+    CHECK(a->fields[1].initial == std::vector<int64_t>{0});
+    CHECK(a->fields[2].initial == (std::vector<int64_t>{1, -2, 3}));
+
+    const std::string pre = "<define>\nfn f(): i32 { return 1; }\nclass B { public b: i32; }\n";
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = f(); }\n<!define>\nreturn 0;", "field_initial_call"))
+          == "The initial value of field 'x' must be an integer constant");
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = \"s\"; }\n<!define>\nreturn 0;", "field_initial_type"))
+          == "Cannot initialize field 'x' of type 'i32' with a value of type 'str'");
+    CHECK(firstError(*analyze(pre + "class A { public x: B = 1; }\n<!define>\nreturn 0;", "field_initial_object"))
+          .find("cannot have an initial value") != std::string::npos);
+    CHECK(!analyze(pre + "class A { public xs: [i32, 3] = [1, 2]; }\n<!define>\nreturn 0;", "field_initial_length")
+               ->analyzeOk);
+    CHECK(firstError(*analyze(pre + "class A { public x: i32 = [1]; }\n<!define>\nreturn 0;", "field_initial_literal"))
+          .find("with an array literal") != std::string::npos);
 }

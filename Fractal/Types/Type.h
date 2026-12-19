@@ -117,6 +117,10 @@ namespace Fractal {
 		std::shared_ptr<const Type> type;
 		int64_t offset = 0;
 		bool isPrivate = false;
+		// The field's initial value, if it has one: its scalars in memory
+		// order (one for a scalar field, every element for an array field),
+		// each the size of the field's innermost element type.
+		std::vector<int64_t> initial;
 	};
 
 	// A method is compiled as the function `symbol` ("Class.method"), whose

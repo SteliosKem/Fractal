@@ -112,6 +112,29 @@ private:
     // Stores an array literal into stack object `object` at byte `offset`.
     void storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t object, int64_t offset);
 
+    // -- Objects (class values) -------------------------------------------
+    // Where an object is: a stack object (read and written in place) or an
+    // address in a temp.
+    struct Place {
+        IR::Value stack;   // a StackObject value, or None
+        IR::Value address; // a QWord temp, or None
+    };
+    // The place of an object-typed expression: a variable, field, element,
+    // `@p`, a call's result, or an assignment (its destination).
+    Place placeOf(Expression* object);
+    Place shifted(const Place& place, int64_t offset);
+    IR::Value placeAddress(const Place& place, int64_t offset = 0);
+    IR::Value newStackObject(int64_t bytes);
+    // Copies `bytes` bytes (a multiple of 4) from `src` to `dst`.
+    void copyObject(const Place& dst, const Place& src, int64_t bytes);
+    // Gives every field of an object (or array of objects) of `type` that
+    // has an initial value that value.
+    void initializeObject(const Place& place, TypePtr type);
+    void storeConstant(const Place& place, int64_t offset, Size size, int64_t value);
+    // Passes an object argument: a fresh copy's address (a call's result
+    // is already a fresh object).
+    IR::Value objectArgument(Expression* argument, TypePtr type);
+
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores
     // the enclosing statement's (so a loop's closing jump keeps its line).
@@ -143,6 +166,14 @@ private:
         IR::Value size;
     };
     std::unordered_map<std::string, ArrayParameter> m_arrayParameters;
+    // Object parameters: the address of the caller's copy.
+    std::unordered_map<std::string, IR::Value> m_objectParameters;
+    // A function returning an object gets the address to build it at as a
+    // hidden first parameter.
+    IR::Value m_returnSlot;
+    // Where the next call returning an object should build it (a stack
+    // object or an address), instead of a temporary; consumed by visit(Call).
+    IR::Value m_resultTarget;
     std::vector<LoopLabels> m_loops;
     uint64_t m_labelIndex{ 0 };
 

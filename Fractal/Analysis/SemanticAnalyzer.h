@@ -104,6 +104,9 @@ namespace Fractal {
         bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
+        void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
+        bool isImplicitMember(const Token& name);
+        void replaceWithThisMember(ExpressionPtr member, const Position& at);
 
         void pushScope();
         void popScope();
@@ -128,6 +131,8 @@ namespace Fractal {
         // The class whose method is being analyzed (its private members are
         // accessible), or null.
         const StructLayout* m_currentClass{ nullptr };
+        // Declaring the functions of an <external> section / @external.
+        bool m_declaringExternal{ false };
         // Set by a visit that replaces its node; see analyze(ExpressionPtr&).
         ExpressionPtr m_replacement{};
         // The main file's top-level code: `return;` and falling off the end exit with 0.

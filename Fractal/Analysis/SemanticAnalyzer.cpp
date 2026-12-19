@@ -307,7 +307,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 
         int64_t fieldAlignment = typeAlignment(type);
         offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
-        layout.fields.push_back({name, type, offset, access == ClassDecoration::Private});
+        layout.fields.push_back({name, type, offset, access == ClassDecoration::Private, {}});
         offset += typeByteSize(type);
         alignment = std::max(alignment, fieldAlignment);
     }
@@ -334,7 +334,9 @@ bool SemanticAnalyzer::classNameClash(const std::string& what, const Token& name
 
 void SemanticAnalyzer::declareFunctions(Definition* d) {
     if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
+        m_declaringExternal = dec->decorator == Decorator::External;
         declareFunctions(dec->definition.get());
+        m_declaringExternal = false;
         return;
     }
     // Methods are declared like functions under their "Class.method" name.
@@ -368,9 +370,12 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         m_ok = false;
         return;
     }
-    if (isStructType(f->returnType)) {
-        m_errorHandler->reportError({"Functions cannot return objects of class '"
-                                         + f->returnType->typeName() + "' yet; return a pointer '("
+    // Objects are passed and returned by value with Fractal's own convention
+    // (see IRBuilder), which C functions don't follow.
+    if (m_declaringExternal && isStructType(f->returnType)) {
+        m_errorHandler->reportError({"External function '" + f->nameToken.value
+                                         + "' cannot return an object of class '"
+                                         + f->returnType->typeName() + "'; return a pointer '("
                                          + f->returnType->typeName() + ")' instead",
                                      f->nameToken.position});
         m_ok = false;
@@ -380,12 +385,12 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
-        // Arrays of objects are fine: an array parameter is passed by address.
-        if (isStructType(param->type)) {
+        if (m_declaringExternal && isStructType(param->type)) {
             const std::string cls = param->type->typeName();
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value
-                                             + "' cannot hold objects of class '" + cls
-                                             + "' yet; pass a pointer '(" + cls + ")' instead",
+                                             + "' of external function '" + f->nameToken.value
+                                             + "' cannot take an object of class '" + cls
+                                             + "'; pass a pointer '(" + cls + ")' instead",
                                          param->nameToken.position});
             m_ok = false;
             return;
@@ -701,6 +706,24 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
     m_ok = false;
 }
 
+// Inside a method, a name that is not a local but a member of the class
+// means that member of `this` (locals and parameters come first, then the
+// class's members, then globals).
+bool SemanticAnalyzer::isImplicitMember(const Token& name) {
+    return m_currentClass && findNameLocal(name) < 0
+        && (m_currentClass->find(name.value) || m_currentClass->findMethod(name.value));
+}
+
+// Replaces the node being visited with `this-><member>` (see analyze()).
+void SemanticAnalyzer::replaceWithThisMember(ExpressionPtr member, const Position& at) {
+    Token thisToken{IDENTIFIER, "this", at};
+    Token arrow{ARROW, "->", at};
+    ExpressionPtr access = std::make_unique<MemberAccess>(
+        std::make_unique<Identifier>(thisToken), arrow, std::move(member));
+    analyze(access);
+    if (m_ok) m_replacement = std::move(access);
+}
+
 void SemanticAnalyzer::visit(Identifier& node) {
     int32_t index = findNameLocal(node.idToken);
     if (index > -1) {
@@ -708,13 +731,15 @@ void SemanticAnalyzer::visit(Identifier& node) {
         node.idToken.value = m_localStack[index][node.idToken.value].name;
         return;
     }
+    if (isImplicitMember(node.idToken) && m_currentClass->find(node.idToken.value)) {
+        replaceWithThisMember(std::make_unique<Identifier>(node.idToken), node.idToken.position);
+        return;
+    }
 
     if (!findNameGlobal(node.idToken)) {
         std::string message = "Undefined name '" + node.idToken.value + "'";
         if (node.idToken.value == "this")
             message = "'this' can only be used inside a method";
-        else if (m_currentClass && m_currentClass->find(node.idToken.value))
-            message += "; use 'this->" + node.idToken.value + "' for the field";
         m_errorHandler->reportError({message, node.idToken.position});
         m_ok = false;
         return;
@@ -754,6 +779,13 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
 }
 
 void SemanticAnalyzer::visit(Call& node) {
+    // `f()` inside a method of a class with a method `f`: `this->f()`.
+    if (isImplicitMember(node.funcToken) && m_currentClass->findMethod(node.funcToken.value)) {
+        replaceWithThisMember(std::make_unique<Call>(node.funcToken, std::move(node.argumentList)),
+                              node.funcToken.position);
+        return;
+    }
+
     std::shared_ptr<const FunctionType> funcType;
 
     int32_t index = findNameLocal(node.funcToken);
@@ -807,7 +839,7 @@ void SemanticAnalyzer::visit(Assignment& node) {
         return;
     }
 
-    if (auto* id = dynamic_cast<Identifier*>(node.left.get())) {
+    if (auto* id = dynamic_cast<Identifier*>(node.left.get()); id && !isImplicitMember(id->idToken)) {
         const SymbolEntry* symbol = lookup(id->idToken.value);
         if (symbol && symbol->isConst) {
             m_errorHandler->reportError(
@@ -846,14 +878,7 @@ void SemanticAnalyzer::visit(Assignment& node) {
         m_ok = false;
         return;
     }
-    if (isStructType(node.left->expressionType)) {
-        m_errorHandler->reportError(
-            {"Objects of class '" + node.left->expressionType->typeName()
-                 + "' cannot be assigned as a whole yet; assign their fields instead",
-             exprPosition(node.left.get())});
-        m_ok = false;
-        return;
-    }
+
 
     if (!tryCast(&node.right, node.left->expressionType)) {
         m_errorHandler->reportError(
@@ -1388,15 +1413,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_ok = false;
             return;
         }
-        if (isStructType(node.initializer->expressionType)) {
-            const std::string cls = node.initializer->expressionType->typeName();
-            m_errorHandler->reportError(
-                {"Objects of class '" + cls + "' cannot be copied yet; use a pointer '(" + cls
-                     + ")' to refer to it, or set the new object's fields one by one",
-                 exprPosition(node.initializer.get())});
-            m_ok = false;
-            return;
-        }
+
 
         if (node.variableType->typeInfo() == TypeInfo::Fundamental
             && std::static_pointer_cast<const FundamentalType>(node.variableType)->type
@@ -1469,10 +1486,79 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
     }
 }
 
+// `public x: i32 = 5;`: a constant, like a global's initializer, given to
+// the field whenever an object is created. Array fields take an array
+// literal of constants.
+void SemanticAnalyzer::analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field) {
+    StructField* target = nullptr;
+    for (auto& f : cls.layout.fields)
+        if (f.name == field.nameToken.value) target = &f;
+    if (!target) return; // the field itself was rejected (already reported)
+
+    const std::string& name = field.nameToken.value;
+    Position at = exprPosition(field.initializer.get());
+    if (at.sourceFilePath.empty()) at = field.nameToken.position;
+    auto* literal = dynamic_cast<ArrayList*>(field.initializer.get());
+    bool constant = false;
+    if (literal) {
+        if (!isArrayType(target->type)) {
+            m_errorHandler->reportError({"Cannot initialize field '" + name + "' of type '"
+                                             + target->type->typeName() + "' with an array literal",
+                                         at});
+            m_ok = false;
+            return;
+        }
+        bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+        m_allowArrayLiteral = m_arrayLiteralHasTarget = true;
+        analyze(field.initializer);
+        m_allowArrayLiteral = saved;
+        m_arrayLiteralHasTarget = savedTarget;
+        if (!m_ok) return;
+        if (!checkArrayLiteral(*literal, target->type, name)) return;
+        constant = evalConstantArray(literal, target->initial);
+    } else {
+        if (isAggregateType(target->type)) {
+            m_errorHandler->reportError({"Field '" + name + "' of type '" + target->type->typeName()
+                                             + "' cannot have an initial value"
+                                             + (isArrayType(target->type) ? " other than an array literal" : ""),
+                                         at});
+            m_ok = false;
+            return;
+        }
+        analyze(field.initializer);
+        if (!m_ok) return;
+        if (!tryCast(&field.initializer, target->type)) {
+            m_errorHandler->reportError({"Cannot initialize field '" + name + "' of type '"
+                                             + target->type->typeName() + "' with a value of type '"
+                                             + field.initializer->expressionType->typeName() + "'",
+                                         at});
+            m_ok = false;
+            return;
+        }
+        int64_t value = 0;
+        constant = evalConstant(field.initializer.get(), value);
+        if (constant) target->initial = {value};
+    }
+    if (!constant) {
+        target->initial.clear();
+        m_errorHandler->reportError(
+            {"The initial value of field '" + name + "' must be an integer constant", at});
+        m_ok = false;
+    }
+}
+
 void SemanticAnalyzer::visit(ClassDefinition& node) {
-    // The class and its layout were handled in pass 1; here its methods'
-    // bodies are checked, each on its own like a function.
+    // The class and its layout were handled in pass 1; here its fields'
+    // initial values and its methods' bodies are checked.
     bool failed = false;
+    for (auto& [definition, access] : node.definitions) {
+        auto* field = dynamic_cast<VariableDefinition*>(definition.get());
+        if (!field || !field->initializer) continue;
+        m_ok = true;
+        m_localStack.clear();
+        analyzeFieldInitial(node, *field);
+        failed |= !m_ok;
+    }
     for (auto& [definition, access] : node.definitions) {
         if (!dynamic_cast<FunctionDefinition*>(definition.get())) continue;
         m_ok = true;
