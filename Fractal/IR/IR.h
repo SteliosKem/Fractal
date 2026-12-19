@@ -114,6 +114,12 @@ struct Instruction {
     Cond cond{ Cond::Equal };
     std::string label;        // Jump*, Label, Call (function), StringAddress
     std::vector<Value> args;  // Call
+    // Call: args passed on the stack even if a register is free (System V
+    // passes a C struct there when it is large or doesn't fit in the
+    // registers left). Empty: none.
+    std::vector<bool> argOnStack;
+    // Call: a second result, from rdx (a C struct returned in rax:rdx).
+    Value dst2;
     bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
     uint32_t line{ 0 };       // source line it came from (0: generated, no line)
 };

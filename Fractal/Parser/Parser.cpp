@@ -284,7 +284,30 @@ ExpressionPtr Parser::expressionGroup(const Token& token) {
 ExpressionPtr Parser::expressionIdentifier(const Token& token) {
     if (match(LEFT_PARENTHESIS))
         return expressionCall(token);
+    // `Name { }` or `Name { field: ...`: an object literal. (A `{` after a
+    // name starts nothing else in an expression; the lookahead keeps typos
+    // from turning into confusing object-literal errors.)
+    if (match(LEFT_BRACE)
+        && (peek().type == RIGHT_BRACE || (peek().type == IDENTIFIER && peek(2).type == COLON)))
+        return expressionObject(token);
     return std::make_unique<Identifier>(token);
+}
+
+ExpressionPtr Parser::expressionObject(const Token& classToken) {
+    advance(); // '{'
+    std::vector<ObjectLiteralField> fields;
+    while (!match(RIGHT_BRACE) && !match(SPECIAL_EOF)) {
+        Token name = currentToken();
+        consume(IDENTIFIER, "Expected a field name in the object literal");
+        consume(COLON, "Expected ':' after field name '" + name.value + "'");
+        ExpressionPtr value = parseExpression();
+        if (!value) return nullptr;
+        fields.push_back({name, std::move(value)});
+        if (match(COMMA)) advance();
+        else if (!match(RIGHT_BRACE)) break;
+    }
+    consume(RIGHT_BRACE, "Expected '}' to close the '" + classToken.value + "' object");
+    return std::make_unique<ObjectLiteral>(classToken, std::move(fields));
 }
 
 ExpressionPtr Parser::expressionCall(const Token& token) {

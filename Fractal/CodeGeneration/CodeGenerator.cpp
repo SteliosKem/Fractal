@@ -66,6 +66,7 @@ namespace Fractal {
         IRBuilder::Options options;
         options.boundsChecks = m_boundsChecks;
         options.reportWithDprintf = platform != Platform::Win;
+        options.windowsABI = platform == Platform::Win;
         options.sourceRoot = m_sourceRoot;
         IRBuilder builder(m_errorHandler, options);
         m_ir = builder.build(program);
@@ -216,10 +217,15 @@ namespace Fractal {
         std::vector<Register> argRegs = argumentRegisters(m_platform);
         for (size_t i = 0; i < function.params.size() && i < argRegs.size(); i++)
             hints.emplace(function.params[i].id, argRegs[i]);
-        for (const auto& in : function.body)
-            if (in.op == IR::Op::Call)
-                for (size_t i = 0; i < in.args.size() && i < argRegs.size(); i++)
-                    if (in.args[i].isTemp()) hints.emplace(in.args[i].id, argRegs[i]);
+        for (const auto& in : function.body) {
+            if (in.op != IR::Op::Call) continue;
+            size_t r = 0;
+            for (size_t i = 0; i < in.args.size() && r < argRegs.size(); i++) {
+                if (i < in.argOnStack.size() && in.argOnStack[i]) continue;
+                if (in.args[i].isTemp()) hints.emplace(in.args[i].id, argRegs[r]);
+                r++;
+            }
+        }
 
         m_allocation = m_registerAllocation
             ? allocateRegisters(function, allocatableRegisters(m_platform),
@@ -482,8 +488,16 @@ namespace Fractal {
         // Arguments are already in stable storage (temps / constants), so
         // loading the argument registers cannot overwrite one another.
         std::vector<Register> registers = argumentRegisters(m_platform);
-        size_t inRegs = std::min(in.args.size(), registers.size());
-        size_t stackArgs = in.args.size() - inRegs;
+        // Arguments take the argument registers in order; the rest, and any
+        // the IR marks as stack-only (System V C structs), go on the stack in
+        // argument order.
+        std::vector<size_t> registerArgs, stackArgList;
+        for (size_t i = 0; i < in.args.size(); i++) {
+            bool onStack = i < in.argOnStack.size() && in.argOnStack[i];
+            if (!onStack && registerArgs.size() < registers.size()) registerArgs.push_back(i);
+            else stackArgList.push_back(i);
+        }
+        size_t stackArgs = stackArgList.size();
 
         // rsp is 16-byte aligned here (the prologue rounds the frame). Keep it
         // aligned at the `call` after pushing the stack arguments.
@@ -493,15 +507,15 @@ namespace Fractal {
             emit(sub(reg(Register::SP, Size::QWord), intConst(alignPadding)));
 
         // Stack arguments, right to left.
-        for (size_t i = in.args.size(); i > inRegs; i--)
-            emit(push(operand(in.args[i - 1])));
+        for (size_t k = stackArgList.size(); k > 0; k--)
+            emit(push(operand(in.args[stackArgList[k - 1]])));
 
         // Register arguments, sized to each argument's value. An argument may
         // itself live in another argument register, so load them as one
         // parallel move.
         std::vector<RegisterMove> loads;
-        for (size_t i = 0; i < inRegs; i++)
-            loads.push_back({operand(in.args[i]), registers[i], in.args[i].size});
+        for (size_t r = 0; r < registerArgs.size(); r++)
+            loads.push_back({operand(in.args[registerArgs[r]]), registers[r], in.args[registerArgs[r]].size});
         emitParallelMoves(std::move(loads));
 
         // Windows: 32 bytes of shadow space directly above the return address.
@@ -518,9 +532,11 @@ namespace Fractal {
         if (cleanup)
             emit(add(reg(Register::SP, Size::QWord), intConst(cleanup)));
 
-        // Copy the return value out of rax into the result temp.
+        // Copy the return value out of rax (and rdx) into the result temps.
         if (in.dst)
             emit(move(reg(Register::AX, in.dst.size), operand(in.dst)));
+        if (in.dst2)
+            emit(move(reg(Register::DX, in.dst2.size), operand(in.dst2)));
     }
 
     // -- Instruction factories --------------------------------------------------

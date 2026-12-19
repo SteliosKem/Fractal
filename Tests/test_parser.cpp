@@ -351,3 +351,24 @@ TEST_CASE("parser: this is an expression") {
     auto r = parse("<define> class P { public x: i32; public f(): i32 { return this->x; } } <!define>", "this_expr");
     CHECK(r.ok);
 }
+
+TEST_CASE("parser: object literals") {
+    auto r = parse("let v = Vec { x: 1, y: f(2) }; let e = Vec { }; let w = Vec {x: 1,};", "object_literal");
+    CHECK(r.ok);
+    REQUIRE(r.program.statements.size() == 3);
+    auto *let = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(let != nullptr);
+    auto *literal = dynamic_cast<Fractal::ObjectLiteral *>(let->initializer.get());
+    REQUIRE(literal != nullptr);
+    CHECK(literal->classToken.value == "Vec");
+    REQUIRE(literal->fields.size() == 2);
+    CHECK(literal->fields[1].name.value == "y");
+}
+
+TEST_CASE("parser: a name before a block is not an object literal") {
+    // `x {` without `field:` after it stays a name (here: a syntax error
+    // about the missing `=>`, not about an object literal).
+    auto r = parse("if x { y = 1; }", "not_object_literal");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message.find("object") == std::string::npos);
+}

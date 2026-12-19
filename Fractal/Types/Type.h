@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <functional>
 #include "Common.h"
 
 namespace Fractal {
@@ -352,6 +353,39 @@ namespace Fractal {
 		while (isArrayType(type))
 			type = static_pointer_cast<const ArrayType>(type)->arrayType;
 		return type;
+	}
+
+	// A scalar at a byte offset inside a constant object image.
+	struct ConstantPiece {
+		int64_t offset;
+		Size size;
+		int64_t value;
+	};
+
+	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value)>;
+
+	// Calls `fn` for every scalar with an initial value inside an object (or
+	// array of objects) of `type` placed at byte `base`, in memory order.
+	inline void forEachInitialValue(const TypePtr& type, int64_t base, const InitialValueFn& fn) {
+		if (isArrayType(type)) {
+			auto array = static_pointer_cast<const ArrayType>(type);
+			if (!isStructType(leafElementType(array->arrayType))) return;
+			int64_t elementBytes = typeByteSize(array->arrayType);
+			for (size_t k = 0; k < array->size; k++)
+				forEachInitialValue(array->arrayType, base + (int64_t)k * elementBytes, fn);
+			return;
+		}
+		const StructLayout* layout = structLayout(type);
+		if (!layout) return;
+		for (const auto& field : layout->fields) {
+			if (!field.initial.empty()) {
+				Size size = typeSize(leafElementType(field.type));
+				for (size_t k = 0; k < field.initial.size(); k++)
+					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+			} else {
+				forEachInitialValue(field.type, base + field.offset, fn);
+			}
+		}
 	}
 
 	inline std::optional<TypePtr> getCommonPointerType(TypePtr a, TypePtr b) {

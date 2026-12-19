@@ -44,6 +44,11 @@ static bool mayWrite(Expression* e) {
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return mayWrite(n->expr.get());
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return mayWrite(n->expr.get()) || mayWrite(n->index.get());
     if (auto* n = dynamic_cast<MemberAccess*>(e)) return mayWrite(n->left.get()); // right: a field name
+    if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
+        for (auto& field : n->fields)
+            if (mayWrite(field.value.get())) return true;
+        return false;
+    }
     return false;
 }
 
@@ -54,32 +59,6 @@ static Instruction make(Op op, Value dst = {}, Value a = {}, Value b = {}) {
     in.a = std::move(a);
     in.b = std::move(b);
     return in;
-}
-
-using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value)>;
-
-// Calls `fn` for every scalar with an initial value inside an object (or
-// array of objects) of `type` placed at byte `base`, in memory order.
-static void forEachInitialValue(const TypePtr& type, int64_t base, const InitialValueFn& fn) {
-    if (isArrayType(type)) {
-        auto array = std::static_pointer_cast<const ArrayType>(type);
-        if (!isStructType(leafElementType(array->arrayType))) return;
-        int64_t elementBytes = typeByteSize(array->arrayType);
-        for (size_t k = 0; k < array->size; k++)
-            forEachInitialValue(array->arrayType, base + (int64_t)k * elementBytes, fn);
-        return;
-    }
-    const StructLayout* layout = structLayout(type);
-    if (!layout) return;
-    for (const auto& field : layout->fields) {
-        if (!field.initial.empty()) {
-            Size size = typeSize(leafElementType(field.type));
-            for (size_t k = 0; k < field.initial.size(); k++)
-                fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
-        } else {
-            forEachInitialValue(field.type, base + field.offset, fn);
-        }
-    }
 }
 
 static Instruction jump(Op op, const std::string& label, Value a = {}) {
@@ -269,11 +248,17 @@ void IRBuilder::visit(VariableDefinition& node) {
             int64_t bytes = typeByteSize(node.variableType);
             std::vector<int64_t> image((size_t)(bytes / 4), 0);
             bool any = false;
-            forEachInitialValue(node.variableType, 0, [&](int64_t offset, Size sz, int64_t value) {
+            auto put = [&](int64_t offset, Size sz, int64_t value) {
                 any = true;
                 image[(size_t)(offset / 4)] = (int32_t)value;
                 if (sz == Size::QWord) image[(size_t)(offset / 4) + 1] = (int32_t)(value >> 32);
-            });
+            };
+            // An initializer's pieces already include the initial values of
+            // the fields it doesn't give.
+            if (node.initializer)
+                for (const auto& piece : node.constantPieces) put(piece.offset, piece.size, piece.value);
+            else
+                forEachInitialValue(node.variableType, 0, put);
             global.elementSize = Size::DWord;
             if (any) global.values = std::move(image);
             else global.zeroBytes = bytes;
@@ -293,8 +278,9 @@ void IRBuilder::visit(VariableDefinition& node) {
     // reached through its address or a constant offset.
     if (isAggregateType(node.variableType)) {
         Value object = newStackObject(typeByteSize(node.variableType));
-        if (auto* literal = dynamic_cast<ArrayList*>(node.initializer.get())) {
-            storeArrayLiteral(*literal, node.variableType, object.id, 0);
+        if (dynamic_cast<ArrayList*>(node.initializer.get())
+            || dynamic_cast<ObjectLiteral*>(node.initializer.get())) {
+            storeValue({object, {}}, node.initializer.get(), node.variableType);
         } else if (node.initializer) {
             // `let q = p;` copies; `let q = make();` builds in place.
             auto* call = dynamic_cast<Call*>(node.initializer.get());
@@ -318,22 +304,6 @@ void IRBuilder::visit(VariableDefinition& node) {
     if (node.initializer) {
         Value init = generate(node.initializer.get());
         if (init) emit(make(Op::Copy, variable, init));
-    }
-}
-
-void IRBuilder::storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t object,
-                                  int64_t offset) {
-    TypePtr element = std::static_pointer_cast<const ArrayType>(arrayType)->arrayType;
-    int64_t elementBytes = typeByteSize(element);
-    for (size_t k = 0; k < list.elements.size(); k++) {
-        int64_t at = offset + (int64_t)k * elementBytes;
-        Expression* value = list.elements[k].expression.get();
-        if (auto* row = dynamic_cast<ArrayList*>(value)) {
-            storeArrayLiteral(*row, element, object, at);
-            continue;
-        }
-        Value v = generate(value);
-        if (v) emit(make(Op::Copy, Value::makeStackObject(object, at, typeSize(element)), v));
     }
 }
 
@@ -384,6 +354,8 @@ void IRBuilder::visit(ReturnStatement& node) {
         if (call && call->calleeType && isStructType(call->calleeType->returnType)) {
             m_resultTarget = m_returnSlot;
             generate(call);
+        } else if (auto* literal = dynamic_cast<ObjectLiteral*>(node.expression.get())) {
+            buildObject({{}, m_returnSlot}, *literal);
         } else {
             copyObject({{}, m_returnSlot}, placeOf(node.expression.get()),
                        typeByteSize(node.expression->expressionType));
@@ -472,10 +444,14 @@ void IRBuilder::visit(NullPointer& node) {
     m_result = Value::makeConstant(0, Size::QWord);
 }
 
+// Literals are built in a fresh stack object (callers that know where the
+// value goes build it there directly instead, see storeValue()).
 void IRBuilder::visit(ArrayList& node) {
-    // Literals are lowered by visit(VariableDefinition); the analyzer
-    // rejects them anywhere else.
-    notImplemented("ArrayList", node.position);
+    m_result = placeOf(&node).stack;
+}
+
+void IRBuilder::visit(ObjectLiteral& node) {
+    m_result = placeOf(&node).stack;
 }
 
 void IRBuilder::visit(Identifier& node) {
@@ -521,6 +497,23 @@ void IRBuilder::visit(UnaryOperation& node) {
 
 void IRBuilder::visit(BinaryOperation& node) {
     const TokenType op = node.operatorToken.type;
+
+    // Objects: `==` is true when every field is equal (padding is ignored).
+    if (node.left && isStructType(node.left->expressionType)) {
+        Place a = placeOf(node.left.get());
+        Place b = placeOf(node.right.get());
+        bool equal = op == EQUAL_EQUAL;
+        std::string differ = newLabel("NotEqual"), end = newLabel("EndEqual");
+        Value result = newTemp(Size::DWord);
+        compareObjects(a, b, node.left->expressionType, differ);
+        emit(make(Op::Copy, result, Value::makeConstant(equal ? 1 : 0, Size::DWord)));
+        emit(jump(Op::Jump, end));
+        emit(jump(Op::Label, differ));
+        emit(make(Op::Copy, result, Value::makeConstant(equal ? 0 : 1, Size::DWord)));
+        emit(jump(Op::Label, end));
+        m_result = result;
+        return;
+    }
 
     // `and` / `or` short-circuit: the right side runs only when needed.
     if (op == AND || op == OR) {
@@ -587,8 +580,9 @@ void IRBuilder::visit(BinaryOperation& node) {
 }
 
 void IRBuilder::visit(Assignment& node) {
-    // `a = b` for objects copies b's bytes; the value is a's address.
-    if (isStructType(node.left->expressionType)) {
+    // `a = b` for objects and arrays copies b's bytes; the value is a's
+    // address.
+    if (isAggregateType(node.left->expressionType)) {
         Place src = placeOf(node.right.get());
         Place dst = placeOf(node.left.get());
         copyObject(dst, src, typeByteSize(node.left->expressionType));
@@ -628,6 +622,16 @@ void IRBuilder::visit(Assignment& node) {
 }
 
 void IRBuilder::visit(Call& node) {
+    // C functions taking or returning objects follow the platform's rules.
+    if (node.calleeExternal && node.calleeType) {
+        bool objects = isStructType(node.calleeType->returnType);
+        for (const auto& type : node.calleeType->parameterTypes) objects |= isStructType(type);
+        if (objects) {
+            externalCall(node);
+            return;
+        }
+    }
+
     Instruction in = make(Op::Call);
     in.label = node.funcToken.value;
 
@@ -913,7 +917,8 @@ Value IRBuilder::address(Expression* lvalue) {
     }
 
     // A call's result object, or an object assignment's destination.
-    if (dynamic_cast<Call*>(lvalue) || dynamic_cast<Assignment*>(lvalue))
+    if (dynamic_cast<Call*>(lvalue) || dynamic_cast<Assignment*>(lvalue)
+        || dynamic_cast<ObjectLiteral*>(lvalue))
         return placeAddress(placeOf(lvalue));
 
     notImplemented("address of this expression", {});
@@ -977,6 +982,12 @@ Value IRBuilder::newStackObject(int64_t bytes) {
 }
 
 IRBuilder::Place IRBuilder::placeOf(Expression* object) {
+    // Literals are built in a fresh stack object.
+    if (dynamic_cast<ObjectLiteral*>(object) || dynamic_cast<ArrayList*>(object)) {
+        Place place{newStackObject(typeByteSize(object->expressionType)), {}};
+        storeValue(place, object, object->expressionType);
+        return place;
+    }
     if (dynamic_cast<Call*>(object)) {
         Value result = generate(object); // its result object
         return result.kind == IR::ValueKind::StackObject ? Place{result, {}} : Place{{}, result};
@@ -1109,11 +1120,261 @@ void IRBuilder::initializeObject(const Place& place, TypePtr type) {
 
 Value IRBuilder::objectArgument(Expression* argument, TypePtr type) {
     auto* call = dynamic_cast<Call*>(argument);
-    if (call && call->calleeType && isStructType(call->calleeType->returnType))
+    if ((call && call->calleeType && isStructType(call->calleeType->returnType))
+        || dynamic_cast<ObjectLiteral*>(argument))
         return placeAddress(placeOf(argument)); // already a fresh object
     Value copy = newStackObject(typeByteSize(type));
     copyObject({copy, {}}, placeOf(argument), typeByteSize(type));
     return placeAddress({copy, {}});
+}
+
+Value IRBuilder::loadAt(const Place& place, int64_t offset, Size size) {
+    Value value = newTemp(size);
+    if (place.stack)
+        emit(make(Op::Copy, value,
+                  Value::makeStackObject(place.stack.id, place.stack.offset + offset, size)));
+    else
+        emit(make(Op::Load, value, placeAddress(place, offset)));
+    return value;
+}
+
+void IRBuilder::zeroFill(const Place& place, int64_t bytes) {
+    if (bytes <= 128) {
+        int64_t offset = 0;
+        for (; offset + 8 <= bytes; offset += 8) storeConstant(place, offset, Size::QWord, 0);
+        if (offset < bytes) storeConstant(place, offset, Size::DWord, 0);
+        return;
+    }
+    Value base = placeAddress(place);
+    Value offset = newTemp(Size::QWord);
+    emit(make(Op::Copy, offset, Value::makeConstant(0, Size::QWord)));
+    std::string loop = newLabel("Zero"), done = newLabel("EndZero");
+    emit(jump(Op::Label, loop));
+    Instruction more = make(Op::Compare, newTemp(Size::DWord), offset,
+                            Value::makeConstant(bytes / 8 * 8, Size::QWord));
+    more.cond = Cond::Less;
+    emit(more);
+    emit(jump(Op::JumpIfZero, done, more.dst));
+    Value at = newTemp(Size::QWord);
+    emit(make(Op::Add, at, base, offset));
+    emit(make(Op::Store, {}, at, Value::makeConstant(0, Size::QWord)));
+    Value next = newTemp(Size::QWord);
+    emit(make(Op::Add, next, offset, Value::makeConstant(8, Size::QWord)));
+    emit(make(Op::Copy, offset, next));
+    emit(jump(Op::Jump, loop));
+    emit(jump(Op::Label, done));
+    if (bytes % 8) storeConstant({{}, base}, bytes / 8 * 8, Size::DWord, 0);
+}
+
+void IRBuilder::storeValue(const Place& place, Expression* value, TypePtr type) {
+    if (auto* object = dynamic_cast<ObjectLiteral*>(value)) {
+        buildObject(place, *object);
+        return;
+    }
+    if (auto* list = dynamic_cast<ArrayList*>(value)) {
+        storeArrayLiteral(place, *list, type);
+        return;
+    }
+    if (isAggregateType(type)) {
+        auto* call = dynamic_cast<Call*>(value);
+        if (call && call->calleeType && isStructType(call->calleeType->returnType)) {
+            m_resultTarget = place.stack ? place.stack : place.address; // built in place
+            generate(call);
+            return;
+        }
+        copyObject(place, placeOf(value), typeByteSize(type));
+        return;
+    }
+    Value v = generate(value);
+    if (!v) return;
+    if (v.isConstant()) {
+        storeConstant(place, 0, typeSize(type), v.constant);
+        return;
+    }
+    if (place.stack)
+        emit(make(Op::Copy, Value::makeStackObject(place.stack.id, place.stack.offset, v.size), v));
+    else
+        emit(make(Op::Store, {}, place.address, v));
+}
+
+void IRBuilder::storeArrayLiteral(const Place& place, ArrayList& list, TypePtr arrayType) {
+    TypePtr element = std::static_pointer_cast<const ArrayType>(arrayType)->arrayType;
+    int64_t elementBytes = typeByteSize(element);
+    for (size_t k = 0; k < list.elements.size(); k++)
+        storeValue(shifted(place, (int64_t)k * elementBytes), list.elements[k].expression.get(), element);
+}
+
+void IRBuilder::buildObject(const Place& place, ObjectLiteral& literal) {
+    const StructLayout* layout = structLayout(literal.expressionType);
+    if (!layout) return;
+    // Fields not given: their initial value, or zero.
+    for (const auto& field : layout->fields) {
+        bool given = std::any_of(literal.fields.begin(), literal.fields.end(),
+                                 [&](const auto& f) { return f.name.value == field.name; });
+        if (given) continue;
+        if (!field.initial.empty()) {
+            Size size = typeSize(leafElementType(field.type));
+            for (size_t k = 0; k < field.initial.size(); k++)
+                storeConstant(place, field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+            continue;
+        }
+        Place at = shifted(place, field.offset);
+        zeroFill(at, typeByteSize(field.type));
+        forEachInitialValue(field.type, 0, [&](int64_t offset, Size size, int64_t value) {
+            storeConstant(at, offset, size, value);
+        });
+    }
+    // Given fields, in the order they are written.
+    for (auto& field : literal.fields)
+        storeValue(shifted(place, field.offset), field.value.get(), field.type);
+}
+
+void IRBuilder::compareObjects(const Place& a, const Place& b, TypePtr type,
+                               const std::string& notEqual) {
+    if (const StructLayout* layout = structLayout(type)) {
+        for (const auto& field : layout->fields)
+            compareObjects(shifted(a, field.offset), shifted(b, field.offset), field.type, notEqual);
+        return;
+    }
+    if (isArrayType(type)) {
+        auto array = std::static_pointer_cast<const ArrayType>(type);
+        int64_t elementBytes = typeByteSize(array->arrayType);
+        if (array->size <= 16) {
+            for (size_t k = 0; k < array->size; k++)
+                compareObjects(shifted(a, (int64_t)k * elementBytes), shifted(b, (int64_t)k * elementBytes),
+                               array->arrayType, notEqual);
+            return;
+        }
+        Value baseA = placeAddress(a), baseB = placeAddress(b);
+        Value index = newTemp(Size::QWord);
+        emit(make(Op::Copy, index, Value::makeConstant(0, Size::QWord)));
+        std::string loop = newLabel("CompareLoop"), done = newLabel("EndCompareLoop");
+        emit(jump(Op::Label, loop));
+        Instruction more = make(Op::Compare, newTemp(Size::DWord), index,
+                                Value::makeConstant((int64_t)array->size, Size::QWord));
+        more.cond = Cond::Less;
+        emit(more);
+        emit(jump(Op::JumpIfZero, done, more.dst));
+        Value offset = newTemp(Size::QWord), atA = newTemp(Size::QWord), atB = newTemp(Size::QWord);
+        emit(make(Op::Mul, offset, index, Value::makeConstant(elementBytes, Size::QWord)));
+        emit(make(Op::Add, atA, baseA, offset));
+        emit(make(Op::Add, atB, baseB, offset));
+        compareObjects({{}, atA}, {{}, atB}, array->arrayType, notEqual);
+        Value next = newTemp(Size::QWord);
+        emit(make(Op::Add, next, index, Value::makeConstant(1, Size::QWord)));
+        emit(make(Op::Copy, index, next));
+        emit(jump(Op::Jump, loop));
+        emit(jump(Op::Label, done));
+        return;
+    }
+    Size size = typeSize(type);
+    Value left = loadAt(a, 0, size), right = loadAt(b, 0, size);
+    Instruction differs = make(Op::Compare, newTemp(Size::DWord), left, right);
+    differs.cond = Cond::NotEqual;
+    emit(differs);
+    emit(jump(Op::JumpIfNotZero, notEqual, differs.dst));
+}
+
+// C's rules for objects (only integer and pointer fields reach here):
+//   System V (macOS, Linux): an object of up to 16 bytes travels in one or
+//     two integer registers, one per 8 bytes, or on the stack if not enough
+//     registers are left; larger ones are copied onto the stack. A result of
+//     up to 16 bytes comes back in rax (and rdx); larger ones are built at
+//     an address passed as a hidden first argument.
+//   Windows x64: objects of 4 or 8 bytes travel (and come back) in a
+//     register; others are passed as the address of a copy, and returned
+//     through a hidden first argument.
+void IRBuilder::externalCall(Call& node) {
+    const FunctionType& type = *node.calleeType;
+    const bool windows = m_options.windowsABI;
+    const size_t integerRegisters = 6; // System V
+    auto pieceSize = [](int64_t bytes) { return bytes >= 8 ? Size::QWord : Size::DWord; };
+
+    Instruction in = make(Op::Call);
+    in.label = node.funcToken.value;
+    auto pass = [&](Value v, bool onStack) {
+        in.args.push_back(v);
+        in.argOnStack.push_back(onStack);
+    };
+
+    int64_t resultBytes = isStructType(type.returnType) ? typeByteSize(type.returnType) : 0;
+    bool resultInRegisters = resultBytes
+        && (windows ? (resultBytes == 4 || resultBytes == 8) : resultBytes <= 16);
+    Value result;
+    if (resultBytes) {
+        result = m_resultTarget ? m_resultTarget : newStackObject(resultBytes);
+        if (!resultInRegisters)
+            pass(result.kind == IR::ValueKind::StackObject ? placeAddress({result, {}}) : result, false);
+    }
+    m_resultTarget = {};
+
+    size_t usedRegisters = in.args.size();
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        Expression* argument = node.argumentList[i]->expression.get();
+        TypePtr parameter = type.parameterTypes[i];
+        if (isArrayType(parameter)) { // (address, size), as for any call
+            Value pointer = address(argument), size = arraySize(argument);
+            if (!pointer || !size) return;
+            pass(pointer, false);
+            pass(size, false);
+            usedRegisters += 2;
+            continue;
+        }
+        if (!isStructType(parameter)) {
+            Expression* later = nullptr;
+            for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
+                if (mayWrite(node.argumentList[j]->expression.get()))
+                    later = node.argumentList[j]->expression.get();
+            Value value = generateBefore(argument, later);
+            if (!value) return;
+            pass(value, false);
+            usedRegisters++;
+            continue;
+        }
+        int64_t bytes = typeByteSize(parameter);
+        if (windows) {
+            if (bytes == 4 || bytes == 8) pass(loadAt(placeOf(argument), 0, pieceSize(bytes)), false);
+            else pass(objectArgument(argument, parameter), false);
+            usedRegisters++;
+            continue;
+        }
+        // System V: the object's 8-byte pieces, loaded now (a snapshot, as a
+        // copy would be).
+        Place object = placeOf(argument);
+        std::vector<Value> pieces;
+        for (int64_t offset = 0; offset < bytes; offset += 8)
+            pieces.push_back(loadAt(object, offset, pieceSize(bytes - offset)));
+        bool inMemory = bytes > 16 || usedRegisters + pieces.size() > integerRegisters;
+        for (const Value& piece : pieces) pass(piece, inMemory);
+        if (!inMemory) usedRegisters += pieces.size();
+    }
+
+    if (resultInRegisters) {
+        in.dst = newTemp(pieceSize(resultBytes));
+        if (resultBytes > 8) in.dst2 = newTemp(pieceSize(resultBytes - 8));
+    } else if (!resultBytes) {
+        in.dst = newTemp(sizeOf(node));
+    }
+    Value first = in.dst, second = in.dst2;
+    emit(std::move(in));
+
+    if (!resultBytes) {
+        m_result = first;
+        return;
+    }
+    if (resultInRegisters) {
+        Place place = result.kind == IR::ValueKind::StackObject ? Place{result, {}} : Place{{}, result};
+        auto store = [&](int64_t offset, const Value& v) {
+            if (place.stack)
+                emit(make(Op::Copy,
+                          Value::makeStackObject(place.stack.id, place.stack.offset + offset, v.size), v));
+            else
+                emit(make(Op::Store, {}, placeAddress(place, offset), v));
+        };
+        store(0, first);
+        if (second) store(8, second);
+    }
+    m_result = result;
 }
 
 } // namespace Fractal

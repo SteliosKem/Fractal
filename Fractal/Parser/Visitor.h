@@ -30,6 +30,7 @@ class StringLiteral;
 class CharacterLiteral;
 class NullPointer;
 class ArrayList;
+class ObjectLiteral;
 class BinaryOperation;
 class UnaryOperation;
 class Identifier;
@@ -68,6 +69,7 @@ public:
     virtual void visit(CharacterLiteral &) = 0;
     virtual void visit(NullPointer &) = 0;
     virtual void visit(ArrayList &) = 0;
+    virtual void visit(ObjectLiteral &) = 0;
     virtual void visit(BinaryOperation &) = 0;
     virtual void visit(UnaryOperation &) = 0;
     virtual void visit(Identifier &) = 0;

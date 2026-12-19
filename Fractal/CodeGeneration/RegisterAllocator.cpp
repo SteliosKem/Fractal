@@ -70,6 +70,11 @@ int64_t definition(const IR::Instruction& in) {
     return in.op != Op::Store && in.dst.isTemp() ? (int64_t)in.dst.id : -1;
 }
 
+// A call's second result (rdx), or -1.
+int64_t secondDefinition(const IR::Instruction& in) {
+    return in.op == Op::Call && in.dst2.isTemp() ? (int64_t)in.dst2.id : -1;
+}
+
 // Successor instruction indexes of each instruction.
 std::vector<std::vector<size_t>> successors(const IR::Function& f) {
     std::unordered_map<std::string, size_t> labels;
@@ -110,6 +115,8 @@ std::vector<TempSet> liveOutSets(const IR::Function& f) {
             TempSet in = out;
             int64_t d = definition(f.body[k]);
             if (d >= 0) in.erase((uint32_t)d);
+            int64_t d2 = secondDefinition(f.body[k]);
+            if (d2 >= 0) in.erase((uint32_t)d2);
             for (uint32_t u : uses(f.body[k])) in.insert(u);
             if (out != liveOut[k] || in != liveIn[k]) {
                 liveOut[k] = std::move(out);
@@ -162,6 +169,11 @@ RegisterAllocation allocateRegisters(const IR::Function& f,
     auto liveOut = liveOutSets(f);
     for (size_t i = 0; i < f.body.size(); i++) {
         const auto& in = f.body[i];
+        // A call's second result is written at the same time as its first.
+        if (int64_t d2 = secondDefinition(in); d2 >= 0) {
+            for (uint32_t t : liveOut[i].items()) edge((uint32_t)d2, t);
+            if (in.dst.isTemp()) edge((uint32_t)d2, in.dst.id);
+        }
         int64_t d = definition(in);
         if (d < 0) continue;
         for (uint32_t t : liveOut[i].items()) {
@@ -180,7 +192,9 @@ RegisterAllocation allocateRegisters(const IR::Function& f,
     for (size_t i = 0; i < f.body.size(); i++) {
         if (f.body[i].op != Op::Call) continue;
         for (uint32_t t : liveOut[i].items())
-            if (!(f.body[i].dst.isTemp() && f.body[i].dst.id == t)) acrossCall[t] = true;
+            if (!(f.body[i].dst.isTemp() && f.body[i].dst.id == t)
+                && !(f.body[i].dst2.isTemp() && f.body[i].dst2.id == t))
+                acrossCall[t] = true;
     }
 
     // Parameters all arrive at once on entry.
@@ -196,6 +210,8 @@ RegisterAllocation allocateRegisters(const IR::Function& f,
         for (uint32_t u : uses(f.body[i])) weight[u] += w;
         int64_t d = definition(f.body[i]);
         if (d >= 0) weight[(size_t)d] += w;
+        int64_t d2 = secondDefinition(f.body[i]);
+        if (d2 >= 0) weight[(size_t)d2] += w;
     }
 
     std::vector<uint32_t> order;

@@ -1362,8 +1362,102 @@ as a 4-byte-unit image of the object with the values filled in.
 
 ## Next steps
 
-1. **Object literals or constructors:** `let v = Vec { x: 1, y: 2 };`.
-2. **Comparing objects** (`==` field by field), if wanted.
-3. **Copying arrays** as values, now that objects can be.
-4. **C-compatible struct passing** for `@external` functions (System V:
-   small structs in registers; Win64: by reference over 8 bytes).
+All four were done next; see below.
+
+---
+
+# Object literals, object equality, array copies, C struct passing
+
+## Object literals
+
+```frc
+let v = Vec { x: 3, y: 4 };
+let b = Body { pos: Vec { x: 1 }, tags: [1, 2, 3] };
+return Vec { x: pos.x * k };
+sum(Vec { x: 5 });
+Vec { x: 11 }.x
+```
+
+- Fields not given get their initial value, or zero (so every byte of a
+  literal is defined). Values are any expressions, converted to the field's
+  type; array fields take array literals; object fields take objects
+  (including nested literals).
+- Errors: unknown class, unknown field (or naming a method), a private
+  field outside the class's methods, a field given twice (with a note at
+  the first), wrong types, wrong array literal length.
+- Globals take constant literals, including arrays of them:
+  `let gs: [V, 2] = [V { x: 1 }, V { y: 7 }];`.
+- **Parsing:** `Name {` is a literal only when followed by `}` or
+  `field:`, so a typo like `if x { ... }` still gets the usual error.
+- **Code:** `let v = V { ... }` and `return V { ... }` build straight into
+  the variable / the caller's result; other uses build a temporary. A
+  literal used as an argument is passed without the usual copy.
+
+## Comparing objects
+
+`a == b` / `a != b` on two objects of the same class compare every field
+(nested objects and array fields too), never the padding between fields,
+which may hold garbage in locals. Array fields of more than 16 elements are
+compared in a loop. Other operators, and objects of different classes, are
+errors.
+
+## Copying arrays
+
+`let b = a;`, `b = a;` and `b = [1, 2, 3];` copy whole arrays. The sizes
+must match, and both must be known at compile time: a `[T]` parameter
+can't be copied ("Cannot copy an array whose size is only known at run
+time"). Array parameters are still references to the caller's array, and
+arrays still can't be returned (wrap one in a class).
+
+## C struct passing
+
+`@external` functions can now take and return objects by value, following
+the platform's C rules, so a class laid out like a C struct can be passed
+to C directly. Only integer and pointer fields are supported (an object
+with `f32` / `f64` fields is an error for C functions).
+
+| | System V (macOS, Linux) | Windows x64 |
+|---|---|---|
+| argument up to 16 bytes | 1–2 integer registers, or the stack if not enough are left | 4 or 8 bytes: a register |
+| larger argument | copied onto the stack | address of a copy |
+| result up to 16 bytes | `rax` (and `rdx`) | 4 or 8 bytes: `rax` |
+| larger result | hidden first argument | hidden first argument |
+
+**How:**
+- `Call::calleeExternal` (set by the analyzer) sends such calls to
+  `IRBuilder::externalCall`.
+- **System V arguments:** an object travels as its 8-byte pieces, loaded at
+  the call. If it is over 16 bytes, or there aren't enough registers left
+  for all its pieces, they are marked stack-only.
+- **New IR fields:** `Instruction::argOnStack` (arguments passed on the
+  stack even when a register is free) and `Instruction::dst2` (a second
+  result, from `rdx`).
+- **The code generator** assigns registers to the other arguments in order
+  and pushes the rest in argument order.
+- **The register allocator** treats `dst2` as a second definition: it
+  interferes with everything live after the call and with `dst`, and isn't
+  "live across" the call.
+- **Windows** passes 4- and 8-byte objects as one value and everything else
+  like Fractal's own convention, which already matches.
+
+## Tests: 298 → 307
+
+- **C interop (e2e):** `Tests/programs/c_structs.c` defines C functions
+  over 4-, 8-, 12-, 16- and 24-byte structs, a struct with a pointer field,
+  and a call where a 16-byte struct no longer fits in the registers left
+  (it goes on the stack and the next integer takes `r9`).
+  `c_structs.frc` calls each and checks the results. The test links the
+  two itself: Fractal's own link step fails on the missing C symbols (the
+  test log shows that error) but leaves the object file.
+- **Analyzer:** object literal rules (eight errors), constant literals in
+  globals, equality rules. The array-copy tests now check that copies
+  work, plus the size and run-time-size errors. The external-objects test
+  now checks they're allowed, and the float error.
+- **Parser (2):** literals parse, and `x {` without `field:` isn't one.
+- **IR (3):** a literal built straight into its variable; `==` compares
+  fields, not padding; a 24-byte C argument goes on the stack in three
+  pieces, and a 16-byte C result uses `rax` and `rdx`.
+- **End to end:** `Tests/programs/object_literals.frc` (literals
+  everywhere, global literals, `==` / `!=` including a 248-byte object with
+  a 30-element array, array copies and literal assignment), with and
+  without register allocation.

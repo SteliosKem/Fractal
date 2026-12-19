@@ -139,6 +139,35 @@ namespace Fractal {
 		Position position; // the opening '['
 	};
 
+	// `Vec { x: 1, y: 2 }`: an object of a class with some fields given;
+	// the others get their initial value (or 0).
+	struct ObjectLiteralField {
+		Token name;
+		ExpressionPtr value;
+		// Set by the SemanticAnalyzer.
+		int64_t offset{ 0 };
+		TypePtr type{ nullptr };
+	};
+
+	class ObjectLiteral : public Expression {
+	public:
+		ObjectLiteral(const Token& classToken, std::vector<ObjectLiteralField> fields)
+			: classToken{ classToken }, fields{ std::move(fields) } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << classToken.value << " {";
+			for (auto& field : fields) {
+				std::cout << ' ' << field.name.value << ": ";
+				field.value->print();
+				std::cout << ',';
+			}
+			std::cout << " }";
+		}
+	public:
+		Token classToken;
+		std::vector<ObjectLiteralField> fields;
+	};
+
 	class UnaryOperation : public Expression {
 	public:
 		UnaryOperation(const Token& operatorToken, ExpressionPtr expression)
@@ -341,6 +370,8 @@ namespace Fractal {
 		// The callee's signature, set by the SemanticAnalyzer. The IRBuilder
 		// uses it to pass array arguments as (pointer, size).
 		std::shared_ptr<const FunctionType> calleeType;
+		// The callee is a C function (@external): objects follow C's rules.
+		bool calleeExternal{ false };
 	};
 
 	//
@@ -560,6 +591,9 @@ namespace Fractal {
 		// For a global array initialized by a literal: every leaf element,
 		// flattened in memory order. Empty means zero-initialized.
 		std::vector<int64_t> constantValues;
+		// For a global object (or array of objects) with an initializer: the
+		// scalars it sets, at byte offsets; everything else is 0.
+		std::vector<ConstantPiece> constantPieces;
 	};
 
 	enum class ClassDecoration {

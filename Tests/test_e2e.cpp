@@ -343,3 +343,35 @@ TEST_CASE("e2e: objects by value, field initial values and implicit members") {
     CHECK_EQ(compileAndRun("objects_by_value"), 42);
     CHECK_EQ(compileAndRun("objects_by_value", false), 42);
 }
+
+// The program calls C functions passing and returning structs by value, so
+// it is linked with a C file: Fractal's own link step fails (missing
+// symbols), but leaves the object file behind.
+TEST_CASE("e2e: C functions taking and returning structs by value") {
+    if (!toolchainAvailable()) return;
+    auto programDir = std::filesystem::path(FRACTAL_TEST_PROGRAMS_DIR);
+    auto outDir = std::filesystem::temp_directory_path() / "fractal_e2e_c_structs";
+    std::error_code ec;
+    std::filesystem::remove_all(outDir, ec);
+    Fractal::BuildOptions opts;
+    Fractal::buildSingleFile(programDir / "c_structs.frc", outDir, opts);
+    auto object = outDir / "c_structs.o";
+    REQUIRE(std::filesystem::exists(object));
+#ifdef _WIN32
+    const std::string cc = "gcc ";
+    auto binary = outDir / "c_structs.exe";
+#else
+    const std::string cc = "arch -x86_64 gcc ";
+    auto binary = outDir / "c_structs";
+#endif
+    std::string link = cc + "\"" + object.string() + "\" \"" + (programDir / "c_structs.c").string()
+                     + "\" -o \"" + binary.string() + "\" > /dev/null 2>&1";
+    REQUIRE(std::system(link.c_str()) == 0);
+    CHECK_EQ(extractExitCode(std::system(("\"" + binary.string() + "\"").c_str())), 42);
+}
+
+TEST_CASE("e2e: object literals, object equality and array copies") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("object_literals"), 42);
+    CHECK_EQ(compileAndRun("object_literals", false), 42);
+}

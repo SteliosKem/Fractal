@@ -47,6 +47,7 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<CharacterLiteral*>(e)) return n->position;
     if (auto* n = dynamic_cast<NullPointer*>(e)) return n->position;
     if (auto* n = dynamic_cast<ArrayList*>(e)) return n->position;
+    if (auto* n = dynamic_cast<ObjectLiteral*>(e)) return n->classToken.position;
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) return n->operatorToken.position;
     if (auto* n = dynamic_cast<Call*>(e)) return n->funcToken.position;
@@ -70,6 +71,60 @@ static bool evalConstant(Expression* e, int64_t& out) {
         if (n->operatorToken.type == MINUS) { out = -out; return true; }
         if (n->operatorToken.type == TILDE) { out = ~out; return true; }
     }
+    return false;
+}
+
+// Folds a global's initializer for an object (or array of objects) of
+// `type` at byte `base` into the scalars it sets: listed fields take their
+// values, the others their initial values. False if anything isn't constant.
+static bool evalConstantPieces(Expression* e, const TypePtr& type, int64_t base,
+                               std::vector<ConstantPiece>& out) {
+    if (auto* list = dynamic_cast<ArrayList*>(e)) {
+        auto array = std::static_pointer_cast<const ArrayType>(type);
+        int64_t elementBytes = typeByteSize(array->arrayType);
+        for (size_t k = 0; k < list->elements.size(); k++)
+            if (!evalConstantPieces(list->elements[k].expression.get(), array->arrayType,
+                                    base + (int64_t)k * elementBytes, out))
+                return false;
+        return true;
+    }
+    if (auto* object = dynamic_cast<ObjectLiteral*>(e)) {
+        const StructLayout* layout = structLayout(type);
+        if (!layout) return false;
+        for (const auto& field : layout->fields) {
+            auto given = std::find_if(object->fields.begin(), object->fields.end(),
+                                      [&](const auto& f) { return f.name.value == field.name; });
+            if (given != object->fields.end()) {
+                if (!evalConstantPieces(given->value.get(), field.type, base + field.offset, out))
+                    return false;
+            } else if (!field.initial.empty()) {
+                Size size = typeSize(leafElementType(field.type));
+                for (size_t k = 0; k < field.initial.size(); k++)
+                    out.push_back({base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]});
+            } else {
+                forEachInitialValue(field.type, base + field.offset,
+                                    [&](int64_t at, Size size, int64_t value) {
+                                        out.push_back({at, size, value});
+                                    });
+            }
+        }
+        return true;
+    }
+    if (isAggregateType(type)) return false; // e.g. another object: not a constant
+    int64_t value = 0;
+    if (!evalConstant(e, value)) return false;
+    out.push_back({base, typeSize(type), value});
+    return true;
+}
+
+// True if `type` holds floating-point data anywhere (C passes those
+// differently; Fractal's floats aren't usable yet anyway).
+static bool containsFloat(const TypePtr& type) {
+    if (isFundamental(type, BasicType::F32) || isFundamental(type, BasicType::F64)) return true;
+    if (isArrayType(type)) return containsFloat(std::static_pointer_cast<const ArrayType>(type)->arrayType);
+    if (const StructLayout* layout = structLayout(type))
+        for (const auto& field : layout->fields)
+            if (containsFloat(field.type)) return true;
     return false;
 }
 
@@ -370,13 +425,11 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         m_ok = false;
         return;
     }
-    // Objects are passed and returned by value with Fractal's own convention
-    // (see IRBuilder), which C functions don't follow.
-    if (m_declaringExternal && isStructType(f->returnType)) {
+    // C functions take and return objects with the platform's C rules (see
+    // IRBuilder::externalCall), which only cover integer fields here.
+    if (m_declaringExternal && isStructType(f->returnType) && containsFloat(f->returnType)) {
         m_errorHandler->reportError({"External function '" + f->nameToken.value
-                                         + "' cannot return an object of class '"
-                                         + f->returnType->typeName() + "'; return a pointer '("
-                                         + f->returnType->typeName() + ")' instead",
+                                         + "' cannot return an object with floating-point fields",
                                      f->nameToken.position});
         m_ok = false;
         return;
@@ -385,12 +438,10 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
-        if (m_declaringExternal && isStructType(param->type)) {
-            const std::string cls = param->type->typeName();
+        if (m_declaringExternal && isStructType(param->type) && containsFloat(param->type)) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value
                                              + "' of external function '" + f->nameToken.value
-                                             + "' cannot take an object of class '" + cls
-                                             + "'; pass a pointer '(" + cls + ")' instead",
+                                             + "' cannot take an object with floating-point fields",
                                          param->nameToken.position});
             m_ok = false;
             return;
@@ -402,6 +453,7 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     m_globalTable[f->nameToken.value] = SymbolEntry{
         f->nameToken.value, std::make_shared<FunctionType>(f->returnType, parameterTypes),
         false, false, f->nameToken.position};
+    if (m_declaringExternal) m_externalFunctions.insert(f->nameToken.value);
 }
 
 bool SemanticAnalyzer::findNameGlobal(const Token& nameToken) {
@@ -628,6 +680,13 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
         return;
     }
 
+    // Objects compare field by field with `==` / `!=`.
+    if (isStructType(l) || isStructType(r)) {
+        if ((op != EQUAL_EQUAL && op != BANG_EQUAL) || !sameType(l, r)) return fail();
+        node.expressionType = fundamental(BasicType::I32);
+        return;
+    }
+
     // Everything else operates on numbers only.
     if (!(bool)isNumType(l) || !(bool)isNumType(r) || !handleTypeConversion(&node.left, &node.right))
         return fail();
@@ -823,6 +882,7 @@ void SemanticAnalyzer::visit(Call& node) {
     }
 
     node.calleeType = funcType;
+    node.calleeExternal = m_externalFunctions.count(node.funcToken.value) > 0;
     if (!compareArgsToParams(funcType->parameterTypes, node)) {
         m_ok = false;
     }
@@ -850,7 +910,26 @@ void SemanticAnalyzer::visit(Assignment& node) {
     }
 
     analyze(node.left);
-    analyze(node.right);
+    if (!m_ok) return;
+    // `a = [1, 2, 3]`: an array literal assigned to a whole array.
+    if (auto* literal = dynamic_cast<ArrayList*>(node.right.get())) {
+        if (!isArrayType(node.left->expressionType)) {
+            m_errorHandler->reportError({"Cannot assign an array literal to a value of type '"
+                                             + node.left->expressionType->typeName() + "'",
+                                         literal->position});
+            m_ok = false;
+            return;
+        }
+        bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+        m_allowArrayLiteral = m_arrayLiteralHasTarget = true;
+        analyze(node.right);
+        m_allowArrayLiteral = saved;
+        m_arrayLiteralHasTarget = savedTarget;
+        if (!m_ok) return;
+        if (!checkArrayLiteral(*literal, node.left->expressionType, "the array")) return;
+    } else {
+        analyze(node.right);
+    }
     if (!m_ok) return;
 
     // `p.f() = v`: the member access was a method call.
@@ -871,12 +950,20 @@ void SemanticAnalyzer::visit(Assignment& node) {
         }
     }
 
+    // Whole arrays are copied; both sizes must be known here (and equal,
+    // checked by tryCast below).
     if (isArrayType(node.left->expressionType)) {
-        m_errorHandler->reportError(
-            {"Arrays cannot be assigned as a whole; assign their elements instead",
-             exprPosition(node.left.get())});
-        m_ok = false;
-        return;
+        auto sizeOf = [](const TypePtr& t) {
+            return isArrayType(t) ? std::static_pointer_cast<const ArrayType>(t)->size : 1;
+        };
+        if (sizeOf(node.left->expressionType) == 0 || sizeOf(node.right->expressionType) == 0) {
+            m_errorHandler->reportError(
+                {"Cannot copy an array whose size is only known at run time; give the "
+                 "parameter a size ([T, N]) or copy its elements",
+                 node.operatorToken.position});
+            m_ok = false;
+            return;
+        }
     }
 
 
@@ -949,8 +1036,80 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     m_replacement = std::move(node.right);
 }
 
+void SemanticAnalyzer::visit(ObjectLiteral& node) {
+    auto cls = m_userDefinedTypes.find(node.classToken.value);
+    if (cls == m_userDefinedTypes.end()) {
+        m_errorHandler->reportError({"Unknown class '" + node.classToken.value + "'",
+                                     node.classToken.position});
+        m_ok = false;
+        return;
+    }
+    const StructLayout& layout = cls->second->layout;
+    std::vector<std::pair<std::string, Position>> seen;
+    for (auto& given : node.fields) {
+        const std::string& name = given.name.value;
+        const StructField* field = layout.find(name);
+        if (!field) {
+            std::string message = layout.findMethod(name)
+                ? "'" + name + "' is a method of class '" + layout.name + "', not a field"
+                : "Class '" + layout.name + "' has no field '" + name + "'";
+            m_errorHandler->reportError({message, given.name.position});
+            m_ok = false;
+            return;
+        }
+        if (field->isPrivate && m_currentClass != &layout) {
+            m_errorHandler->reportError({"Field '" + name + "' of class '" + layout.name
+                                             + "' is private; only its methods can use it",
+                                         given.name.position});
+            m_ok = false;
+            return;
+        }
+        auto first = std::find_if(seen.begin(), seen.end(),
+                                  [&](const auto& s) { return s.first == name; });
+        if (first != seen.end()) {
+            m_errorHandler->reportError({"Field '" + name + "' is given twice", given.name.position,
+                                         {{"'" + name + "' was first given here", first->second}}});
+            m_ok = false;
+            return;
+        }
+        seen.emplace_back(name, given.name.position);
+
+        Position at = exprPosition(given.value.get());
+        if (auto* literal = dynamic_cast<ArrayList*>(given.value.get())) {
+            if (!isArrayType(field->type)) {
+                m_errorHandler->reportError({"Field '" + name + "' of type '" + field->type->typeName()
+                                                 + "' cannot take an array literal",
+                                             literal->position});
+                m_ok = false;
+                return;
+            }
+            bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+            m_allowArrayLiteral = m_arrayLiteralHasTarget = true;
+            analyze(given.value);
+            m_allowArrayLiteral = saved;
+            m_arrayLiteralHasTarget = savedTarget;
+            if (!m_ok) return;
+            if (!checkArrayLiteral(*literal, field->type, name)) return;
+        } else {
+            analyze(given.value);
+            if (!m_ok) return;
+            if (!tryCast(&given.value, field->type)) {
+                m_errorHandler->reportError({"Field '" + name + "' of class '" + layout.name
+                                                 + "' is '" + field->type->typeName() + "', got '"
+                                                 + given.value->expressionType->typeName() + "'",
+                                             at.sourceFilePath.empty() ? given.name.position : at});
+                m_ok = false;
+                return;
+            }
+        }
+        given.offset = field->offset;
+        given.type = field->type;
+    }
+    node.expressionType = std::make_shared<UserDefinedType>(layout.name, &layout);
+}
+
 void SemanticAnalyzer::visit(MemberAccess& node) {
-    if (!isLvalue(node.left.get())) {
+    if (!isLvalue(node.left.get()) && !dynamic_cast<ObjectLiteral*>(node.left.get())) {
         m_errorHandler->reportError(
             {"Cannot access member of non-lvalues", node.operatorToken.position});
         m_ok = false;
@@ -1403,12 +1562,12 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         analyze(node.initializer);
         if (!m_ok) return;
 
-        // Arrays are not values: `let b = a;` would need a copy.
-        if (isArrayType(node.initializer->expressionType)
-            && !isPointerType(node.variableType)) {
+        // `let b = a;` copies the array; its size must be known here.
+        if (isArrayType(node.initializer->expressionType) && !isPointerType(node.variableType)
+            && std::static_pointer_cast<const ArrayType>(node.initializer->expressionType)->size == 0) {
             m_errorHandler->reportError(
-                {"Arrays cannot be copied; initialize '" + node.nameToken.value
-                     + "' with a pointer type to refer to the array instead",
+                {"Cannot copy an array whose size is only known at run time; give the "
+                 "parameter a size ([T, N]) or copy its elements",
                  exprPosition(node.initializer.get())});
             m_ok = false;
             return;
@@ -1451,8 +1610,11 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
     if (node.isGlobal) {
         // Globals live in the data section, so their value must be known now.
         bool constant = !node.initializer
-            || (literal ? evalConstantArray(literal, node.constantValues)
-                        : evalConstant(node.initializer.get(), node.constantValue));
+            || (isStructType(leafElementType(node.variableType))
+                    ? evalConstantPieces(node.initializer.get(), node.variableType, 0,
+                                         node.constantPieces)
+                : literal ? evalConstantArray(literal, node.constantValues)
+                          : evalConstant(node.initializer.get(), node.constantValue));
         if (!constant) {
             m_errorHandler->reportError(
                 {"Global variable '" + node.nameToken.value

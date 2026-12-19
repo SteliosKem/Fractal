@@ -69,8 +69,14 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::JumpIfNotZero: return "if " + v(in.a) + " != 0 goto " + in.label;
     case Op::Label:         return in.label + ":";
     case Op::Call: {
-        std::string s = (in.dst ? dst() : std::string()) + "call " + in.label + "(";
-        for (size_t i = 0; i < in.args.size(); i++) s += (i ? ", " : "") + v(in.args[i]);
+        std::string s = in.dst2 ? v(in.dst) + ":" + sizeName(in.dst.size) + ", " + v(in.dst2) + ":"
+                                      + sizeName(in.dst2.size) + " = "
+                      : in.dst ? dst() : std::string();
+        s += "call " + in.label + "(";
+        for (size_t i = 0; i < in.args.size(); i++) {
+            s += (i ? ", " : "") + v(in.args[i]);
+            if (i < in.argOnStack.size() && in.argOnStack[i]) s += " (stack)";
+        }
         return s + ")" + (in.noReturn ? " noreturn" : "");
     }
     case Op::Return:        return in.a ? "return " + v(in.a) : "return";

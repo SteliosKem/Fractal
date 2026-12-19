@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <set>
 #include <unordered_map>
 #include "Error/Error.h"
 #include "Parser/Nodes.h"
@@ -42,6 +43,7 @@ namespace Fractal {
         void visit(CharacterLiteral& node) override;
         void visit(NullPointer& node) override;
         void visit(ArrayList& node) override;
+        void visit(ObjectLiteral& node) override;
         void visit(BinaryOperation& node) override;
         void visit(UnaryOperation& node) override;
         void visit(Identifier& node) override;
@@ -133,6 +135,8 @@ namespace Fractal {
         const StructLayout* m_currentClass{ nullptr };
         // Declaring the functions of an <external> section / @external.
         bool m_declaringExternal{ false };
+        // Functions declared @external / in <external> (C's calling rules).
+        std::set<std::string> m_externalFunctions{};
         // Set by a visit that replaces its node; see analyze(ExpressionPtr&).
         ExpressionPtr m_replacement{};
         // The main file's top-level code: `return;` and falling off the end exit with 0.

@@ -362,6 +362,8 @@ p->mass = 10;                 // `->` through a pointer
 let list: [Body, 4];          // arrays of objects: list[i].pos.y
 let c = b;                    // a copy
 c = list[2];                  // copied again
+let v = Vec { x: 3 };         // an object literal: y gets its initial value
+if c == b => ...              // field by field
 ```
 
 - Fields: `public name: type;` or `private name: type;`. Any type except
@@ -375,13 +377,22 @@ c = list[2];                  // copied again
 - `.` reaches a member of an object, `->` a member through a pointer.
   Fields can be read, assigned, and have their address taken (`&b.pos.x`).
 - `private` members can be used only inside the class's own methods.
+- **Object literals:** `Vec { x: 3, y: 4 }` makes an object; fields not
+  given get their initial value, or zero. Any expression can be a field's
+  value (`Body { pos: Vec { x: k }, tags: [1, 2, 3] }`), and a literal can be
+  used anywhere an object can: `let`, assignment, arguments, `return`,
+  array literals, and even `Vec { x: 1 }.x`. Private fields can only be
+  given inside the class's methods. A global's literal must be constant.
 - **Objects are values:** `let c = b;` and `c = b;` copy every byte,
   objects are passed to functions as copies (changes inside don't reach the
   caller), and functions can return them. Use a pointer `(Body)` to share
-  one object instead. Arrays are still not values (arrays of objects `[Body]`
-  are passed like other arrays, by address).
-- Functions declared `@external` / in `<external>` can't take or return
-  objects by value: C's rules for that differ. Pass pointers.
+  one object instead.
+- **Comparing:** `a == b` and `a != b` compare two objects of the same class
+  field by field (nested objects and array fields included; padding is
+  ignored). Other operators don't apply to objects.
+- **C functions** (`@external` / `<external>`) take and return objects by
+  value following the platform's C rules, so a class whose fields match a C
+  struct can be passed to C directly (integer and pointer fields only).
 - Classes from every file of a project are visible everywhere.
 
 #### Methods
@@ -425,11 +436,20 @@ p->add(1);                    // through a pointer
 
 #### How objects are passed
 
-Fractal uses its own convention for objects (functions written in Fractal
-only): an object argument is copied by the caller into a temporary and its
-address is passed; a function returning an object receives, as a hidden
-first parameter, the address to build the result at. `let v = make();`
-passes `v` itself, so the result is built in place without a copy.
+Between Fractal functions: an object argument is copied by the caller into
+a temporary and its address is passed; a function returning an object
+receives, as a hidden first parameter, the address to build the result at.
+`let v = make();` and `let v = Vec { ... };` build straight into `v`, without
+a copy.
+
+To C functions, the platform's rules:
+
+| | System V (macOS, Linux) | Windows x64 |
+|---|---|---|
+| argument up to 16 bytes | in one or two integer registers (8 bytes each), or on the stack if not enough are left | 4 or 8 bytes: in a register |
+| larger argument | copied onto the stack | the address of a copy |
+| result up to 16 bytes | `rax` (and `rdx`) | 4 or 8 bytes: `rax` |
+| larger result | built at an address passed as a hidden first argument | the same |
 
 ### Statements
 
@@ -496,8 +516,10 @@ Not implemented yet: `%`, bitwise `&` `|` `^`, compound assignment (`+=` ...),
   parameter can be passed on to another `[T]` parameter or converted to a
   pointer, but not to a `[T, N]` parameter.
 - An array converts to a pointer to its first element: pass `a` where a
-  `(i32)` is expected. Arrays cannot be return values, copied (`let b = a;`)
-  or assigned as a whole (`a = b;`).
+  `(i32)` is expected. Arrays are copied by `let b = a;` and `a = b;` (sizes
+  must match; a `[T]` parameter, whose size is only known at run time, can't
+  be copied), and `a = [1, 2, 3];` assigns a literal. Arrays can't be return
+  values (wrap one in a class to return it).
 - `a[i]` is `@(a + i)`: `i` is any integer, counted in elements. A constant
   index outside a sized array is a compile-time error. Every other array
   index is checked at runtime: an index outside the array prints

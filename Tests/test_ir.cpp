@@ -565,3 +565,41 @@ TEST_CASE("ir: fields with initial values are set when an object is declared") {
     CHECK(storedX);
     CHECK(storedBig);
 }
+
+TEST_CASE("ir: an object literal is built straight into its variable") {
+    auto program = buildIR("class V { public x: i64; public y: i64 = 3; } "
+                           "fn f(k: i64): i64 { let v = V { x: k }; return v.y; }", "ir_literal_in_place");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(f->stackObjects.size(), size_t{1}); // no temporary, no copy
+    CHECK_EQ(countOps(*f, Op::Load), size_t{0});
+}
+
+TEST_CASE("ir: == on objects compares each field, not the padding") {
+    auto program = buildIR("class V { public x: i32; public y: i64; } "
+                           "fn f(): i32 { let a: V; let b: V; return a == b; }", "ir_object_equal");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    size_t compares = 0;
+    for (const auto &in : f->body)
+        if (in.op == Op::Compare && in.cond == Fractal::IR::Cond::NotEqual) compares++;
+    CHECK_EQ(compares, size_t{2}); // x and y; the 4 padding bytes after x are skipped
+}
+
+TEST_CASE("ir: C struct arguments follow System V") {
+    auto program = buildIR("class S16 { public a: i64; public b: i64; } class S24 { public a: i64; public b: i64; public c: i64; } "
+                           "@external fn big(s: S24): S16; "
+                           "fn f(): i64 { let s: S24; let r = big(s); return r.a; }", "ir_c_structs");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool found = false;
+    for (const auto &in : f->body) {
+        if (in.op != Op::Call || in.label != "big") continue;
+        found = true;
+        REQUIRE(in.args.size() == 3);            // three 8-byte pieces...
+        for (bool onStack : in.argOnStack) CHECK(onStack); // ...copied onto the stack
+        CHECK(in.dst);                           // the 16-byte result: rax
+        CHECK(in.dst2);                          // and rdx
+    }
+    CHECK(found);
+}

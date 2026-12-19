@@ -27,6 +27,9 @@ struct IRBuilderOptions {
     // How the bounds-check handler reports: dprintf to stderr (POSIX) or
     // printf (Windows, which has no dprintf).
     bool reportWithDprintf{ true };
+    // Calls to C functions taking or returning objects use the Windows x64
+    // rules instead of System V's.
+    bool windowsABI{ false };
     // Skip checks that a loop / if condition already proves (see
     // Analysis/BoundsCheckElimination.h).
     bool eliminateRedundantChecks{ true };
@@ -56,6 +59,7 @@ public:
     void visit(CharacterLiteral& node) override;
     void visit(NullPointer& node) override;
     void visit(ArrayList& node) override;
+    void visit(ObjectLiteral& node) override;
     void visit(BinaryOperation& node) override;
     void visit(UnaryOperation& node) override;
     void visit(Identifier& node) override;
@@ -109,8 +113,6 @@ private:
     // Saves computing an address and loading through it.
     IR::Value directElement(Expression* e);
 
-    // Stores an array literal into stack object `object` at byte `offset`.
-    void storeArrayLiteral(ArrayList& list, TypePtr arrayType, uint32_t object, int64_t offset);
 
     // -- Objects (class values) -------------------------------------------
     // Where an object is: a stack object (read and written in place) or an
@@ -134,6 +136,19 @@ private:
     // Passes an object argument: a fresh copy's address (a call's result
     // is already a fresh object).
     IR::Value objectArgument(Expression* argument, TypePtr type);
+    // Stores `value` (of `type`) at `place`: builds object and array
+    // literals in place, copies other objects and arrays, stores scalars.
+    void storeValue(const Place& place, Expression* value, TypePtr type);
+    void storeArrayLiteral(const Place& place, ArrayList& list, TypePtr arrayType);
+    // An object literal: zero, then initial values, then the given fields.
+    void buildObject(const Place& place, ObjectLiteral& literal);
+    void zeroFill(const Place& place, int64_t bytes);
+    IR::Value loadAt(const Place& place, int64_t offset, Size size);
+    // Jumps to `notEqual` unless the objects (or arrays) at `a` and `b`
+    // have equal fields.
+    void compareObjects(const Place& a, const Place& b, TypePtr type, const std::string& notEqual);
+    // A call of a C function taking or returning objects (System V / Win64).
+    void externalCall(Call& node);
 
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores

@@ -66,6 +66,10 @@ std::shared_ptr<AnalyzeResult> analyze(const std::string &source,
     return r;
 }
 
+std::string firstError(const AnalyzeResult &r) {
+    return r.eh.errors().empty() ? "" : r.eh.errors()[0].message;
+}
+
 } // namespace
 
 TEST_CASE("analyzer: simple valid function passes") {
@@ -501,16 +505,19 @@ TEST_CASE("analyzer: array: pointer can be indexed") {
     CHECK(r->analyzeOk);
 }
 
-TEST_CASE("analyzer: array: cannot be copied") {
-    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, 2]; let b = a; return 0; } <!define>", "array_rule_5");
-    CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
-}
-
-TEST_CASE("analyzer: array: cannot be assigned as a whole") {
-    auto r = analyze("<define> fn main(): i32 { let a: [i32, 2] = [1, 2]; let b: [i32, 2] = [3, 4]; a = b; return 0; } <!define>", "array_rule_6");
-    CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
+TEST_CASE("analyzer: array: copied when its size is known") {
+    CHECK(analyze("let a: [i32, 2] = [1, 2]; let b = a; return b[0];", "array_rule_5")->analyzeOk);
+    CHECK(analyze("let a: [i32, 2] = [1, 2]; let b: [i32, 2] = [3, 4]; a = b; a = [5, 6]; return 0;",
+                  "array_rule_6")->analyzeOk);
+    CHECK(firstError(*analyze("let a: [i32, 2] = [1, 2]; let b: [i32, 3] = [3, 4, 5]; a = b; return 0;",
+                              "array_assign_sizes")) == "Cannot assign expression of type '[i32, 3]' to variable of type '[i32, 2]'");
+    CHECK(!analyze("let a: [i32, 2] = [1, 2]; a = [1, 2, 3]; return 0;", "array_assign_literal_size")->analyzeOk);
+    auto runtime = analyze("<define>\nfn f(a: [i32]): i32 { let b = a; return 0; }\n<!define>\nreturn 0;",
+                           "array_copy_runtime_size");
+    CHECK(firstError(*runtime).find("only known at run time") != std::string::npos);
+    auto assignRuntime = analyze("<define>\nfn f(a: [i32], b: [i32, 2]) { b = a; }\n<!define>\nreturn 0;",
+                                 "array_assign_runtime_size");
+    CHECK(firstError(*assignRuntime).find("only known at run time") != std::string::npos);
 }
 
 TEST_CASE("analyzer: array: literal size must match") {
@@ -725,9 +732,6 @@ const Fractal::StructLayout *layoutOf(const AnalyzeResult &r, const std::string 
     return nullptr;
 }
 
-std::string firstError(const AnalyzeResult &r) {
-    return r.eh.errors().empty() ? "" : r.eh.errors()[0].message;
-}
 } // namespace
 
 TEST_CASE("analyzer: class layout aligns each field like C") {
@@ -821,13 +825,13 @@ TEST_CASE("analyzer: objects are copied, assigned, passed and returned by value"
                   "array_of_objects_param")->analyzeOk);
 }
 
-TEST_CASE("analyzer: external functions don't take or return objects by value") {
-    const std::string classes = "<define>\nclass P { public x: i32; }\n<!define>\n";
-    auto param = analyze(classes + "<external>\nfn f(p: P): i32;\n<!external>\nreturn 0;", "external_object_param");
-    CHECK(firstError(*param).find("of external function 'f' cannot take an object of class 'P'") != std::string::npos);
-    auto result = analyze(classes + "<external>\nfn f(): P;\n<!external>\nreturn 0;", "external_object_return");
-    CHECK(firstError(*result).find("External function 'f' cannot return an object") != std::string::npos);
-    CHECK(analyze(classes + "<external>\nfn f(p: (P)): (P);\n<!external>\nreturn 0;", "external_pointer")->analyzeOk);
+TEST_CASE("analyzer: external functions take and return objects with integer fields") {
+    const std::string classes = "<define>\nclass P { public x: i32; }\nclass F { public x: f64; }\n<!define>\n";
+    CHECK(analyze(classes + "<external>\nfn f(p: P): P;\n<!external>\nreturn 0;", "external_object")->analyzeOk);
+    auto param = analyze(classes + "<external>\nfn f(p: F): i32;\n<!external>\nreturn 0;", "external_float_param");
+    CHECK(firstError(*param).find("cannot take an object with floating-point fields") != std::string::npos);
+    auto result = analyze(classes + "<external>\nfn f(): F;\n<!external>\nreturn 0;", "external_float_return");
+    CHECK(firstError(*result).find("cannot return an object with floating-point fields") != std::string::npos);
 }
 
 TEST_CASE("analyzer: the address of an array's .size cannot be taken") {
@@ -961,4 +965,46 @@ TEST_CASE("analyzer: field initial values are checked constants") {
                ->analyzeOk);
     CHECK(firstError(*analyze(pre + "class A { public x: i32 = [1]; }\n<!define>\nreturn 0;", "field_initial_literal"))
           .find("with an array literal") != std::string::npos);
+}
+
+// -- Object literals and equality -------------------------------------------
+
+TEST_CASE("analyzer: object literals check their fields") {
+    const std::string classes = "<define>\nclass V { public x: i32; public y: i64 = 2; private id: i32;"
+                                " public f(): V { return V { id: 1 }; } }\nclass W { public v: V; public xs: [i32, 2]; }\n<!define>\n";
+    CHECK(analyze(classes + "let a = V { x: 1 }; let b = W { v: a, xs: [1, 2] }; let c = W { v: V { y: 3 } };"
+                            " return a.x + V { }.x;", "literal_ok")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let a = Nope { x: 1 }; return 0;", "literal_unknown_class"))
+          == "Unknown class 'Nope'");
+    CHECK(firstError(*analyze(classes + "let a = V { z: 1 }; return 0;", "literal_unknown_field"))
+          == "Class 'V' has no field 'z'");
+    CHECK(firstError(*analyze(classes + "let a = V { f: 1 }; return 0;", "literal_method"))
+          == "'f' is a method of class 'V', not a field");
+    CHECK(firstError(*analyze(classes + "let a = V { id: 1 }; return 0;", "literal_private"))
+          .find("is private") != std::string::npos);
+    CHECK(firstError(*analyze(classes + "let a = V { x: 1, x: 2 }; return 0;", "literal_twice"))
+          == "Field 'x' is given twice");
+    CHECK(firstError(*analyze(classes + "let a = V { x: \"s\" }; return 0;", "literal_type"))
+          == "Field 'x' of class 'V' is 'i32', got 'str'");
+    CHECK(!analyze(classes + "let a = W { xs: [1, 2, 3] }; return 0;", "literal_array_size")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "let a = V { x: [1] }; return 0;", "literal_array_scalar"))
+          .find("cannot take an array literal") != std::string::npos);
+}
+
+TEST_CASE("analyzer: globals take constant object literals") {
+    const std::string classes = "<define>\nclass V { public x: i32; public y: i64 = 2; }\n";
+    auto r = analyze(classes + "let g = V { x: 5 };\nlet gs: [V, 2] = [V { x: 1 }, V { y: 7 }];\n<!define>\nreturn 0;",
+                     "literal_global");
+    REQUIRE(r->analyzeOk);
+    CHECK(firstError(*analyze(classes + "fn f(): i32 { return 1; }\nlet g = V { x: f() };\n<!define>\nreturn 0;",
+                              "literal_global_not_constant"))
+          .find("must be initialized with an integer constant") != std::string::npos);
+}
+
+TEST_CASE("analyzer: objects compare with == and != only, same class only") {
+    const std::string classes = "<define>\nclass V { public x: i32; }\nclass W { public x: i32; }\n<!define>\nlet a: V; let b: V; let w: W;\n";
+    CHECK(analyze(classes + "return (a == b) + (a != V { x: 1 });", "object_equal")->analyzeOk);
+    CHECK(firstError(*analyze(classes + "return a < b;", "object_less")) == "Cannot use '<' between 'V' and 'V'");
+    CHECK(firstError(*analyze(classes + "return a == w;", "object_other_class")) == "Cannot use '==' between 'V' and 'W'");
+    CHECK(firstError(*analyze(classes + "return a + b;", "object_plus")) == "Cannot use '+' between 'V' and 'V'");
 }
