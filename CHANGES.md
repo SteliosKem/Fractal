@@ -2281,3 +2281,70 @@ split NASM's local labels. Windows keeps NASM's `-g -F cv8` with `%line`.
 **Tests:** `Tests/test_debug.cpp` checks the sections, the offsets, no
 `%line`, and (with `dwarfdump`) a terminated line table naming `prog.frc`
 in its folder.
+
+---
+
+# A larger standard library, in modules
+
+- **Modules:** `std/` is now `c.frc`, `std.frc` (printing, errors, math,
+  randomness, time), `strings.frc`, `collections.frc`, `io.frc` and
+  `arrays.frc`. The compiler loads `c.frc` and `std.frc`, then every other
+  `.frc` file in the folder by name. `Fractal --std-files` prints the files.
+- **Generic types:** `Option<T>` and `Result<T, E>` (with `unwrap`,
+  `unwrapOr`, `expect`, `isSome`, `okOr`, ...), `Pair<A, B>`, `Triple<A, B,
+  C>`, `Stack<T>`, `Queue<T>`, `Deque<T>` (a ring buffer), `Map<K, V>` and
+  `Set<T>` (open addressing, FNV-1a over the key's bytes), `StrMap<V>` and
+  `StrSet` (text keys).
+- **`List<T>`** gains `first`, `last`, `insert`, `removeAt`, `remove`,
+  `swap`, `lastIndexOf`, `countOf`, `smallest`, `largest`, `isSorted`,
+  `binarySearch`, `shuffle`, `fill`, `extend`, `copy`, `slice`, `dedup`,
+  `equals`, `truncate`, `reserve` and `data`; `sort` is now a quicksort.
+  `listOf(array)` and `range(start, end)` make lists.
+- **Strings:** `indexOf`, `lastIndexOf`, `lastIndexOfChar`, `countOf`,
+  `substring`, `replace`, `reverseStr`, `padLeft`, `padRight`, `trimStart`,
+  `trimEnd`, `isBlank`, `equalsIgnoreCase`, `capitalize`, `floatToStr`,
+  `boolToStr`, `charToStr`, `tryParseInt`, `tryParseFloat`, `lines`, `words`,
+  and character tests (`isDigit`, `isLetter`, ...). `StringBuilder` appends
+  in place (it used `strcat`) and gains `appendLine`, `appendFloat`,
+  `appendBool`, `appendRepeated`, `isEmpty` and `toOwned`. `StrList` gains
+  `pushCopy`, `pop`, `set`, `isEmpty`, `contains`, `sort`, `reverse` and
+  `clear`.
+- **Math:** generic `absolute`, `between` and `swap`; `isEven`, `isOdd`,
+  `factorial`, `fibonacci`, `digitCount`, `pi`, `toRadians`, `toDegrees`,
+  `lerp`, `approxEqual`, `roundTo`, `printChar`. **Random and time:**
+  `randomFloat`, `randomBool`, `seedRandomWith`, `millis`, `Stopwatch`;
+  `randomInt` uses 45 random bits (Windows' `rand()` gives 15).
+- **I/O:** `readInt`, `prompt`, `eprint`, `eprintln`, `readFile`,
+  `readLines`, `writeFile`, `appendFile`, `fileExists`, `deleteFile`.
+- **Arrays:** generic `arraySum`, `arrayMin`, `arrayMax`, `arrayIndexOf`,
+  `arrayContains`, `reverseArray`, `fillArray`, `sortArray`,
+  `isSortedArray`, `binarySearchArray`.
+
+## Fix: nested type lists in generic definitions
+
+`List<List<K>>` inside a generic class or function failed to parse
+("Expected '>' after the type arguments"): splitting the `>>` changed the
+token, and a template's tokens are parsed again for each instance. The
+parser now remembers that the first half was used (`m_halfGreater`).
+
+## Fix: a generic enum value takes the type it's going to
+
+`return Result.Ok(4);` in a function returning `Result<i64, str>` was an
+error ("Cannot return type 'Result<i32, str>' …"): the value's own type
+decided first. Now a declared variable, an assignment's target or the
+function's return type decides, and the value converts to it (an `i32` 4
+becomes an `i64`; a `str` where an `i64` is carried is still an error).
+
+## Unknown generic types
+
+`let l: List<i64>;` without a `List` said "'List' is not generic: it takes
+no type arguments". It now says "Unknown type 'List'", like a type without
+arguments; the old message stays for a class or enum that exists.
+
+## Tests: 406 → 408
+
+- **Standard library (2):** a program using every new type and function,
+  with its exact output; nested type lists inside a generic class.
+- **Analyzer:** an expected type decides a generic enum value (a variable,
+  an assignment, a return), and its error; an unknown generic type.
+

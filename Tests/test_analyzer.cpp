@@ -1452,6 +1452,15 @@ TEST_CASE("analyzer: type arguments are inferred, given or expected") {
     CHECK(genericTypeOf("Box::<str> { value: \"s\" }", "explicit_object") == "Box<str>");
     CHECK(analyze(generics + "let o = Option.Some(5); let n: Option<i64> = Option.None; let e = Option::<str>.None;"
                              " let z = zero::<f64>(); return 0;", "generic_enum_values")->analyzeOk);
+    // Where a value goes decides its type before the value does: the 5 converts.
+    CHECK(genericTypeOf("Option.Some(5)", "enum_from_value") == "Option<i32>");
+    CHECK(analyze(generics + "let n: Option<i64> = Option.Some(5); n = Option.Some(6); return 0;", "enum_expected_let")
+              ->analyzeOk);
+    CHECK(analyze(generics + "<define>\nfn f(): Option<f64> { return Option.Some(2); }\n<!define>\nreturn 0;",
+                  "enum_expected_return")
+              ->analyzeOk);
+    CHECK(firstError(*analyze(generics + "let n: Option<i64> = Option.Some(\"s\"); return 0;", "enum_expected_wrong"))
+          == "'Option<i64>.Some' carries a value of type 'i64', got 'str'");
 }
 
 TEST_CASE("analyzer: generic errors") {
@@ -1460,6 +1469,7 @@ TEST_CASE("analyzer: generic errors") {
           == "'Box' takes 1 type argument (T), got 2");
     CHECK(firstError(*analyze(generics + "let b: P<i32>; return 0;", "not_generic"))
           == "'P' is not generic: it takes no type arguments");
+    CHECK(firstError(*analyze(generics + "let q: Nope<i32>; return 0;", "generic_unknown_type")) == "Unknown type 'Nope'");
     CHECK(firstError(*analyze(generics + "let o = Option.None; return 0;", "generic_enum_unknown"))
           .find("Can't tell what 'T' is here; write Option::<T>.None") == 0);
     CHECK(firstError(*analyze(generics + "let z = zero(); return 0;", "generic_call_unknown"))

@@ -352,7 +352,10 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
             return validateType(type, pos);
         }
         if (!user->typeArgs.empty()) {
-            m_errorHandler->reportError({"'" + user->name + "' is not generic: it takes no type arguments", written});
+            const bool known = m_userDefinedTypes.count(user->name) || m_enums.count(user->name);
+            m_errorHandler->reportError({known ? "'" + user->name + "' is not generic: it takes no type arguments"
+                                               : "Unknown type '" + user->name + "'",
+                                         written});
             return false;
         }
         auto cls = m_userDefinedTypes.find(user->name);
@@ -3257,6 +3260,18 @@ void SemanticAnalyzer::analyzeGenericEnumValue(MemberAccess& node, GenericDefini
     auto* e = static_cast<EnumDefinition*>(g.templateDefinition.get());
     std::vector<TypePtr> arguments = id->typeArgs;
     bool payloadAnalyzed = false;
+    // Where it goes decides first: `return Option.Some(0);` in a function
+    // returning Option<i64> is an Option<i64> (the 0 converts), not an
+    // Option<i32> that then doesn't fit.
+    if (arguments.empty() && m_expectedType) {
+        std::string expected;
+        if (m_expectedType->typeInfo() == TypeInfo::UserDefined)
+            expected = std::static_pointer_cast<const UserDefinedType>(m_expectedType)->name;
+        else if (isEnumType(m_expectedType))
+            expected = std::static_pointer_cast<const EnumType>(m_expectedType)->name;
+        auto origin = m_instanceOrigins.find(expected);
+        if (origin != m_instanceOrigins.end() && origin->second.generic == &g) arguments = origin->second.arguments;
+    }
     if (arguments.empty()) {
         std::map<std::string, TypePtr> bound;
         // From the value it carries: `Option.Some(5)`.

@@ -1,0 +1,1227 @@
+/* Generic values and containers: Option, Result, Pair, Triple, List, Stack,
+   Queue, Deque, Map, Set, StrMap and StrSet.
+
+   Containers own memory: call release() when done with one (they have no
+   destroy(), so they can be copied, kept in fields, arrays and globals; a
+   copy shares the original's memory). Methods are checked for a type only
+   when used: List<T>.sort() needs `<` on T, indexOf() needs `==`. */
+
+<define>
+
+// -- Option<T>: a value, or none ----------------------------------------------
+
+enum Option<T> {
+    Some(T),
+    None
+}
+
+fn isSome<T>(option: Option<T>): bool {
+    match option {
+        Some => return true;
+        None => return false;
+    }
+}
+
+fn isNone<T>(option: Option<T>): bool {
+    return !isSome(option);
+}
+
+// The value; panics on None.
+fn unwrap<T>(option: Option<T>): T {
+    match option {
+        Some => return option.extract(Some);
+        None => panic("unwrap() on None");
+    }
+    return option.extract(Some);
+}
+
+// The value, or `fallback` on None.
+fn unwrapOr<T>(option: Option<T>, fallback: T): T {
+    match option {
+        Some => return option.extract(Some);
+        None => return fallback;
+    }
+}
+
+// The value; on None, panics with `message`.
+fn expect<T>(option: Option<T>, message: str): T {
+    if isNone(option) => panic(message);
+    return option.extract(Some);
+}
+
+// -- Result<T, E>: a value, or an error ---------------------------------------
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+fn isOk<T, E>(result: Result<T, E>): bool {
+    match result {
+        Ok => return true;
+        Err => return false;
+    }
+}
+
+fn isErr<T, E>(result: Result<T, E>): bool {
+    return !isOk(result);
+}
+
+// The value; panics on Err.
+fn unwrapOk<T, E>(result: Result<T, E>): T {
+    if isErr(result) => panic("unwrapOk() on Err");
+    return result.extract(Ok);
+}
+
+// The error; panics on Ok.
+fn unwrapErr<T, E>(result: Result<T, E>): E {
+    if isOk(result) => panic("unwrapErr() on Ok");
+    return result.extract(Err);
+}
+
+// The value, or `fallback` on Err.
+fn okOr<T, E>(result: Result<T, E>, fallback: T): T {
+    match result {
+        Ok => return result.extract(Ok);
+        Err => return fallback;
+    }
+}
+
+// The value as an Option (None on Err).
+fn okValue<T, E>(result: Result<T, E>): Option<T> {
+    match result {
+        Ok => return Option.Some(result.extract(Ok));
+        Err => return Option::<T>.None;
+    }
+}
+
+// -- Pair and Triple -------------------------------------------------------------
+
+class Pair<A, B> {
+    public first: A;
+    public second: B;
+
+    public init(first: A, second: B) {
+        this->first = first;
+        this->second = second;
+    }
+
+    // A new pair with the two values the other way round.
+    public swapped(): Pair<B, A> {
+        return Pair::<B, A>(second, first);
+    }
+}
+
+class Triple<A, B, C> {
+    public first: A;
+    public second: B;
+    public third: C;
+
+    public init(first: A, second: B, third: C) {
+        this->first = first;
+        this->second = second;
+        this->third = third;
+    }
+}
+
+// -- List<T>: a growable list of any type ----------------------------------------
+// sort(), isSorted(), binarySearch(), smallest() and largest() need `<` on T;
+// indexOf(), contains(), count(), remove() and equals() need `==`; sum() needs
+// `+` and T(0).
+
+class List<T> {
+    private items: (T) = &null;
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public push(value: T) {
+        if count == capacity => reserve(max(capacity * 2, 8));
+        items[count] = value;
+        count += 1;
+    }
+
+    // Removes and returns the last value.
+    public pop(): T {
+        if count == 0 => panic("pop() on an empty List");
+        count -= 1;
+        return items[count];
+    }
+
+    public get(index: i64): T {
+        check(index);
+        return items[index];
+    }
+
+    public set(index: i64, value: T) {
+        check(index);
+        items[index] = value;
+    }
+
+    // The address of an element (to change an object in place). It moves
+    // when the list grows.
+    public at(index: i64): (T) {
+        check(index);
+        return items + index;
+    }
+
+    public first(): T {
+        if count == 0 => panic("first() on an empty List");
+        return items[0];
+    }
+
+    public last(): T {
+        if count == 0 => panic("last() on an empty List");
+        return items[count - 1];
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    // Puts `value` at `index` (0 to size()), moving the rest along.
+    public insert(index: i64, value: T) {
+        if index < 0 or index > count => panic("List insert index out of range");
+        if count == capacity => reserve(max(capacity * 2, 8));
+        let start: (null) = items + index;
+        memmove(items + (index + 1), start, (count - index) * sizeOf::<T>());
+        items[index] = value;
+        count += 1;
+    }
+
+    // Removes and returns the value at `index`, moving the rest back.
+    public removeAt(index: i64): T {
+        check(index);
+        let value = items[index];
+        let rest: (null) = items + (index + 1);
+        memmove(items + index, rest, (count - index - 1) * sizeOf::<T>());
+        count -= 1;
+        return value;
+    }
+
+    // Removes the first value equal to `value`; false if there is none.
+    public remove(value: T): bool {
+        let index = indexOf(value);
+        if index < 0 => return false;
+        removeAt(index);
+        return true;
+    }
+
+    public swap(i: i64, j: i64) {
+        check(i);
+        check(j);
+        let kept = items[i];
+        items[i] = items[j];
+        items[j] = kept;
+    }
+
+    // The first index holding `value`, or -1.
+    public indexOf(value: T): i64 {
+        let i: i64 = 0;
+        while i < count => {
+            if items[i] == value => return i;
+            i += 1;
+        }
+        return -1;
+    }
+
+    // The last index holding `value`, or -1.
+    public lastIndexOf(value: T): i64 {
+        let i = count - 1;
+        while i >= 0 => {
+            if items[i] == value => return i;
+            i -= 1;
+        }
+        return -1;
+    }
+
+    public contains(value: T): bool {
+        return indexOf(value) >= 0;
+    }
+
+    // How many values equal `value`.
+    public countOf(value: T): i64 {
+        let found: i64 = 0;
+        let i: i64 = 0;
+        while i < count => {
+            if items[i] == value => found += 1;
+            i += 1;
+        }
+        return found;
+    }
+
+    public sum(): T {
+        let total = T(0);
+        let i: i64 = 0;
+        while i < count => {
+            total += items[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    // The smallest value; panics on an empty list.
+    public smallest(): T {
+        if count == 0 => panic("smallest() on an empty List");
+        let best = items[0];
+        let i: i64 = 1;
+        while i < count => {
+            if items[i] < best => best = items[i];
+            i += 1;
+        }
+        return best;
+    }
+
+    // The largest value; panics on an empty list.
+    public largest(): T {
+        if count == 0 => panic("largest() on an empty List");
+        let best = items[0];
+        let i: i64 = 1;
+        while i < count => {
+            if best < items[i] => best = items[i];
+            i += 1;
+        }
+        return best;
+    }
+
+    public reverse() {
+        let i: i64 = 0;
+        let j = count - 1;
+        while i < j => {
+            let kept = items[i];
+            items[i] = items[j];
+            items[j] = kept;
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    // Smallest first (quicksort; equal values may change order).
+    public sort() {
+        sortRange(0, count - 1);
+    }
+
+    public isSorted(): bool {
+        let i: i64 = 1;
+        while i < count => {
+            if items[i] < items[i - 1] => return false;
+            i += 1;
+        }
+        return true;
+    }
+
+    // In a sorted list: an index holding `value`, or -1.
+    public binarySearch(value: T): i64 {
+        let low: i64 = 0;
+        let high = count - 1;
+        while low <= high => {
+            let middle = low + (high - low) / 2;
+            if items[middle] < value => low = middle + 1;
+            else if value < items[middle] => high = middle - 1;
+            else return middle;
+        }
+        return -1;
+    }
+
+    // Puts the values in a random order (seedRandom() first for a different
+    // order on each run).
+    public shuffle() {
+        let i = count - 1;
+        while i > 0 => {
+            let j = randomInt(0, i);
+            let kept = items[i];
+            items[i] = items[j];
+            items[j] = kept;
+            i -= 1;
+        }
+    }
+
+    // Every value set to `value`.
+    public fill(value: T) {
+        let i: i64 = 0;
+        while i < count => {
+            items[i] = value;
+            i += 1;
+        }
+    }
+
+    // Adds every value of `other` at the end.
+    public extend(other: List<T>) {
+        let i: i64 = 0;
+        let n = other.size();
+        while i < n => {
+            push(other.get(i));
+            i += 1;
+        }
+    }
+
+    // A new list with the same values (release() both).
+    public copy(): List<T> {
+        return slice(0, count);
+    }
+
+    // A new list with the values from `start` up to (not including) `end`.
+    public slice(start: i64, end: i64): List<T> {
+        let result: List<T>;
+        let from = clamp(start, 0, count);
+        let to = clamp(end, from, count);
+        result.reserve(to - from);
+        let i = from;
+        while i < to => {
+            result.push(items[i]);
+            i += 1;
+        }
+        return result;
+    }
+
+    // Removes repeated values next to each other (sort() first to remove
+    // every repeat).
+    public dedup() {
+        if count < 2 => return;
+        let kept: i64 = 1;
+        let i: i64 = 1;
+        while i < count => {
+            if !(items[i] == items[kept - 1]) => {
+                items[kept] = items[i];
+                kept += 1;
+            }
+            i += 1;
+        }
+        count = kept;
+    }
+
+    // The same values in the same order.
+    public equals(other: List<T>): bool {
+        if count != other.size() => return false;
+        let i: i64 = 0;
+        while i < count => {
+            if !(items[i] == other.get(i)) => return false;
+            i += 1;
+        }
+        return true;
+    }
+
+    // Keeps the first `size` values.
+    public truncate(size: i64) {
+        if size < count => count = max(size, 0);
+    }
+
+    // Room for `size` values without growing again.
+    public reserve(size: i64) {
+        if size <= capacity => return;
+        items = realloc(items, size * sizeOf::<T>());
+        capacity = size;
+    }
+
+    // The values' memory (valid until the list changes size).
+    public data(): (T) {
+        return items;
+    }
+
+    public clear() {
+        count = 0;
+    }
+
+    // Frees the memory; the list is empty afterwards (and can be reused).
+    public release() {
+        free(items);
+        items = &null;
+        count = 0;
+        capacity = 0;
+    }
+
+    private check(index: i64) {
+        if index < 0 or index >= count => panic("List index out of range");
+    }
+
+    private sortRange(low: i64, high: i64) {
+        while low < high => {
+            let pivot = items[low + (high - low) / 2];
+            let i = low;
+            let j = high;
+            while i <= j => {
+                while items[i] < pivot => i += 1;
+                while pivot < items[j] => j -= 1;
+                if i <= j => {
+                    let kept = items[i];
+                    items[i] = items[j];
+                    items[j] = kept;
+                    i += 1;
+                    j -= 1;
+                }
+            }
+            // The smaller side recursively, the larger one by looping.
+            if j - low < high - i => {
+                sortRange(low, j);
+                low = i;
+            } else {
+                sortRange(i, high);
+                high = j;
+            }
+        }
+    }
+}
+
+// A new list with the values of an array.
+fn listOf<T>(values: [T]): List<T> {
+    let list: List<T>;
+    list.reserve(values.size);
+    let i: i64 = 0;
+    while i < values.size => {
+        list.push(values[i]);
+        i += 1;
+    }
+    return list;
+}
+
+// A new list of the numbers from `start` up to (not including) `end`.
+fn range(start: i64, end: i64): List<i64> {
+    let list: List<i64>;
+    list.reserve(max(end - start, 0));
+    let i = start;
+    while i < end => {
+        list.push(i);
+        i += 1;
+    }
+    return list;
+}
+
+// -- Stack<T>: last in, first out --------------------------------------------------
+
+class Stack<T> {
+    private items: List<T>;
+
+    public push(value: T) {
+        items.push(value);
+    }
+
+    // Removes and returns the top value.
+    public pop(): T {
+        if items.isEmpty() => panic("pop() on an empty Stack");
+        return items.pop();
+    }
+
+    // The top value, left on the stack.
+    public peek(): T {
+        if items.isEmpty() => panic("peek() on an empty Stack");
+        return items.last();
+    }
+
+    public size(): i64 {
+        return items.size();
+    }
+
+    public isEmpty(): bool {
+        return items.isEmpty();
+    }
+
+    public clear() {
+        items.clear();
+    }
+
+    public release() {
+        items.release();
+    }
+}
+
+// -- Deque<T>: adds and removes at both ends -------------------------------------
+// A ring buffer: every operation is quick.
+
+class Deque<T> {
+    private items: (T) = &null;
+    private start: i64 = 0;      // index of the front value
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public pushBack(value: T) {
+        grow();
+        items[(start + count) % capacity] = value;
+        count += 1;
+    }
+
+    public pushFront(value: T) {
+        grow();
+        start = (start + capacity - 1) % capacity;
+        items[start] = value;
+        count += 1;
+    }
+
+    public popFront(): T {
+        if count == 0 => panic("popFront() on an empty Deque");
+        let value = items[start];
+        start = (start + 1) % capacity;
+        count -= 1;
+        return value;
+    }
+
+    public popBack(): T {
+        if count == 0 => panic("popBack() on an empty Deque");
+        count -= 1;
+        return items[(start + count) % capacity];
+    }
+
+    public front(): T {
+        if count == 0 => panic("front() on an empty Deque");
+        return items[start];
+    }
+
+    public back(): T {
+        if count == 0 => panic("back() on an empty Deque");
+        return items[(start + count - 1) % capacity];
+    }
+
+    // The value `index` places from the front.
+    public get(index: i64): T {
+        if index < 0 or index >= count => panic("Deque index out of range");
+        return items[(start + index) % capacity];
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    public clear() {
+        start = 0;
+        count = 0;
+    }
+
+    public release() {
+        free(items);
+        items = &null;
+        start = 0;
+        count = 0;
+        capacity = 0;
+    }
+
+    private grow() {
+        if count < capacity => return;
+        let size = max(capacity * 2, 8);
+        let moved: (T) = malloc(size * sizeOf::<T>());
+        let i: i64 = 0;
+        while i < count => {
+            moved[i] = items[(start + i) % capacity];
+            i += 1;
+        }
+        free(items);
+        items = moved;
+        start = 0;
+        capacity = size;
+    }
+}
+
+// -- Queue<T>: first in, first out --------------------------------------------------
+
+class Queue<T> {
+    private items: Deque<T>;
+
+    // Adds `value` at the back.
+    public push(value: T) {
+        items.pushBack(value);
+    }
+
+    // Removes and returns the front value.
+    public pop(): T {
+        if items.isEmpty() => panic("pop() on an empty Queue");
+        return items.popFront();
+    }
+
+    // The front value, left in the queue.
+    public peek(): T {
+        if items.isEmpty() => panic("peek() on an empty Queue");
+        return items.front();
+    }
+
+    public size(): i64 {
+        return items.size();
+    }
+
+    public isEmpty(): bool {
+        return items.isEmpty();
+    }
+
+    public clear() {
+        items.clear();
+    }
+
+    public release() {
+        items.release();
+    }
+}
+
+// -- Hashing ------------------------------------------------------------------------
+
+// FNV-1a over `size` bytes.
+fn hashBytes(data: (null), size: i64): i64 {
+    let bytes: (u8) = data;
+    let hash: i64 = -3750763034362895579;
+    let i: i64 = 0;
+    while i < size => {
+        hash = (hash ^ bytes[i]) * 1099511628211;
+        i += 1;
+    }
+    return hash;
+}
+
+// FNV-1a over a string's bytes.
+fn hashStr(text: str): i64 {
+    let hash: i64 = -3750763034362895579;
+    let i: i64 = 0;
+    while text[i] != 0 => {
+        hash = (hash ^ text[i]) * 1099511628211;
+        i += 1;
+    }
+    return hash;
+}
+
+// -- Map<K, V>: values found by key -----------------------------------------------
+// Keys are compared with `==` and hashed by their bytes, so they should be
+// numbers, bools, characters, enums or pointers. For text keys use
+// StrMap<V>: a str key here would be found by its address, not its text.
+
+class Map<K, V> {
+    private keys: (K) = &null;
+    private values: (V) = &null;
+    private states: (u8) = &null;   // 0 empty, 1 used, 2 removed
+    private count: i64 = 0;
+    private taken: i64 = 0;         // used or removed slots
+    private capacity: i64 = 0;
+
+    // Sets the value of `key` (adding the key if it's new).
+    public set(key: K, value: V) {
+        @entry(key, value) = value;
+    }
+
+    // The value of `key`, or None.
+    public get(key: K): Option<V> {
+        let slot = find(key);
+        if slot < 0 => return Option::<V>.None;
+        return Option.Some(values[slot]);
+    }
+
+    // The value of `key`, or `fallback`.
+    public getOr(key: K, fallback: V): V {
+        let slot = find(key);
+        if slot < 0 => return fallback;
+        return values[slot];
+    }
+
+    // The address of `key`'s value, adding the key with `initial` if it's
+    // new: `@counts.entry(word, 0) += 1;`. It moves when the map grows.
+    public entry(key: K, initial: V): (V) {
+        let slot = find(key);
+        if slot >= 0 => return values + slot;
+        if (taken + 1) * 10 > capacity * 7 => resize(max(capacity * 2, 16));
+        let mask = capacity - 1;
+        let raw: (null) = &key;
+        let i = hashBytes(raw, sizeOf::<K>()) & mask;
+        while states[i] == 1 => i = (i + 1) & mask;
+        if states[i] == 0 => taken += 1;
+        states[i] = 1;
+        keys[i] = key;
+        values[i] = initial;
+        count += 1;
+        return values + i;
+    }
+
+    public has(key: K): bool {
+        return find(key) >= 0;
+    }
+
+    // Removes `key`; false if it wasn't there.
+    public remove(key: K): bool {
+        let slot = find(key);
+        if slot < 0 => return false;
+        states[slot] = 2;
+        count -= 1;
+        return true;
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    // A new list of the keys (in no particular order).
+    public keyList(): List<K> {
+        let list: List<K>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(keys[i]);
+            i += 1;
+        }
+        return list;
+    }
+
+    // A new list of the values (in the order of keyList()).
+    public valueList(): List<V> {
+        let list: List<V>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(values[i]);
+            i += 1;
+        }
+        return list;
+    }
+
+    // A new list of (key, value) pairs.
+    public entries(): List<Pair<K, V>> {
+        let list: List<Pair<K, V>>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(Pair(keys[i], values[i]));
+            i += 1;
+        }
+        return list;
+    }
+
+    public clear() {
+        if capacity > 0 => memset(states, 0, capacity);
+        count = 0;
+        taken = 0;
+    }
+
+    public release() {
+        free(keys);
+        free(values);
+        free(states);
+        keys = &null;
+        values = &null;
+        states = &null;
+        count = 0;
+        taken = 0;
+        capacity = 0;
+    }
+
+    // The slot holding `key`, or -1.
+    private find(key: K): i64 {
+        if count == 0 => return -1;
+        let mask = capacity - 1;
+        let raw: (null) = &key;
+        let i = hashBytes(raw, sizeOf::<K>()) & mask;
+        while states[i] != 0 => {
+            if states[i] == 1 and keys[i] == key => return i;
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    private resize(size: i64) {
+        let oldKeys = keys;
+        let oldValues = values;
+        let oldStates = states;
+        let oldCapacity = capacity;
+        keys = malloc(size * sizeOf::<K>());
+        values = malloc(size * sizeOf::<V>());
+        states = calloc(size, 1);
+        capacity = size;
+        taken = count;
+        let mask = size - 1;
+        let j: i64 = 0;
+        while j < oldCapacity => {
+            if oldStates[j] == 1 => {
+                let key = oldKeys[j];
+                let raw: (null) = &key;
+                let i = hashBytes(raw, sizeOf::<K>()) & mask;
+                while states[i] == 1 => i = (i + 1) & mask;
+                states[i] = 1;
+                keys[i] = key;
+                values[i] = oldValues[j];
+            }
+            j += 1;
+        }
+        free(oldKeys);
+        free(oldValues);
+        free(oldStates);
+    }
+}
+
+// -- Set<T>: values without repeats ------------------------------------------------
+// The same kinds of values as Map's keys (use StrSet for text).
+
+class Set<T> {
+    private map: Map<T, bool>;
+
+    // Adds `value`; false if it was already there.
+    public add(value: T): bool {
+        if map.has(value) => return false;
+        map.set(value, true);
+        return true;
+    }
+
+    public has(value: T): bool {
+        return map.has(value);
+    }
+
+    // Removes `value`; false if it wasn't there.
+    public remove(value: T): bool {
+        return map.remove(value);
+    }
+
+    public size(): i64 {
+        return map.size();
+    }
+
+    public isEmpty(): bool {
+        return map.isEmpty();
+    }
+
+    // A new list of the values (in no particular order).
+    public items(): List<T> {
+        return map.keyList();
+    }
+
+    public clear() {
+        map.clear();
+    }
+
+    public release() {
+        map.release();
+    }
+}
+
+// -- StrMap<V>: values found by text ---------------------------------------------
+// Keys are compared by their text. The map keeps its own copy of each key
+// (release() frees them).
+
+class StrMap<V> {
+    private keys: (str) = &null;
+    private values: (V) = &null;
+    private states: (u8) = &null;   // 0 empty, 1 used, 2 removed
+    private count: i64 = 0;
+    private taken: i64 = 0;
+    private capacity: i64 = 0;
+
+    // Sets the value of `key` (adding the key if it's new).
+    public set(key: str, value: V) {
+        @entry(key, value) = value;
+    }
+
+    // The value of `key`, or None.
+    public get(key: str): Option<V> {
+        let slot = find(key);
+        if slot < 0 => return Option::<V>.None;
+        return Option.Some(values[slot]);
+    }
+
+    // The value of `key`, or `fallback`.
+    public getOr(key: str, fallback: V): V {
+        let slot = find(key);
+        if slot < 0 => return fallback;
+        return values[slot];
+    }
+
+    // The address of `key`'s value, adding the key with `initial` if it's
+    // new: `@counts.entry(word, 0) += 1;`. It moves when the map grows.
+    public entry(key: str, initial: V): (V) {
+        let slot = find(key);
+        if slot >= 0 => return values + slot;
+        if (taken + 1) * 10 > capacity * 7 => resize(max(capacity * 2, 16));
+        let mask = capacity - 1;
+        let i = hashStr(key) & mask;
+        while states[i] == 1 => i = (i + 1) & mask;
+        if states[i] == 0 => taken += 1;
+        states[i] = 1;
+        keys[i] = strdup(key);
+        values[i] = initial;
+        count += 1;
+        return values + i;
+    }
+
+    public has(key: str): bool {
+        return find(key) >= 0;
+    }
+
+    // Removes `key`; false if it wasn't there.
+    public remove(key: str): bool {
+        let slot = find(key);
+        if slot < 0 => return false;
+        free(keys[slot]);
+        states[slot] = 2;
+        count -= 1;
+        return true;
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    // A new list of the keys (the map's own strings: don't free them).
+    public keyList(): List<str> {
+        let list: List<str>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(keys[i]);
+            i += 1;
+        }
+        return list;
+    }
+
+    // A new list of the values (in the order of keyList()).
+    public valueList(): List<V> {
+        let list: List<V>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(values[i]);
+            i += 1;
+        }
+        return list;
+    }
+
+    // A new list of (key, value) pairs (the keys are the map's own strings).
+    public entries(): List<Pair<str, V>> {
+        let list: List<Pair<str, V>>;
+        list.reserve(count);
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => list.push(Pair(keys[i], values[i]));
+            i += 1;
+        }
+        return list;
+    }
+
+    public clear() {
+        let i: i64 = 0;
+        while i < capacity => {
+            if states[i] == 1 => free(keys[i]);
+            states[i] = 0;
+            i += 1;
+        }
+        count = 0;
+        taken = 0;
+    }
+
+    public release() {
+        clear();
+        free(keys);
+        free(values);
+        free(states);
+        keys = &null;
+        values = &null;
+        states = &null;
+        capacity = 0;
+    }
+
+    private find(key: str): i64 {
+        if count == 0 => return -1;
+        let mask = capacity - 1;
+        let i = hashStr(key) & mask;
+        while states[i] != 0 => {
+            if states[i] == 1 and strcmp(keys[i], key) == 0 => return i;
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    private resize(size: i64) {
+        let oldKeys = keys;
+        let oldValues = values;
+        let oldStates = states;
+        let oldCapacity = capacity;
+        keys = malloc(size * 8);
+        values = malloc(size * sizeOf::<V>());
+        states = calloc(size, 1);
+        capacity = size;
+        taken = count;
+        let mask = size - 1;
+        let j: i64 = 0;
+        while j < oldCapacity => {
+            if oldStates[j] == 1 => {
+                let i = hashStr(oldKeys[j]) & mask;
+                while states[i] == 1 => i = (i + 1) & mask;
+                states[i] = 1;
+                keys[i] = oldKeys[j];
+                values[i] = oldValues[j];
+            }
+            j += 1;
+        }
+        free(oldKeys);
+        free(oldValues);
+        free(oldStates);
+    }
+}
+
+// -- StrSet: strings without repeats -------------------------------------------------
+
+class StrSet {
+    private map: StrMap<bool>;
+
+    // Adds (a copy of) `value`; false if it was already there.
+    public add(value: str): bool {
+        if map.has(value) => return false;
+        map.set(value, true);
+        return true;
+    }
+
+    public has(value: str): bool {
+        return map.has(value);
+    }
+
+    public remove(value: str): bool {
+        return map.remove(value);
+    }
+
+    public size(): i64 {
+        return map.size();
+    }
+
+    public isEmpty(): bool {
+        return map.isEmpty();
+    }
+
+    // A new list of the strings (the set's own: don't free them).
+    public items(): List<str> {
+        return map.keyList();
+    }
+
+    public clear() {
+        map.clear();
+    }
+
+    public release() {
+        map.release();
+    }
+}
+
+// -- I64List: a growable list of integers -------------------------------------
+
+class I64List {
+    private items: (i64) = &null;
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public push(value: i64) {
+        if count == capacity => grow();
+        items[count] = value;
+        count += 1;
+    }
+
+    // Removes and returns the last value.
+    public pop(): i64 {
+        if count == 0 => panic("pop() on an empty I64List");
+        count -= 1;
+        return items[count];
+    }
+
+    public get(index: i64): i64 {
+        check(index);
+        return items[index];
+    }
+
+    public set(index: i64, value: i64) {
+        check(index);
+        items[index] = value;
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    // The first index holding `value`, or -1.
+    public indexOf(value: i64): i64 {
+        let i: i64 = 0;
+        while i < count => {
+            if items[i] == value => return i;
+            i += 1;
+        }
+        return -1;
+    }
+
+    public contains(value: i64): bool {
+        return indexOf(value) >= 0;
+    }
+
+    public sum(): i64 {
+        let total: i64 = 0;
+        let i: i64 = 0;
+        while i < count => {
+            total += items[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    public reverse() {
+        let i: i64 = 0;
+        let j = count - 1;
+        while i < j => {
+            let kept = items[i];
+            items[i] = items[j];
+            items[j] = kept;
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    // Smallest first.
+    public sort() {
+        sortRange(0, count - 1);
+    }
+
+    public clear() {
+        count = 0;
+    }
+
+    // Frees the memory; the list is empty afterwards (and can be reused).
+    public release() {
+        free(items);
+        items = &null;
+        count = 0;
+        capacity = 0;
+    }
+
+    private grow() {
+        let size = max(capacity * 2, 8);
+        items = realloc(items, size * 8);
+        capacity = size;
+    }
+
+    private check(index: i64) {
+        if index < 0 or index >= count => panic("I64List index out of range");
+    }
+
+    // Quicksort of items[low..high].
+    private sortRange(low: i64, high: i64) {
+        if low >= high => return;
+        let pivot = items[(low + high) / 2];
+        let i = low;
+        let j = high;
+        while i <= j => {
+            while items[i] < pivot => i += 1;
+            while items[j] > pivot => j -= 1;
+            if i <= j => {
+                let kept = items[i];
+                items[i] = items[j];
+                items[j] = kept;
+                i += 1;
+                j -= 1;
+            }
+        }
+        sortRange(low, j);
+        sortRange(i, high);
+    }
+}
+
+<!define>

@@ -917,7 +917,7 @@ source line (the bounds-check error handler) has no markers.
 ## Standard library
 
 With `--std`, or `"Std": true` in `build_config.json` (new projects have it),
-two files are compiled with the program:
+the files in [`std/`](std) are compiled with the program:
 
 - **[`std/c.frc`](std/c.frc)**: only an `<external>` section, declaring the C
   functions a program commonly needs, once: `printf` / `fprintf` /
@@ -926,34 +926,63 @@ two files are compiled with the program:
   (`malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memset`, ...), strings
   (`strlen`, `strcmp`, `strcpy`, `strcat`, `strdup`, `strstr`, ...),
   conversions (`atoi`, `atoll`, `strtoll`), `abs` / `llabs`, `rand` /
-  `srand`, `exit`, `getenv`, `system`, `time`, `ctype.h` and `math.h`
-  (`sqrt`, `pow`, `sin`, `floor`, `fmod`, ...).
-- **[`std/std.frc`](std/std.frc)**: Fractal code built on them.
+  `srand`, `exit`, `getenv`, `system`, `time`, `timespec_get`, `ctype.h` and
+  `math.h` (`sqrt`, `pow`, `sin`, `floor`, `fmod`, ...).
+- **[`std/std.frc`](std/std.frc)**: printing, errors, math, randomness, time.
+- **[`std/strings.frc`](std/strings.frc)**: string functions,
+  `StringBuilder`, `StrList`, characters.
+- **[`std/collections.frc`](std/collections.frc)**: `Option`, `Result`,
+  `Pair`, `Triple`, `List`, `Stack`, `Queue`, `Deque`, `Map`, `Set`, `StrMap`,
+  `StrSet`, `I64List`, hashing.
+- **[`std/io.frc`](std/io.frc)**: reading input, standard error, files.
+- **[`std/arrays.frc`](std/arrays.frc)**: sums, sorting and searching for
+  arrays of any length and type.
 
-| Area | What `std.frc` has |
+| Area | What it has |
 |---|---|
-| Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `newline` |
+| Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `printChar`, `newline`; `eprint`, `eprintln` (standard error) |
 | Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
-| Math | `min`, `max`, `clamp` (generic: any number type), `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime`; `sizeOf::<T>()` |
-| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `parseFloat`, `prefix`, `split`, `toUpper`, `toLower`, `trim`, `indexOfChar` (new strings: `free()` them) |
-| `StringBuilder` | `append`, `appendInt`, `appendChar`, `length`, `toStr`, `clear`, `release` |
-| `List<T>` | a growable list of any type: `push`, `pop`, `get`, `set`, `at` (an element's address), `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` (`indexOf`, `sum`, `sort` need `==`, `+`, `<` on T) |
-| `I64List` | a growable list of integers: `push`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` |
-| `StrList` | a growable list of strings: `push`, `get`, `size`, `indexOf`, `join`, `release` |
-| Input | `readLine(): Line`, where `enum Line { Text(str), End }` |
-| Random, time | `randomInt(low, high)`, `seedRandom()`, `now()` |
-| Arrays | `sumI32`, `sumI64`, `sortI32`, `sortI64` (any length: `[T]` parameters) |
+| Math | `min`, `max`, `clamp`, `absolute`, `between`, `swap(&a, &b)` (generic: any number type); `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime`, `isEven`, `isOdd`, `factorial`, `fibonacci`, `digitCount`; `pi`, `toRadians`, `toDegrees`, `lerp`, `approxEqual`, `roundTo`; `sizeOf::<T>()` |
+| `Option<T>` | `enum Option<T> { Some(T), None }` with `isSome`, `isNone`, `unwrap`, `unwrapOr`, `expect` |
+| `Result<T, E>` | `enum Result<T, E> { Ok(T), Err(E) }` with `isOk`, `isErr`, `unwrapOk`, `unwrapErr`, `okOr`, `okValue` |
+| `Pair<A, B>`, `Triple<A, B, C>` | `Pair(1, "one")`: fields `first`, `second` (`third`); `swapped()` |
+| `List<T>` | a growable list: `push`, `pop`, `get`, `set`, `at` (an element's address), `first`, `last`, `insert`, `removeAt`, `remove`, `swap`, `indexOf`, `lastIndexOf`, `contains`, `countOf`, `sum`, `smallest`, `largest`, `reverse`, `sort` (quicksort), `isSorted`, `binarySearch`, `shuffle`, `fill`, `extend`, `copy`, `slice`, `dedup`, `equals`, `truncate`, `reserve`, `data`, `size`, `isEmpty`, `clear`, `release`; `listOf(array)`, `range(start, end)` |
+| `Stack<T>`, `Queue<T>`, `Deque<T>` | `push` / `pop` / `peek`; a deque: `pushFront`, `pushBack`, `popFront`, `popBack`, `front`, `back`, `get` (a ring buffer) |
+| `Map<K, V>`, `Set<T>` | hash tables for keys that are numbers, bools, characters, enums or pointers: `set`, `get` (an `Option`), `getOr`, `entry(key, initial)` (the value's address: `@counts.entry(k, 0) += 1;`), `has`, `remove`, `keyList`, `valueList`, `entries` (pairs); a set: `add`, `has`, `remove`, `items` |
+| `StrMap<V>`, `StrSet` | the same with text keys (compared by their text; the map keeps its own copies) |
+| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `indexOf`, `lastIndexOf`, `indexOfChar`, `lastIndexOfChar`, `countOf`, `concat`, `repeat`, `prefix`, `substring`, `replace`, `split`, `lines`, `words`, `toUpper`, `toLower`, `capitalize`, `trim`, `trimStart`, `trimEnd`, `padLeft`, `padRight`, `reverseStr`, `isBlank`, `equalsIgnoreCase`; `intToStr`, `floatToStr`, `boolToStr`, `charToStr`, `parseInt`, `parseFloat`, `tryParseInt` / `tryParseFloat` (an `Option`); new strings: `free()` them |
+| Characters | `isDigit`, `isLetter`, `isAlphanumeric`, `isWhitespace`, `isUpper`, `isLower`, `toUpperChar`, `toLowerChar` |
+| `StringBuilder` | `append`, `appendLine`, `appendInt`, `appendFloat`, `appendBool`, `appendChar`, `appendRepeated`, `length`, `isEmpty`, `toStr`, `toOwned`, `clear`, `release` |
+| `StrList` | a list of strings it owns: `push`, `pushCopy`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `join`, `sort`, `reverse`, `clear`, `release` |
+| `I64List` | a growable list of integers (`List<i64>` does the same) |
+| Input | `readLine(): Line` (`enum Line { Text(str), End }`), `readInt()`, `prompt(message)` |
+| Files | `readFile` (an `Option<str>`), `readLines`, `writeFile`, `appendFile`, `fileExists`, `deleteFile` |
+| Random, time | `randomInt(low, high)`, `randomFloat()`, `randomBool()`, `seedRandom()`, `seedRandomWith(seed)`, `now()`, `millis()`, `Stopwatch` |
+| Arrays | `arraySum`, `arrayMin`, `arrayMax`, `arrayIndexOf`, `arrayContains`, `reverseArray`, `fillArray`, `sortArray`, `isSortedArray`, `binarySearchArray` (any element type); `sumI32`, `sumI64`, `sortI32`, `sortI64` |
 | C types | `class File { }`, C's `FILE`, used as `(File)` |
 
 ```frc
-let words = split("one two three", " ");
-println(words.join(", "));          // one, two, three
-let total: I64List;
-total.push(3);
-total.push(4);
-printlnInt(total.sum());            // 7
-match readLine() { ... }
+let counts: StrMap<i64>;
+let ws = words("the cat and the dog");
+let i: i64 = 0;
+while i < ws.size() => { @counts.entry(ws.get(i), 0) += 1; i += 1; }
+printlnInt(counts.getOr("the", 0));        // 2
+
+let scores = listOf(values);               // values: an array
+scores.sort();
+match tryParseInt("42") {
+    Some => ...
+    None => ...
+}
 ```
+
+- **Containers own memory:** call `release()` when done. They have no
+  `destroy()`, so they can be copied (the copy shares the memory), kept in
+  fields, arrays and globals, and returned.
+- **Methods are checked per type when used**: `List<T>.sort()` needs `<` on
+  `T`, `indexOf` needs `==`, `sum` needs `+`.
+- **`Map` keys are hashed by their bytes:** use `StrMap` / `StrSet` for
+  text; a `str` key in a `Map` is found by its address, not its text.
 
 - A program contains only the library code it uses: library functions it
   never reaches, C functions nothing calls and their strings are left out.
@@ -962,7 +991,9 @@ match readLine() { ... }
   "Function 'println' is already defined" with a note pointing at the
   library. Build without `--std` to use your own.
 - The library is found at `--std-path <dir>`, else `$FRACTAL_STD_PATH`, else
-  the `std/` folder of the source tree the compiler was built from.
+  the `std/` folder of the source tree the compiler was built from. It's
+  `c.frc` and `std.frc` (both required), then every other `.frc` file in the
+  folder. `Fractal --std-files` prints them, one per line (for editors).
 - Library files can only contain definitions (no top-level code).
 
 Two language features exist mostly for the library:

@@ -171,6 +171,7 @@ std::vector<std::filesystem::path> standardLibraryFiles(const BuildOptions &opti
         else dir = FRACTAL_STD_DIR;
 #endif
     }
+    // c.frc and std.frc, then the library's other files, by name.
     std::vector<std::filesystem::path> files{dir / "c.frc", dir / "std.frc"};
     for (const auto &file : files)
         if (!std::filesystem::exists(file)) {
@@ -178,6 +179,16 @@ std::vector<std::filesystem::path> standardLibraryFiles(const BuildOptions &opti
                   + " is missing (set FRACTAL_STD_PATH to its folder)";
             return {};
         }
+    std::vector<std::filesystem::path> others;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const auto &path = entry.path();
+        if (entry.is_regular_file() && path.extension() == ".frc" && path.filename() != "c.frc"
+            && path.filename() != "std.frc")
+            others.push_back(path);
+    }
+    std::sort(others.begin(), others.end());
+    files.insert(files.end(), others.begin(), others.end());
     return files;
 }
 

@@ -63,6 +63,7 @@ void printUsage() {
         << "  --std / --no-std                  Compile with / without the standard library\n"
         << "                                    (default: the project's \"Std\"; off for -f)\n"
         << "  --std-path <dir>                  Where the standard library is\n"
+        << "  --std-files                       Print the standard library's files, one per line\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
         << "  -f <file>                         Compile a single .frc file\n"
@@ -108,6 +109,18 @@ int main(int argc, char **argv) {
                       << "'. Use 'text' or 'json'.\n";
             return EXIT_FAILURE;
         }
+    }
+
+    // For editors: where the standard library's files are, one per line.
+    if (input.cmdOptionExists("--std-files")) {
+        std::string error;
+        auto files = Fractal::standardLibraryFiles(options, error);
+        if (files.empty()) {
+            std::cerr << error << "\n";
+            return EXIT_FAILURE;
+        }
+        for (const auto &file : files) std::cout << std::filesystem::absolute(file).string() << "\n";
+        return EXIT_SUCCESS;
     }
 
     const std::string projectName = input.getCmdOption("create");

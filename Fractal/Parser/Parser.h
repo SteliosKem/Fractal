@@ -127,6 +127,7 @@ namespace Fractal {
 		Token m_genericName{};
 		GenericDefinition::Kind m_genericKind{ GenericDefinition::Kind::Class };
 		bool m_instantiating{ false };
+		bool m_halfGreater{ false }; // the first `>` of the current `>>` closed a type list
 		bool m_renameNext{ false };
 		std::string m_instanceName{};
 		std::unordered_map<std::string, TypePtr> m_substitution{};

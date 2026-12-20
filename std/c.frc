@@ -110,5 +110,6 @@ fn strtod(text: str, end: (null)): f64;
 
 // -- time.h ------------------------------------------------------------------
 fn time(result: (null)): i64;
+fn timespec_get(spec: (TimeSpec), base: i32): i32;
 
 <!external>

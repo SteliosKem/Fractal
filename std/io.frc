@@ -1,0 +1,150 @@
+/* Input and output: reading lines, standard error, and files. */
+
+<define>
+
+// -- Reading input --------------------------------------------------------------
+
+// A line read from the input: its text (a new string, without the newline:
+// free() it), or End when there is no more input.
+enum Line {
+    Text(str),
+    End
+}
+
+let standardInput: (File) = &null;
+
+fn readLine(): Line {
+    if standardInput == &null => standardInput = fdopen(0, "r");
+    let size: i64 = 128;
+    let buffer: str = malloc(size);
+    if fgets(buffer, i32(size), standardInput) == &null => {
+        free(buffer);
+        return Line.End;
+    }
+    loop {
+        let newline: (null) = strchr(buffer, 10);
+        if newline != &null => {
+            memset(newline, 0, 1);
+            return Line.Text(buffer);
+        }
+        let used = strlen(buffer);
+        if used < size - 1 => return Line.Text(buffer); // the input ended
+        size *= 2;
+        buffer = realloc(buffer, size);
+        let rest: (null) = buffer;
+        if fgets(rest + used, i32(size - used), standardInput) == &null => return Line.Text(buffer);
+    }
+}
+
+// The next line as an integer, or None (at the end of the input, or when
+// the line isn't one number).
+fn readInt(): Option<i64> {
+    let line = readLine();
+    match line {
+        End => return Option::<i64>.None;
+        Text => {
+            let text = line.extract(Text);
+            let value = tryParseInt(text);
+            free(text);
+            return value;
+        }
+    }
+}
+
+// Prints `message`, then reads a line (None at the end of the input).
+fn prompt(message: str): Option<str> {
+    print(message);
+    fflush(&null);
+    let line = readLine();
+    match line {
+        Text => return Option.Some(line.extract(Text));
+        End => return Option::<str>.None;
+    }
+}
+
+// -- Standard error ---------------------------------------------------------------
+
+let standardError: (File) = &null;
+
+// Standard error, for fprintf(standardErrorFile(), ...).
+fn standardErrorFile(): (File) {
+    if standardError == &null => standardError = fdopen(2, "w");
+    return standardError;
+}
+
+fn eprint(text: str) {
+    fputs(text, standardErrorFile());
+    fflush(standardError);
+}
+
+fn eprintln(text: str) {
+    fprintf(standardErrorFile(), "%s\n", text);
+    fflush(standardError);
+}
+
+// -- Files --------------------------------------------------------------------------
+
+fn fileExists(path: str): bool {
+    let file = fopen(path, "rb");
+    if file == &null => return false;
+    fclose(file);
+    return true;
+}
+
+// The whole file as a new string (free() it), or None if it can't be read.
+fn readFile(path: str): Option<str> {
+    let file = fopen(path, "rb");
+    if file == &null => return Option::<str>.None;
+    let size: i64 = 4096;
+    let used: i64 = 0;
+    let text: str = malloc(size);
+    loop {
+        let rest: (u8) = text;
+        let got = fread(rest + used, 1, size - used - 1, file);
+        used += got;
+        if used < size - 1 => break;
+        size *= 2;
+        text = realloc(text, size);
+    }
+    text[used] = 0;
+    fclose(file);
+    return Option.Some(text);
+}
+
+// The file's lines (see lines()), or None if it can't be read.
+fn readLines(path: str): Option<StrList> {
+    let read = readFile(path);
+    match read {
+        None => return Option::<StrList>.None;
+        Some => {
+            let text = read.extract(Some);
+            let result = lines(text);
+            free(text);
+            return Option.Some(result);
+        }
+    }
+}
+
+// Writes `text` to the file, replacing what was in it; false on failure.
+fn writeFile(path: str, text: str): bool {
+    return writeWithMode(path, text, "wb");
+}
+
+// Adds `text` at the end of the file (making it if needed); false on failure.
+fn appendFile(path: str, text: str): bool {
+    return writeWithMode(path, text, "ab");
+}
+
+fn deleteFile(path: str): bool {
+    return remove(path) == 0;
+}
+
+fn writeWithMode(path: str, text: str, mode: str): bool {
+    let file = fopen(path, mode);
+    if file == &null => return false;
+    let n = strlen(text);
+    let written = fwrite(text, 1, n, file);
+    return fclose(file) == 0 and written == n;
+}
+
+<!define>

@@ -822,9 +822,16 @@ std::vector<TypePtr> Parser::typeArguments() {
         if (match(COMMA)) { advance(); continue; }
         break;
     }
-    if (match(GREATER_GREATER)) { // `List<List<i64>>`: this `>` closes ours
-        m_currentToken->type = GREATER;
-        m_currentToken->value = ">";
+    // `List<List<i64>>`: the inner list takes the first half of the `>>` and
+    // the outer one the second. The token itself isn't changed: a template's
+    // tokens are parsed again for each instance.
+    if (match(GREATER_GREATER)) {
+        if (m_halfGreater) {
+            m_halfGreater = false;
+            advance();
+        } else {
+            m_halfGreater = true;
+        }
         return arguments;
     }
     consume(GREATER, "Expected '>' after the type arguments");

@@ -141,6 +141,214 @@ return 0;
                     "line: first\nline: " + longLine + "\nline: last\n3 lines\n");
 }
 
+TEST_CASE("std: generic containers, strings, math, arrays and files") {
+    if (!tools()) return;
+    const char *source = R"FRC(<define>
+class Point { public x: i64 = 0; public y: i64 = 0; }
+enum Color { Red, Green, Blue }
+fn half(n: i64): Result<i64, str> {
+    if n % 2 != 0 => return Result.Err("odd");
+    return Result.Ok(n / 2);
+}
+<!define>
+// Option / Result
+let some = Option.Some(i64(5));
+let none = Option::<i64>.None;
+printf("opt %d %d %lld %lld %lld\n", isSome(some), isNone(none), unwrap(some), unwrapOr(none, 9), expect(some, "x"));
+let h = half(10);
+let bad = half(3);
+printf("res %d %d %lld %s %lld %lld\n", isOk(h), isErr(bad), unwrapOk(h), unwrapErr(bad), okOr(bad, -1), unwrapOr(okValue(h), 0));
+// Pair / Triple
+let p = Pair("age", 41);
+let q = p.swapped();
+let t = Triple(1, 2.5, 'z');
+printf("pair %s %d %d %s %d %g %c\n", p.first, p.second, q.first, q.second, t.first, t.second, t.third);
+// List
+let la = [5, 3, 8, 1, 9, 2];
+let l = listOf(la);
+l.sort();
+printf("list %lld %d %d %d %d %lld %d\n", l.size(), l.first(), l.last(), l.smallest(), l.largest(), l.binarySearch(8), l.isSorted());
+l.insert(0, 100);
+l.insert(l.size(), 200);
+printf("ins %d %d %d %d\n", l.get(0), l.get(7), l.removeAt(0), l.size());
+printf("rm %d %d %lld %lld\n", l.remove(8), l.remove(77), l.indexOf(9), l.countOf(3));
+let s = l.slice(1, 3);
+printf("slice %lld %d %d %d\n", s.size(), s.get(0), s.get(1), s.equals(l.slice(1, 3)));
+let da = [1, 1, 2, 2, 2, 3, 1];
+let d = listOf(da);
+d.dedup();
+printf("dedup %lld %d %d %d %d\n", d.size(), d.get(0), d.get(1), d.get(2), d.get(3));
+let r = range(0, 5);
+r.extend(range(10, 12));
+printf("range %lld %lld %lld\n", r.size(), r.sum(), r.last());
+let pts: List<Point>;
+pts.push(Point { x: 1, y: 2 });
+pts.at(0)->x = 7;
+printf("pts %lld %lld\n", pts.get(0).x, pts.indexOf(Point { x: 7, y: 2 }));
+let big: List<i64>;
+let i: i64 = 0;
+while i < 1000 => { big.push((i * 7919) % 1000); i += 1; }
+big.sort();
+printf("big %d %lld %lld\n", big.isSorted(), big.get(0), big.get(999));
+big.shuffle();
+big.release();
+// Stack / Queue / Deque
+let st: Stack<str>;
+st.push("a"); st.push("b");
+printf("stack %s %s %lld\n", st.peek(), st.pop(), st.size());
+let qu: Queue<i64>;
+i = 0;
+while i < 20 => { qu.push(i); i += 1; }
+let firsts = qu.pop() + qu.pop();
+printf("queue %lld %lld %lld\n", firsts, qu.peek(), qu.size());
+let dq: Deque<i32>;
+dq.pushBack(2); dq.pushFront(1); dq.pushBack(3); dq.pushFront(0);
+printf("deque %d %d %d %d %lld\n", dq.front(), dq.back(), dq.get(2), dq.popBack(), dq.size());
+// Map / Set
+let m: Map<i64, f64>;
+i = 0;
+while i < 100 => { m.set(i, f64(i) / 2.0); i += 1; }
+printf("map %lld %g %g %d %d\n", m.size(), unwrap(m.get(42)), m.getOr(500, -1.0), m.has(99), m.has(100));
+m.remove(42);
+@m.entry(1, 0.0) += 10.0;
+printf("map2 %lld %d %g %lld %lld\n", m.size(), m.has(42), m.getOr(1, 0.0), m.keyList().size(), m.entries().size());
+let colors: Map<Color, i32>;
+colors.set(Color.Green, 2);
+printf("enum keys %d %d\n", colors.getOr(Color.Green, 0), colors.getOr(Color.Red, -1));
+let seen: Set<i64>;
+printf("set %d %d %d %lld\n", seen.add(3), seen.add(3), seen.has(3), seen.size());
+// StrMap / StrSet
+let counts: StrMap<i64>;
+let text = "the cat and the dog and the bird";
+let ws = words(text);
+i = 0;
+while i < ws.size() => { @counts.entry(ws.get(i), 0) += 1; i += 1; }
+printf("strmap %lld %lld %lld %lld\n", counts.size(), counts.getOr("the", 0), counts.getOr("and", 0), counts.getOr("zebra", 0));
+let keys = counts.keyList();
+printf("keys %lld\n", keys.size());
+counts.release();
+let names: StrSet;
+let buf: [u8, 8] = [97, 98, 0, 0, 0, 0, 0, 0];
+names.add(buf);
+buf[0] = 120;
+printf("strset %d %d %lld\n", names.has("ab"), names.add("ab"), names.size());
+// Strings
+printf("str %lld %lld %lld [%s] [%s]\n", indexOf("hello", "ll"), lastIndexOf("abcabc", "bc"), countOf("aaaa", "aa"), substring("hello", 1, 3), replace("a-b-c", "-", "+"));
+printf("str2 [%s] [%s] [%s] [%s] [%s]\n", reverseStr("abc"), padLeft("7", 3, '0'), padRight("ab", 4, '.'), trimStart("  x "), trimEnd("  x "));
+printf("str3 %d %d %d [%s] [%s] [%s] [%s]\n", isBlank(" \t"), isBlank(" a"), equalsIgnoreCase("HeLLo", "hello"), capitalize("word"), floatToStr(1.5), boolToStr(true), charToStr('q'));
+printf("parse %lld %d %g %d\n", unwrap(tryParseInt(" 42 ")), isNone(tryParseInt("4x")), unwrap(tryParseFloat("2.5")), isNone(tryParseFloat("")));
+let ls = lines("one\r\ntwo\nthree\n");
+printf("lines %lld [%s] [%s]\n", ls.size(), ls.get(0), ls.get(2));
+ls.sort();
+printf("sorted [%s]\n", ls.join(","));
+printf("chars %d %d %d %d %c %c\n", isDigit('5'), isLetter('5'), isAlphanumeric('_'), isWhitespace('\t'), toUpperChar('a'), toLowerChar('B'));
+let sb: StringBuilder;
+sb.append("x"); sb.appendInt(-3); sb.appendFloat(0.25); sb.appendBool(false); sb.appendChar('!'); sb.appendRepeated("ab", 2); sb.appendLine("");
+let owned = sb.toOwned();
+sb.release();
+printf("sb %s", owned);
+// Math
+let a: i64 = 1; let b: i64 = 2;
+swap(&a, &b);
+printf("math %lld %lld %d %g %d %d %lld %lld %lld\n", a, b, absolute(-4), absolute(-2.5), between(5, 1, 10), isEven(4), factorial(10), fibonacci(50), digitCount(-12345));
+printf("math2 %.4f %.1f %.2f %d %g\n", pi(), toDegrees(pi()), lerp(0.0, 10.0, 0.25), approxEqual(0.1 + 0.2, 0.3, 0.000001), roundTo(3.14159, 2));
+seedRandomWith(7);
+let rf = randomFloat();
+let ri = randomInt(-5, 5);
+printf("rand %d %d\n", rf >= 0.0 and rf < 1.0, ri >= -5 and ri <= 5);
+let sw: Stopwatch;
+sw.start();
+printf("time %d %d\n", millis() > 1700000000000, sw.elapsedMillis() >= 0.0);
+// Arrays
+let arr = [4, 9, 1, 7];
+sortArray(arr);
+printf("arr %d %d %d %d %d %d %lld %d\n", arr[0], arr[3], arraySum(arr), arrayMin(arr), arrayMax(arr), isSortedArray(arr), binarySearchArray(arr, 7), arrayContains(arr, 5));
+reverseArray(arr);
+fillArray(arr, 0);
+let fs = [2.5, -1.0, 3.0];
+sortArray(fs);
+printf("farr %g %g\n", fs[0], arraySum(fs));
+// Files and I/O
+let path = "/tmp/fractal_std_probe.txt";
+printf("file %d", writeFile(path, "a\nb\n"));
+printf(" %d", appendFile(path, "c\n"));
+let content = readFile(path);
+printf(" %d [%s]", fileExists(path), unwrap(content));
+printf(" %lld", unwrap(readLines(path)).size());
+printf(" %d %d %d\n", deleteFile(path), fileExists(path), isNone(readFile(path)));
+eprintln("to stderr");
+let n = readInt();
+printf("readInt %lld %d\n", unwrap(n), isNone(readInt()));
+return 0;
+)FRC";
+    auto build = buildWithStd("modules", source);
+    REQUIRE(build.ok);
+    std::string output;
+    CHECK_EQ(run(build.binary, "12\nzz\n", output), 0);
+    const char *expected = R"OUT(opt 1 1 5 9 5
+res 1 1 5 odd -1 5
+pair age 41 41 age 1 2.5 z
+list 6 1 9 1 9 4 1
+ins 100 200 100 7
+rm 1 0 4 1
+slice 2 2 3 1
+dedup 4 1 2 3 1
+range 7 31 11
+pts 7 0
+big 1 0 999
+stack b b 1
+queue 1 2 18
+deque 0 3 2 3 3
+map 100 21 -1 1 0
+map2 99 0 10.5 99 99
+enum keys 2 -1
+set 1 0 1 1
+strmap 5 3 2 0
+keys 5
+strset 1 0 1
+str 2 4 2 [el] [a+b+c]
+str2 [cba] [007] [ab..] [x ] [  x]
+str3 1 0 1 [Word] [1.5] [true] [q]
+parse 42 1 2.5 1
+lines 3 [one] [three]
+sorted [one,three,two]
+chars 1 0 0 1 A b
+sb x-30.25false!abab
+math 2 1 4 2.5 1 1 3628800 12586269025 5
+math2 3.1416 180.0 2.50 1 3.14
+rand 1 1
+time 1 1
+arr 1 9 21 1 9 1 2 0
+farr -1 4.5
+file 1 1 1 [a
+b
+c
+] 3 1 0 1
+readInt 12 1
+)OUT";
+    CHECK(output == expected);
+}
+
+TEST_CASE("std: nested type lists inside generic definitions") {
+    auto build = buildWithStd("nested", R"(
+<define>
+class Grid<T> {
+    public rows: List<List<T>>;
+    public deep(): List<List<List<T>>> { let l: List<List<List<T>>>; return l; }
+}
+<!define>
+let g: Grid<i64>;
+let row: List<i64>;
+row.push(4);
+g.rows.push(row);
+let d = g.deep();
+return i32(g.rows.get(0).get(0) + d.size());
+)");
+    REQUIRE(build.ok);
+    std::string output;
+    if (tools()) CHECK_EQ(run(build.binary, "", output), 4);
+}
+
 TEST_CASE("std: panic and assert stop the program with exit code 1") {
     if (!tools()) return;
     auto build = buildWithStd("panic", "assert(1 + 1 == 2, \"fine\");\nassert(false, \"boom\");\nreturn 0;\n");

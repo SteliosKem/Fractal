@@ -1,0 +1,182 @@
+/* Arrays of any length ([T] parameters): sums, sorting and searching. */
+
+<define>
+
+// -- Arrays -------------------------------------------------------------------------
+
+fn sumI32(values: [i32]): i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total;
+}
+
+fn sumI64(values: [i64]): i64 {
+    let total: i64 = 0;
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total;
+}
+
+// Sorts smallest first (insertion sort: fine for small arrays).
+fn sortI32(values: [i32]) {
+    let i: i64 = 1;
+    while i < values.size => {
+        let value = values[i];
+        let j = i - 1;
+        while j >= 0 and values[j] > value => {
+            values[j + 1] = values[j];
+            j -= 1;
+        }
+        values[j + 1] = value;
+        i += 1;
+    }
+}
+
+fn sortI64(values: [i64]) {
+    let i: i64 = 1;
+    while i < values.size => {
+        let value = values[i];
+        let j = i - 1;
+        while j >= 0 and values[j] > value => {
+            values[j + 1] = values[j];
+            j -= 1;
+        }
+        values[j + 1] = value;
+        i += 1;
+    }
+}
+
+// -- Any element type ---------------------------------------------------------------
+// sortArray, isSortedArray, binarySearchArray, arrayMin and arrayMax need `<`
+// on T; arrayIndexOf and arrayContains need `==`; arraySum needs `+`.
+
+fn arraySum<T>(values: [T]): T {
+    let total = T(0);
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total;
+}
+
+// The smallest value (panics on an empty array).
+fn arrayMin<T>(values: [T]): T {
+    if values.size == 0 => panic("arrayMin() of an empty array");
+    let best = values[0];
+    let i: i64 = 1;
+    while i < values.size => {
+        if values[i] < best => best = values[i];
+        i += 1;
+    }
+    return best;
+}
+
+// The largest value (panics on an empty array).
+fn arrayMax<T>(values: [T]): T {
+    if values.size == 0 => panic("arrayMax() of an empty array");
+    let best = values[0];
+    let i: i64 = 1;
+    while i < values.size => {
+        if best < values[i] => best = values[i];
+        i += 1;
+    }
+    return best;
+}
+
+// The first index holding `value`, or -1.
+fn arrayIndexOf<T>(values: [T], value: T): i64 {
+    let i: i64 = 0;
+    while i < values.size => {
+        if values[i] == value => return i;
+        i += 1;
+    }
+    return -1;
+}
+
+fn arrayContains<T>(values: [T], value: T): bool {
+    return arrayIndexOf(values, value) >= 0;
+}
+
+fn reverseArray<T>(values: [T]) {
+    let i: i64 = 0;
+    let j = values.size - 1;
+    while i < j => {
+        let kept = values[i];
+        values[i] = values[j];
+        values[j] = kept;
+        i += 1;
+        j -= 1;
+    }
+}
+
+// Every element set to `value`.
+fn fillArray<T>(values: [T], value: T) {
+    let i: i64 = 0;
+    while i < values.size => {
+        values[i] = value;
+        i += 1;
+    }
+}
+
+// Smallest first (quicksort).
+fn sortArray<T>(values: [T]) {
+    sortArrayRange(values, 0, values.size - 1);
+}
+
+fn sortArrayRange<T>(values: [T], low: i64, high: i64) {
+    while low < high => {
+        let pivot = values[low + (high - low) / 2];
+        let i = low;
+        let j = high;
+        while i <= j => {
+            while values[i] < pivot => i += 1;
+            while pivot < values[j] => j -= 1;
+            if i <= j => {
+                let kept = values[i];
+                values[i] = values[j];
+                values[j] = kept;
+                i += 1;
+                j -= 1;
+            }
+        }
+        if j - low < high - i => {
+            sortArrayRange(values, low, j);
+            low = i;
+        } else {
+            sortArrayRange(values, i, high);
+            high = j;
+        }
+    }
+}
+
+fn isSortedArray<T>(values: [T]): bool {
+    let i: i64 = 1;
+    while i < values.size => {
+        if values[i] < values[i - 1] => return false;
+        i += 1;
+    }
+    return true;
+}
+
+// In a sorted array: an index holding `value`, or -1.
+fn binarySearchArray<T>(values: [T], value: T): i64 {
+    let low: i64 = 0;
+    let high = values.size - 1;
+    while low <= high => {
+        let middle = low + (high - low) / 2;
+        if values[middle] < value => low = middle + 1;
+        else if value < values[middle] => high = middle - 1;
+        else return middle;
+    }
+    return -1;
+}
+
+<!define>
