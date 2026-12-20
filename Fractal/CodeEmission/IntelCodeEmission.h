@@ -76,5 +76,29 @@ namespace Fractal {
 		bool m_debugLines{ false };
 		std::filesystem::path m_debugRoot{};
 		void writeSourceLine(uint32_t line, const std::string& file);
+
+		// DWARF line information written by the compiler itself (macOS). NASM's
+		// own (`-g -F dwarf`, Mach-O) records every file in the .asm's folder
+		// and, past a few hundred lines, leaves the line table unterminated,
+		// which LLDB rejects; so the line table, a compile unit and its
+		// abbreviations are emitted as `__DWARF` sections. Each row's address
+		// is its offset in .text (`equ $ - $$`), which is its address in the
+		// object file (.text comes first, at 0): LLDB reads a .o's DWARF
+		// addresses as they are, without relocations. An `equ` is an absolute
+		// symbol, so it doesn't become a frame name or split local labels.
+		struct DebugRow {
+			std::string offset;  // the `equ` name
+			std::string file;    // absolute
+			uint32_t line;
+		};
+		struct DebugFunction {
+			std::string symbol;
+			std::string end;     // `equ` of the function's size
+			std::vector<DebugRow> rows;
+		};
+		std::vector<DebugFunction> m_debugFunctions;
+		uint64_t m_debugLabel{ 0 };
+		bool ownDwarf() const;
+		void writeDwarf();
 	};
 }

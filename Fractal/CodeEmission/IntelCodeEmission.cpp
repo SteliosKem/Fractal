@@ -76,6 +76,8 @@ namespace Fractal {
         m_externals = codeGenObjects.externals;
         m_stringMap = codeGenObjects.strings;
         m_output.clear();
+        m_debugFunctions.clear();
+        m_debugLabel = 0;
 
         if (!m_externals->empty()) {
             std::string writeExt = "extern ";
@@ -123,6 +125,7 @@ namespace Fractal {
             }
         }
 
+        if (ownDwarf()) writeDwarf();
         return m_output;
     }
 
@@ -238,6 +241,7 @@ namespace Fractal {
         const std::string sym = mangle(functionDefinition->name);
         writeLine("global " + sym);
         label(sym);
+        if (ownDwarf()) m_debugFunctions.push_back({sym, "", {}});
         if (functionDefinition->line)
             writeSourceLine(functionDefinition->line, functionDefinition->file);
 
@@ -245,6 +249,11 @@ namespace Fractal {
 
         for (const auto& instruction : functionDefinition->instructions)
             emitInstruction(instruction.get());
+        if (ownDwarf()) {
+            // The function's size, where its last line-table row ends.
+            m_debugFunctions.back().end = "__fractal_line_" + std::to_string(++m_debugLabel);
+            writeLine(m_debugFunctions.back().end + " equ $ - $$");
+        }
     }
 
     // `; line N file`, and with debug info `%line N+0 /abs/file` (every
@@ -253,7 +262,143 @@ namespace Fractal {
         writeILine(sourceLineMarker(line, file));
         if (!m_debugLines || file.empty()) return;
         std::filesystem::path path = m_debugRoot.empty() ? std::filesystem::path(file) : m_debugRoot / file;
+        if (ownDwarf()) {
+            if (m_debugFunctions.empty()) return;
+            std::string offset = "__fractal_line_" + std::to_string(++m_debugLabel);
+            writeLine(offset + " equ $ - $$");
+            m_debugFunctions.back().rows.push_back({offset, path.lexically_normal().string(), line});
+            return;
+        }
         writeLine("%line " + std::to_string(line) + "+0 " + path.lexically_normal().string());
+    }
+
+    bool IntelCodeEmission::ownDwarf() const {
+        return m_debugLines && m_platform == Platform::Mac;
+    }
+
+    namespace {
+        std::string uleb(uint64_t value) {
+            std::string out;
+            do {
+                uint8_t byte = value & 0x7f;
+                value >>= 7;
+                if (value) byte |= 0x80;
+                out += (out.empty() ? "" : ", ") + std::to_string(byte);
+            } while (value);
+            return out;
+        }
+        std::string sleb(int64_t value) {
+            std::string out;
+            bool more = true;
+            while (more) {
+                uint8_t byte = value & 0x7f;
+                value >>= 7; // arithmetic shift
+                more = !((value == 0 && !(byte & 0x40)) || (value == -1 && (byte & 0x40)));
+                if (more) byte |= 0x80;
+                out += (out.empty() ? "" : ", ") + std::to_string(byte);
+            }
+            return out;
+        }
+    }
+
+    // The compile unit, its abbreviation and the line table (DWARF 4). One
+    // line-table sequence per function, from its first row to its end.
+    void IntelCodeEmission::writeDwarf() {
+        std::vector<const DebugFunction*> functions;
+        for (const auto& f : m_debugFunctions)
+            if (!f.rows.empty()) functions.push_back(&f);
+        if (functions.empty()) return;
+
+        // Directories and files (1-based indexes).
+        std::vector<std::string> dirs, files;
+        std::vector<size_t> fileDirs;
+        auto fileIndex = [&](const std::string& path) -> size_t {
+            for (size_t i = 0; i < files.size(); i++)
+                if (files[i] == path) return i + 1;
+            std::filesystem::path p(path);
+            std::string dir = p.parent_path().string();
+            size_t d = std::find(dirs.begin(), dirs.end(), dir) - dirs.begin();
+            if (d == dirs.size()) dirs.push_back(dir);
+            files.push_back(path);
+            fileDirs.push_back(d + 1);
+            return files.size();
+        };
+        for (const auto* f : functions)
+            for (const auto& row : f->rows) fileIndex(row.file);
+        auto string = [&](const std::string& s) { return nasmDbLiteral(s + std::string(1, '\0')); };
+
+        writeLine("section __DWARF,__debug_abbrev debug");
+        writeLine("    db 1, 0x11, 0           ; 1: DW_TAG_compile_unit, no children");
+        writeLine("    db 0x25, 0x08           ; DW_AT_producer, string");
+        writeLine("    db 0x13, 0x05           ; DW_AT_language, data2");
+        writeLine("    db 0x03, 0x08           ; DW_AT_name, string");
+        writeLine("    db 0x1b, 0x08           ; DW_AT_comp_dir, string");
+        writeLine("    db 0x10, 0x17           ; DW_AT_stmt_list, sec_offset");
+        writeLine("    db 0x11, 0x01           ; DW_AT_low_pc, addr");
+        writeLine("    db 0x12, 0x01           ; DW_AT_high_pc, addr");
+        writeLine("    db 0, 0, 0");
+
+        const DebugFunction& first = *functions.front();
+        const DebugFunction& last = *functions.back();
+        std::filesystem::path main(files.front());
+        writeLine("section __DWARF,__debug_info debug");
+        writeLine("    dd __fractal_info_end - __fractal_info_start");
+        writeLine("__fractal_info_start:");
+        writeLine("    dw 4                    ; DWARF 4");
+        writeLine("    dd 0                    ; abbreviations at 0");
+        writeLine("    db 8                    ; address size");
+        writeLine("    db 1                    ; DW_TAG_compile_unit");
+        writeLine("    db " + string("Fractal"));
+        writeLine("    dw 0x8001               ; DW_LANG_Mips_Assembler");
+        writeLine("    db " + string(main.filename().string()));
+        writeLine("    db " + string(main.parent_path().string()));
+        writeLine("    dd 0                    ; the line table at 0");
+        writeLine("    dq " + first.rows.front().offset);
+        writeLine("    dq " + last.end);
+        writeLine("__fractal_info_end:");
+
+        writeLine("section __DWARF,__debug_line debug");
+        writeLine("    dd __fractal_line_end - __fractal_line_version");
+        writeLine("__fractal_line_version:");
+        writeLine("    dw 4");
+        writeLine("    dd __fractal_line_program - __fractal_line_header");
+        writeLine("__fractal_line_header:");
+        writeLine("    db 1, 1, 1              ; min_inst_length, max_ops, default_is_stmt");
+        writeLine("    db 0xfb, 14, 13         ; line_base -5, line_range, opcode_base");
+        writeLine("    db 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1");
+        for (const auto& dir : dirs) writeLine("    db " + string(dir));
+        writeLine("    db 0");
+        for (size_t i = 0; i < files.size(); i++)
+            writeLine("    db " + string(std::filesystem::path(files[i]).filename().string()) + ", "
+                      + uleb(fileDirs[i]) + ", 0, 0");
+        writeLine("    db 0");
+        writeLine("__fractal_line_program:");
+        for (const auto* f : functions) {
+            // DW_LNE_set_address
+            writeLine("    db 0, 9, 2");
+            writeLine("    dq " + f->rows.front().offset);
+            size_t file = 1;
+            int64_t line = 1;
+            const DebugRow* previous = nullptr;
+            for (const auto& row : f->rows) {
+                size_t index = fileIndex(row.file);
+                if (index != file) {
+                    writeLine("    db 4, " + uleb(index) + "             ; DW_LNS_set_file");
+                    file = index;
+                }
+                if ((int64_t)row.line != line) {
+                    writeLine("    db 3, " + sleb((int64_t)row.line - line) + "          ; DW_LNS_advance_line");
+                    line = row.line;
+                }
+                if (previous) // DW_LNS_fixed_advance_pc
+                    writeLine("    db 9\n    dw " + row.offset + " - " + previous->offset);
+                writeLine("    db 1                    ; DW_LNS_copy");
+                previous = &row;
+            }
+            writeLine("    db 9\n    dw " + f->end + " - " + previous->offset);
+            writeLine("    db 0, 1, 1              ; DW_LNE_end_sequence");
+        }
+        writeLine("__fractal_line_end:");
     }
 
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {

@@ -68,11 +68,13 @@ fn run(): i32 {
         if !zero.ready => return 102;
         let box = Box::<f64>(2.5);
         if box.value != 2.5 => return 104;
+        let inferred = Box(7);            // Box<i32>, from init()'s argument
+        if inferred.value + 1 != 8 => return 105;
     }
-    let expected: [i32, 18] = [1, 2, -2, 10, -10, 11, -11, 12, -12, 5, 20, 21, -21, -20, 100, -100, -5, -1];
-    if count != 18 => return 103;
+    let expected: [i32, 20] = [1, 2, -2, 10, -10, 11, -11, 12, -12, 5, 20, 21, -21, -20, 100, 100, -100, -100, -5, -1];
+    if count != 20 => return 103;
     let k: i32 = 0;
-    while k < 18 => {
+    while k < 20 => {
         if order[k] != expected[k] => return k + 1;
         k += 1;
     }

@@ -1343,7 +1343,9 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
 
 void SemanticAnalyzer::visit(Call& node) {
     // `P(args)`: a new object of class P (its init() runs). For a generic
-    // class, `Box::<i64>(4)`, or `Box(4)` where a `Box<i64>` is expected.
+    // class, `Box::<i64>(4)`, `Box(4)` where a `Box<i64>` is expected, or
+    // `Box(4)` with the type taken from init()'s arguments.
+    bool argsAnalyzed = false;
     if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
         if (auto g = m_genericTypes.find(node.funcToken.value);
             g != m_genericTypes.end() && !m_enums.count(node.funcToken.value)) {
@@ -1355,6 +1357,11 @@ void SemanticAnalyzer::visit(Call& node) {
                 node.typeArgs.clear();
             } else if (expected.rfind(node.funcToken.value + "<", 0) == 0 && m_userDefinedTypes.count(expected)) {
                 node.funcToken.value = expected;
+            } else if (Definition* instance = inferConstructed(node, *g->second)) {
+                node.funcToken.value = instance->getName(); // from init()'s arguments
+                argsAnalyzed = true;
+            } else if (!m_ok) {
+                return;
             } else {
                 m_errorHandler->reportError({"'" + node.funcToken.value + "' is generic: write "
                                                  + node.funcToken.value + "::<" + parameterList(*g->second) + ">(...)",
@@ -1364,7 +1371,7 @@ void SemanticAnalyzer::visit(Call& node) {
             }
         }
         if (auto cls = m_userDefinedTypes.find(node.funcToken.value); cls != m_userDefinedTypes.end()) {
-            constructObject(node, *cls->second);
+            constructObject(node, *cls->second, argsAnalyzed);
             return;
         }
     }
@@ -1608,7 +1615,50 @@ void SemanticAnalyzer::checkNotTemporary(const Expression* made, const TypePtr& 
 
 // `P(a, b)`: an object of class P with its fields at their initial values,
 // then `P.init(&object, a, b)`. Without init(), only `P()` (no arguments).
-void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls) {
+// `Box(4)` for `class Box<T> { public init(v: T) ... }`: the instance whose
+// type parameters match init()'s arguments (`Box<i32>`). The arguments are
+// analyzed here. Null (m_ok still true) when init() doesn't tell them all.
+Definition* SemanticAnalyzer::inferConstructed(Call& node, GenericDefinition& g) {
+    auto* cls = dynamic_cast<ClassDefinition*>(g.templateDefinition.get());
+    FunctionDefinition* init = nullptr;
+    if (cls)
+        for (auto& [definition, access] : cls->definitions)
+            if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+                method && (method->methodName.empty() ? method->nameToken.value : method->methodName) == "init")
+                init = method;
+    if (!init) return nullptr;
+    for (auto& arg : node.argumentList) {
+        analyze(arg->expression);
+        if (!m_ok) return nullptr;
+    }
+    std::map<std::string, TypePtr> bound;
+    for (size_t i = 0; i < init->parameterList.size() && i < node.argumentList.size(); i++) {
+        if (init->parameterList[i]->nameToken.value == "this") continue;
+        if (!unify(g, init->parameterList[i]->type, node.argumentList[i]->expression->expressionType, bound,
+                   exprPosition(node.argumentList[i]->expression.get()))) {
+            m_ok = false;
+            return nullptr;
+        }
+    }
+    std::vector<TypePtr> arguments;
+    for (const Token& parameter : g.parameters) {
+        auto it = bound.find(parameter.value);
+        if (it == bound.end()) {
+            m_errorHandler->reportError({"Can't tell what '" + parameter.value + "' is from the arguments of '"
+                                             + g.nameToken.value + "(...)'; write " + g.nameToken.value + "::<"
+                                             + parameterList(g) + ">(...) with the types",
+                                         node.funcToken.position});
+            m_ok = false;
+            return nullptr;
+        }
+        arguments.push_back(it->second);
+    }
+    Definition* instance = instantiate(g, arguments, node.funcToken.position);
+    if (!instance) m_ok = false;
+    return instance;
+}
+
+void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool argsAnalyzed) {
     const StructLayout& layout = cls.layout;
     const std::string& name = layout.name;
     if (SymbolIndex* symbols = index()) symbols->refer(node.funcToken.position, symbols->find("c:" + name));
@@ -1641,6 +1691,7 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls) {
         std::vector<TypePtr> params(funcType->parameterTypes.begin() + 1, funcType->parameterTypes.end());
         auto call = std::make_unique<Call>(node.funcToken, std::move(node.argumentList));
         for (auto& arg : call->argumentList) {
+            if (argsAnalyzed) break; // already, to infer the type arguments
             analyze(arg->expression);
             if (!m_ok) return;
         }

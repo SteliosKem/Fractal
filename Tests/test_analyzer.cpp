@@ -1523,5 +1523,10 @@ TEST_CASE("analyzer: init() and destroy() rules") {
     const std::string box = "class B<T> { public v: T; public init(v: T) { this->v = v; } public destroy() { } }\n";
     CHECK(ok(box, "let a = B::<i64>(1); let b: B<f64> = B(2.5); let c: B<i32>;") == false); // c needs an argument
     CHECK(ok(box, "let a = B::<i64>(1); let b: B<f64> = B(2.5);"));
-    CHECK(has(error(box, "let a = B(1);"), "is generic: write B::<T>(...)"));
+    // Or taken from init()'s arguments: B(1) is a B<i32>, B(&n) a B<(i64)>.
+    CHECK(ok(box, "let a = B(1); let n: i64 = 2; let p = B(&n); let x: i32 = a.v; let y: (i64) = p.v;"));
+    CHECK(ok("class Two<A, C> { public a: A; public c: C; public init(a: A, c: C) { this->a = a; this->c = c; } }\n",
+             "let t = Two(1, 2.5); let d: f64 = t.c;"));
+    CHECK(has(error("class E<T> { public x: i32; public init() { } }\n", "let e = E();"),
+              "Can't tell what 'T' is from the arguments of 'E(...)'"));
 }

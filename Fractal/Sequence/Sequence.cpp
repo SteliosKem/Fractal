@@ -287,8 +287,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
           && runCommand("gcc " + quote(objPath) + " -o " + quote(binPath),
                         "Linker (gcc)", errorHandler, options);
     } else {
-        ok = runCommand(std::string("nasm -f macho64 ") + (options.debugInfo ? "-g -F dwarf " : "")
-                            + quote(asmPath) + " -o " + quote(objPath),
+        // -g: the compiler writes the DWARF itself (see IntelCodeEmission::writeDwarf).
+        ok = runCommand("nasm -f macho64 " + quote(asmPath) + " -o " + quote(objPath),
                         "Assembler (nasm)", errorHandler, options)
           && runCommand("arch -x86_64 gcc " + quote(objPath) + " -o " + quote(binPath),
                         "Linker (gcc)", errorHandler, options);

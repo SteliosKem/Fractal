@@ -149,7 +149,8 @@ namespace Fractal {
 
         // Constructors and destructors: `P(args)` runs P's init(); a class
         // with destroy() has it run when its local objects go out of scope.
-        void constructObject(Call& node, ClassDefinition& cls);
+        void constructObject(Call& node, ClassDefinition& cls, bool argsAnalyzed = false);
+        Definition* inferConstructed(Call& node, GenericDefinition& g);
         void useMethod(const std::string& symbol);
         bool hasDestroy(const TypePtr& type) const;
         // Reports `what` holding a class with destroy() by value (fields,

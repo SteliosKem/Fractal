@@ -615,8 +615,10 @@ let g: Counter;              // a class whose init() takes no arguments: runs it
   its fields get their initial values. `let p: Class;` runs an `init()` that
   takes no arguments (one that needs arguments makes it an error). A class
   without `init()` can still be made with `Class()`, or with an object
-  literal. For a generic class: `Box::<i64>(4)`, or `Box(4)` where a
-  `Box<i64>` is expected.
+  literal. For a generic class the type arguments come from `init()`'s
+  arguments (`Box(4)` is a `Box<i32>`, `Pair(1, 2.5)` a `Pair<i32, f64>`),
+  from the expected type (`let b: Box<i64> = Box(4);`), or are written:
+  `Box::<i64>(4)`.
 - **`destroy()`** runs when a local object goes out of scope: at the end of
   its block, and on `return`, `break` and `continue` out of it, newest
   first. `return p;` of a local moves it to the caller (it isn't destroyed

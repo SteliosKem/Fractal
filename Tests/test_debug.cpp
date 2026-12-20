@@ -78,16 +78,39 @@ bool toolsAvailable() {
 
 } // namespace
 
-TEST_CASE("debug: -g writes %line directives with the absolute source path") {
+TEST_CASE("debug: -g writes a DWARF line table with the absolute source path") {
     if (!toolsAvailable()) return;
     Built b = build(true);
     REQUIRE(b.ok);
+    std::string dir = fs::absolute(b.dir).lexically_normal().string();
+    CHECK(b.assembly.find("; line 6 prog.frc") != std::string::npos); // the markers stay
+#if defined(__APPLE__)
+    // The compiler's own DWARF (NASM's Mach-O line tables are broken):
+    // rows are .text offsets, files are in their real folder.
+    CHECK(b.assembly.find("__fractal_line_1 equ $ - $$") != std::string::npos);
+    CHECK(b.assembly.find("section __DWARF,__debug_line debug") != std::string::npos);
+    CHECK(b.assembly.find("section __DWARF,__debug_info debug") != std::string::npos);
+    CHECK(b.assembly.find("%line") == std::string::npos);
+    CHECK(b.assembly.find("db `" + dir) != std::string::npos || b.assembly.find("\"" + dir) != std::string::npos);
+    // The line table has a terminated sequence per function, and line 6 in prog.frc.
+    if (std::system("which dwarfdump > /dev/null 2>&1") == 0) {
+        std::string dump = (b.dir / "lines.txt").string();
+        std::system(("dwarfdump --debug-line \"" + (b.dir / "out" / "prog.o").string() + "\" > \"" + dump
+                     + "\" 2>&1").c_str());
+        std::string lines = Fractal::readFile(dump);
+        CHECK(lines.find("not terminated") == std::string::npos);
+        CHECK(lines.find("end_sequence") != std::string::npos);
+        CHECK(lines.find("name: \"prog.frc\"") != std::string::npos);
+        CHECK(lines.find("dir_index: 1") != std::string::npos);
+    }
+#else
     std::string path = fs::absolute(b.dir / "prog.frc").lexically_normal().string();
     CHECK(b.assembly.find("%line 6+0 " + path + "\n") != std::string::npos);
-    CHECK(b.assembly.find("; line 6 prog.frc") != std::string::npos); // the markers stay
+#endif
     Built plain = build(false);
     REQUIRE(plain.ok);
     CHECK(plain.assembly.find("%line") == std::string::npos);
+    CHECK(plain.assembly.find("__DWARF") == std::string::npos);
     CHECK(!fs::exists(plain.dir / "out" / "prog.debug.json"));
 }
 

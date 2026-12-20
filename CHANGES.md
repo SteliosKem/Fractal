@@ -2232,3 +2232,52 @@ For debuggers (Fractal Editor drives LLDB with it):
   return, a returned local, a no-argument init, `Class()`, a generic class;
   with and without register allocation) and the analyzer's rules (19 checks,
   generic forms included).
+
+---
+
+# Generic constructors infer their types from `init()`
+
+`Box(4)` for `class Box<T> { public init(v: T) ... }` is a `Box<i32>`:
+the template's `init` parameters are matched against the arguments' types
+(the same `unify` generic function calls use), so `Pair(1, 2.5)` is a
+`Pair<i32, f64>` and `Holder(&n)` a `Holder<(i64)>`. An expected type
+(`let b: Box<i64> = Box(4);`) still wins, and `Box::<i64>(4)` still works.
+When `init()` doesn't mention a type parameter: "Can't tell what 'T' is
+from the arguments of 'E(...)'; write E::<T>(...) with the types".
+`inferConstructed` analyzes the arguments once (`constructObject` doesn't
+analyze them again).
+
+**Tests:** the analyzer's constructor rules (inferred one- and
+two-parameter instances, a pointer argument, the error) and
+`Tests/programs/constructors.frc` (an inferred `Box(7)`).
+
+---
+
+# `-g` on macOS: the compiler writes the DWARF line table
+
+NASM's own line information for Mach-O (`nasm -g -F dwarf`) is wrong in two
+ways that broke debugging: every source file is recorded in the folder of
+the .asm file (whatever folder it's in), and once the line program passes
+roughly 940 bytes (a few hundred source lines) its last sequence is never
+terminated, so LLDB ignores the whole table and no breakpoint resolves.
+
+With `-g` on macOS NASM now runs without `-g`, and the emitter writes the
+DWARF itself (`IntelCodeEmission::writeDwarf`):
+
+- each line marker defines `__fractal_line_N equ $ - $$` (its offset in
+  .text, which is its address in the object file; LLDB reads a .o's DWARF
+  addresses as stored, without relocations), as does each function's end;
+- `__debug_line` (DWARF 4): the source folders and files with their real
+  directory indexes, and one terminated sequence per function
+  (`DW_LNE_set_address`, `DW_LNS_set_file`, `DW_LNS_advance_line`,
+  `DW_LNS_fixed_advance_pc` with the difference of two offsets, `DW_LNS_copy`,
+  `DW_LNE_end_sequence`);
+- `__debug_info` with one compile unit (name, folder, line table, address
+  range) and its `__debug_abbrev`.
+
+`equ` names are absolute symbols, so they neither become frame names nor
+split NASM's local labels. Windows keeps NASM's `-g -F cv8` with `%line`.
+
+**Tests:** `Tests/test_debug.cpp` checks the sections, the offsets, no
+`%line`, and (with `dwarfdump`) a terminated line table naming `prog.frc`
+in its folder.
