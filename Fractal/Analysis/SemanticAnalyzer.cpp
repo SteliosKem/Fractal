@@ -1290,6 +1290,22 @@ void SemanticAnalyzer::visit(Identifier& node) {
 // `hidden` leading arguments (a method's `this`) were added by the compiler:
 // they are left out of counts and argument numbers, and `name` is what the
 // messages call the callee (its source name).
+// A call's argument. An array literal is allowed here (`sum([1, 2, 3])`):
+// its type is inferred now and fitted to the parameter in
+// compareArgsToParams; the caller builds it in a temporary for each call.
+void SemanticAnalyzer::analyzeArgument(ExpressionPtr& argument) {
+    if (!dynamic_cast<ArrayList*>(argument.get())) {
+        analyze(argument);
+        return;
+    }
+    bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
+    m_allowArrayLiteral = true;
+    m_arrayLiteralHasTarget = false;
+    analyze(argument);
+    m_allowArrayLiteral = saved;
+    m_arrayLiteralHasTarget = savedTarget;
+}
+
 bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList,
                                             Call& call, size_t hidden, const std::string& name) {
     ArgumentList& argList = call.argumentList;
@@ -1332,6 +1348,17 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
     for (size_t i = 0; i < paramList.size(); i++) { // the declared parameters
         // Report at the offending argument, before tryCast wraps it.
         Position argPos = exprPosition(argList[i]->expression.get());
+        // An array literal takes the parameter's element type: `[1, 2]` for
+        // an [i64] or (i64) parameter is an array of i64.
+        if (auto* literal = dynamic_cast<ArrayList*>(argList[i]->expression.get())) {
+            TypePtr target;
+            if (isArrayType(paramList[i])) target = paramList[i];
+            else if (isPointerType(paramList[i]))
+                target = std::make_shared<ArrayType>(
+                    std::static_pointer_cast<const PointerType>(paramList[i])->pointingType, 0);
+            const std::string what = "argument " + std::to_string(i + 1 - hidden) + " of " + callee;
+            if (target && !checkArrayLiteral(*literal, target, what)) return false;
+        }
         if (!tryCast(&argList[i]->expression, paramList[i])) {
             m_errorHandler->reportError(
                 {"Argument " + std::to_string(i + 1 - hidden) + " of '" + callee
@@ -1452,7 +1479,7 @@ void SemanticAnalyzer::visit(Call& node) {
     typeAt(node.funcToken.position, node.expressionType);
 
     for (auto& arg : node.argumentList) {
-        analyze(arg->expression);
+        analyzeArgument(arg->expression);
         if (!m_ok) return;
     }
 
@@ -1631,7 +1658,7 @@ Definition* SemanticAnalyzer::inferConstructed(Call& node, GenericDefinition& g)
                 init = method;
     if (!init) return nullptr;
     for (auto& arg : node.argumentList) {
-        analyze(arg->expression);
+        analyzeArgument(arg->expression);
         if (!m_ok) return nullptr;
     }
     std::map<std::string, TypePtr> bound;
@@ -1695,7 +1722,7 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool ar
         auto call = std::make_unique<Call>(node.funcToken, std::move(node.argumentList));
         for (auto& arg : call->argumentList) {
             if (argsAnalyzed) break; // already, to infer the type arguments
-            analyze(arg->expression);
+            analyzeArgument(arg->expression);
             if (!m_ok) return;
         }
         if (!compareArgsToParams(params, *call, 0, name)) {
@@ -1754,7 +1781,7 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     typeAt(call->funcToken.position, funcType->returnType);
 
     for (auto& arg : call->argumentList) {
-        analyze(arg->expression);
+        analyzeArgument(arg->expression);
         if (!m_ok) return;
     }
 
@@ -3210,7 +3237,7 @@ void SemanticAnalyzer::callGeneric(Call& node, GenericDefinition& g) {
     if (arguments.empty()) {
         // Infer the type arguments from the arguments' types.
         for (auto& arg : node.argumentList) {
-            analyze(arg->expression);
+            analyzeArgument(arg->expression);
             if (!m_ok) return;
         }
         analyzed = true;

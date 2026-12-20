@@ -1056,6 +1056,9 @@ void IRBuilder::visit(CastExpression& node) {
 // -- Memory -------------------------------------------------------------------
 
 Value IRBuilder::address(Expression* lvalue) {
+    // `f([1, 2, 3])`: the literal, built in a fresh stack object (per call).
+    if (dynamic_cast<ArrayList*>(lvalue)) return placeAddress(placeOf(lvalue));
+
     // `@p`: the address is the pointer's value.
     if (auto* deref = dynamic_cast<DereferenceExpression*>(lvalue))
         return generate(deref->expr.get());

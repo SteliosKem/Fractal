@@ -114,6 +114,7 @@ namespace Fractal {
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);
         int32_t findNameLocal(const Token& nameToken);
+        void analyzeArgument(ExpressionPtr& argument);
         bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);

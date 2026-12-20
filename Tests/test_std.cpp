@@ -329,6 +329,49 @@ readInt 12 1
     CHECK(output == expected);
 }
 
+TEST_CASE("std: array literals as arguments, built fresh for each call") {
+    if (!tools()) return;
+    auto build = buildWithStd("literal_args", R"FRC(<define>
+fn sum(a: [i64]): i64 { let t: i64 = 0; let i: i64 = 0; while i < a.size => { t += a[i]; i += 1; } return t; }
+fn three(a: [i32, 3]): i32 { return a[0] + a[1] + a[2]; }
+fn first(p: (i64)): i64 { return p[0]; }
+fn bump(a: [i32]): i32 { a[0] += 10; return a[0]; }
+class Acc { public total: i64 = 0; public addAll(v: [i64]) { total += sum(v); } }
+fn grid(g: [[i32, 2]]): i32 { return g[1][0]; }
+<!define>
+let x: i64 = 5;
+printf("%lld %d %lld\n", sum([1, 2, x * 10]), three([1, 2, 3]), first([7, 8]));
+let k: i64 = 0;
+let r: i32 = 0;
+while k < 3 => { r = bump([1, 2]); k += 1; }
+printf("%d\n", r);
+let a: Acc;
+a.addAll([4, 5]);
+let l = listOf([3.5, 1.5]);
+l.sort();
+sortArray([3, 1, 2]);
+printf("%lld %g %lld %d %d\n", a.total, l.first(), arraySum([1, 2, 3]), grid([[1, 2], [3, 4]]), arrayContains([5, 6], 6));
+printf("%d\n", arrayMax([4, 9, 2]));
+return 0;
+)FRC");
+    REQUIRE(build.ok);
+    std::string output;
+    CHECK_EQ(run(build.binary, "", output), 0);
+    CHECK(output == "53 6 7\n11\n9 1.5 6 3 1\n9\n");
+}
+
+TEST_CASE("std: array literal arguments are checked against the parameter") {
+    const std::string defs = "<define>\nfn sum(a: [i64]): i64 { return 0; }\nfn three(a: [i32, 3]): i32 { return 0; }\n<!define>\n";
+    CHECK(firstMessage(buildWithStd("literal_bad_type", defs + "sum([\"a\"]);\nreturn 0;\n").doc)
+          == "Cannot store a value of type 'str' in 'argument 1 of sum', whose elements are 'i64'");
+    CHECK(firstMessage(buildWithStd("literal_bad_size", defs + "three([1, 2]);\nreturn 0;\n").doc)
+          == "Array literal has 2 elements, but 'argument 1 of three' has 3");
+    CHECK(firstMessage(buildWithStd("literal_empty", defs + "sum([]);\nreturn 0;\n").doc) == "Array literals cannot be empty");
+    // Still only as a whole argument: not inside other expressions.
+    CHECK(firstMessage(buildWithStd("literal_in_expression", defs + "let n = sum([1]) + [2];\nreturn 0;\n").doc)
+              .find("Array literals can only") == 0);
+}
+
 TEST_CASE("std: nested type lists inside generic definitions") {
     auto build = buildWithStd("nested", R"(
 <define>

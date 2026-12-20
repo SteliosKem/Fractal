@@ -2348,3 +2348,31 @@ arguments; the old message stays for a class or enum that exists.
 - **Analyzer:** an expected type decides a generic enum value (a variable,
   an assignment, a return), and its error; an unknown generic type.
 
+---
+
+# Array literals as call arguments
+
+`sum([1, 2, 3])`, `listOf([2.5, 1.5])`, `sortArray([3, 1, 2])`,
+`f(p)` with `p: (i64)` given `[7, 8]`.
+
+- **Types:** the literal is inferred first (for a generic function's type
+  arguments), then fitted to the parameter: its elements convert to the
+  parameter's element type (`[1, 2]` for an `[i64]` parameter is an
+  `[i64, 2]`). A `[T, N]` parameter needs N elements. Errors name the
+  argument: "Cannot store a value of type 'str' in 'argument 1 of sum',
+  whose elements are 'i64'".
+- **Where it lives:** the caller builds it in a fresh stack temporary for
+  each call (`IRBuilder::address` of an `ArrayList` → `placeOf`, which
+  already built literals in a new stack object) and passes (address, count)
+  as for any array. Not in the data section like strings: array parameters
+  are writable, so a shared copy would keep a callee's changes for the next
+  call, and elements needn't be constants.
+- **Only as a whole argument:** `SemanticAnalyzer::analyzeArgument` allows a
+  literal for each argument of function, method, generic and constructor
+  calls; inside other expressions it's still an error.
+
+**Tests: 408 → 410:** literal arguments to `[T]`, `[T, N]`, `(T)`, a method,
+generic library functions, a 2D array, each call in a loop getting a fresh
+array (with and without register allocation and `-g`), and the errors. The
+analyzer test that said `f([1, 2])` is an error now checks it's allowed.
+

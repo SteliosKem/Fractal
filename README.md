@@ -714,7 +714,7 @@ expr;
 | Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
 | Literals       | `'c'`  `'\n'`                               | full; one byte, a `u8` |
 | Literals       | `3.14`  `1e-3`                              | full; an `f64` (`f32(1.5)` for an `f32`) |
-| Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
+| Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers and as call arguments (`sum([1, 2, 3])`) |
 
 **Floats:** `f64` and `f32` support `+ - * /`, comparisons (NaN is unequal
 to everything, itself included) and unary `-`; not `%`, bitwise operators or
@@ -771,6 +771,11 @@ every operator on literals, and conversions: `const FLAGS: i32 = 1 << 4 | 3;`.
   `a.size` is the element count and writes go to the caller's array. A `[T]`
   parameter can be passed on to another `[T]` parameter or converted to a
   pointer, but not to a `[T, N]` parameter.
+- An array literal can be a call's argument for an array or pointer
+  parameter: `sum([1, 2, 3])`, `listOf([2.5, 1.5])`. Its elements take the
+  parameter's element type, and the caller builds it in a temporary for that
+  call (a callee that changes it changes only that copy). Elsewhere in an
+  expression (`1 + [2]`) it's still an error.
 - An array converts to a pointer to its first element: pass `a` where a
   `(i32)` is expected. Arrays are copied by `let b = a;` and `a = b;` (sizes
   must match; a `[T]` parameter, whose size is only known at run time, can't

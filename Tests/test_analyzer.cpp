@@ -565,9 +565,13 @@ TEST_CASE("analyzer: array: unsized array takes the literal's size") {
 }
 
 TEST_CASE("analyzer: array: literal outside an initializer") {
+    // As a whole call argument it's allowed (built for the call)...
     auto r = analyze("<define> fn f(p: (i32)): i32 { return 0; } fn main(): i32 { return f([1, 2]); } <!define>", "array_rule_14");
     CHECK(r->parseOk);
-    CHECK(!r->analyzeOk);
+    CHECK(r->analyzeOk);
+    // ...but not inside other expressions.
+    auto inside = analyze("<define> fn main(): i32 { let n = 1 + [1, 2]; return 0; } <!define>", "array_rule_14b");
+    CHECK(!inside->analyzeOk);
 }
 
 TEST_CASE("analyzer: array: converts to a pointer to its element type") {
