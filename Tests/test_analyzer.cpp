@@ -1303,3 +1303,57 @@ TEST_CASE("analyzer: enum value definition errors") {
     CHECK(firstError(*analyze("<define>\nenum N { A(i32) }\n<!define>\n<external>\nfn f(n: N);\n<!external>\nreturn 0;",
                               "enum_external")).find("cannot take an enum with values") != std::string::npos);
 }
+
+// -- Bytes: i8 / u8 / i16 / u16, characters, string bytes ---------------------
+
+TEST_CASE("analyzer: small integers have their real sizes and work as i32") {
+    CHECK(typeOf("u8(1)", "byte_type") == "u8");
+    CHECK(typeOf("'a'", "char_type") == "u8");
+    CHECK(typeOf("'a' + 1", "byte_promote") == "i32");
+    CHECK(typeOf("u8(1) + u8(2)", "byte_plus_byte") == "i32");
+    CHECK(typeOf("i16(1) * w", "word_times_i64") == "i64");
+    CHECK(typeOf("-u8(1)", "byte_negate") == "i32");
+    CHECK(typeOf("\"text\"[1]", "string_index") == "u8");
+    auto r = analyze("<define>\nclass H { public a: u8; public b: i16; public c: i32; public d: u8; }\n<!define>\nreturn 0;",
+                     "byte_layout");
+    REQUIRE(r->analyzeOk);
+    const auto *h = layoutOf(*r, "H");
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h->fields[1].offset, (int64_t)2);
+    CHECK_EQ(h->fields[2].offset, (int64_t)4);
+    CHECK_EQ(h->fields[3].offset, (int64_t)8);
+    CHECK_EQ(h->size, (int64_t)12);
+}
+
+TEST_CASE("analyzer: character literals and string bytes") {
+    CHECK(analyze("let c: u8 = 'x'; let n: i32 = '\\n'; let s: str = \"abc\"; s[0] = 'z'; let b = s[1] == 'b';"
+                  " return c;", "char_ok")->analyzeOk);
+    CHECK(firstError(*analyze("let c = 'ab'; return 0;", "char_two")) == "A character literal holds one byte; use \"...\" for a string");
+    CHECK(firstError(*analyze("let c = ''; return 0;", "char_empty")) == "A character literal needs one character");
+}
+
+TEST_CASE("analyzer: strings and byte pointers convert into each other") {
+    CHECK(analyze("let s: str = \"abc\"; let p: (u8) = s; let t: str = p + 1; let a: [u8, 3] = ['h', 'i', 0];"
+                  " let u: str = a; return 0;", "str_bytes")->analyzeOk);
+    CHECK(!analyze("let s: str = \"abc\"; let p: (i32) = s; return 0;", "str_not_i32_pointer")->analyzeOk);
+}
+
+TEST_CASE("analyzer: constant conversions wrap to small sizes") {
+    auto r = analyze("<define>\nconst A: i32 = u8(300);\nconst B: i32 = i8(200);\nconst C: i64 = u16(-1);\n"
+                     "const D: u8 = 'A';\n<!define>\nreturn 0;", "byte_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)44);
+    CHECK_EQ(values["B"], (int64_t)-56);
+    CHECK_EQ(values["C"], (int64_t)65535);
+    CHECK_EQ(values["D"], (int64_t)65);
+}
+
+TEST_CASE("analyzer: C functions don't take objects whose size isn't a multiple of 4") {
+    auto r = analyze("<define>\nclass B { public a: u8; }\n<!define>\n<external>\nfn f(b: B);\n<!external>\nreturn 0;",
+                     "c_odd_object");
+    CHECK(firstError(*r).find("aren't supported yet") != std::string::npos);
+}

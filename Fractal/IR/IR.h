@@ -81,6 +81,7 @@ struct Value {
 enum class Op {
     Copy,          // dst = a              (same size)
     SignExtend,    // dst = a              (dst wider than a)
+    ZeroExtend,    // dst = a              (dst wider than a; a is unsigned)
     Truncate,      // dst = a              (dst narrower than a: low bits)
     Negate,        // dst = -a
     BitNot,        // dst = ~a

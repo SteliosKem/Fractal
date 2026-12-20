@@ -117,6 +117,7 @@ namespace Fractal {
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
         void analyzeCompoundAssignment(Assignment& node);
+        void promoteSmall(ExpressionPtr* e);
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
         std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) const;

@@ -219,6 +219,7 @@ namespace Fractal {
 		Size srcSize{ Size::None };
 		Size destSize{ Size::None };
 		bool signExtend{ false };
+		bool zeroExtend{ false }; // movzx (a 32-bit source: a 32-bit mov, which clears the top)
 	};
 
 	// `lea reg, mem`. The destination must be a register; the source must be a

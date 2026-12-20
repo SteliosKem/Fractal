@@ -1973,3 +1973,45 @@ projects and `-f` builds are unchanged unless they opt in):
     errors;
   - `(null)` conversions and byte arithmetic, end to end.
 - **Parser (1):** `...` parses and must be last.
+
+---
+
+# Bytes: real 1- and 2-byte integers, characters, string bytes
+
+- **Small integers:** `i8` / `u8` are 1 byte and `i16` / `u16` 2 bytes in
+  memory (locals, arrays, fields, globals). Before, they were stored as
+  `i32`, and integer literals didn't even convert to them. Like C, they
+  become `i32` in arithmetic, comparisons and unary operators, so `u8(200)
+  + 100` is 300; storing back wraps (`let b: u8 = 250; b += 10;` gives 4).
+  Passing one to `...` widens it to `i32`, as C does.
+- **Unsigned widening:** `u8` / `u16` / `u32` / `u64` now widen with zeros
+  (a new IR `ZeroExtend`, emitted as `movzx`, or a 32-bit `mov` for 32-bit
+  sources). Signed ones still widen with their sign (`movsx` / `movsxd`).
+- **Characters:** `'a'` is the `u8` 97, and escapes like `'\n'` work. A
+  literal must be exactly one byte: "A character literal holds one byte;
+  use "..." for a string". It used to fail in code generation.
+- **String bytes:** `s[i]` reads or writes a string's byte as a `u8`.
+  `str` converts to and from `(u8)`, a `[u8, N]` array converts to `str`,
+  and an array passed to `...` passes its first element's address, as C
+  does.
+- **Constants:** conversions wrap to the target's size and sign:
+  `u8(300)` is 44, `i8(200)` is -56, `u16(-1)` is 65535. The analyzer and
+  the IR share one `fitConstant`.
+- **Objects:** classes with small fields are laid out with their real
+  alignment, so sizes need not be multiples of 4. Copies, zeroing and
+  global object images now work byte by byte past the last 8-byte word.
+  Global images are emitted as bytes (`db`), and globals can be `db` / `dw`
+  too. C functions can't take or return an object whose size isn't a
+  multiple of 4 yet (an error says so).
+- **Standard library:** new `toUpper`, `toLower`, `trim` and `indexOfChar`,
+  written in Fractal with `s[i]`.
+
+**Tests: 375 → 383.**
+- **Analyzer (5):** sizes, promotion types and a class layout with small
+  fields; character literals and their two errors; conversions between
+  `str` and `(u8)`; constant wrapping; the C-object size error.
+- **IR (2):** zero- vs sign-extension; a string index loads one byte with
+  no scaling.
+- **End to end:** `Tests/programs/bytes.frc`, with and without register
+  allocation.
+- **Standard library:** the new string functions are added to its test.

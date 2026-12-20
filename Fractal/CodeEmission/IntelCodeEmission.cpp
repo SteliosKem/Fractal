@@ -95,7 +95,9 @@ namespace Fractal {
                     continue;
                 }
                 std::string line = mangle(global.name) + ": "
-                                 + (global.elementSize == Size::QWord ? "dq " : "dd ");
+                                 + (global.elementSize == Size::QWord ? "dq "
+                                    : global.elementSize == Size::DWord ? "dd "
+                                    : global.elementSize == Size::Word ? "dw " : "db ");
                 for (size_t i = 0; i < global.values.size(); i++)
                     line += (i ? ", " : "") + std::to_string(global.values[i]);
                 writeLine(line);
@@ -233,8 +235,21 @@ namespace Fractal {
     void IntelCodeEmission::emitMove(const Instruction* instruction) {
         auto* moveInstruction = static_cast<const MoveInstruction*>(instruction);
 
-        writeILine((moveInstruction->signExtend ? "movsx " : "mov ") +
-                   getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", " +
+        if (moveInstruction->zeroExtend && moveInstruction->destSize > moveInstruction->srcSize) {
+            // A 32-bit move clears the register's top half; movzx covers 8 and 16 bits.
+            if (moveInstruction->srcSize == Size::DWord) {
+                writeILine("mov " + getOperandStr(moveInstruction->destination, Size::DWord) + ", "
+                           + getOperandStr(moveInstruction->source, Size::DWord));
+                return;
+            }
+            writeILine("movzx " + getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", "
+                       + getOperandStr(moveInstruction->source, moveInstruction->srcSize));
+            return;
+        }
+        // movsx from 32 bits is spelled movsxd.
+        const char* mnemonic = !moveInstruction->signExtend ? "mov "
+                             : moveInstruction->srcSize == Size::DWord ? "movsxd " : "movsx ";
+        writeILine(mnemonic + getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", " +
                    getOperandStr(moveInstruction->source, moveInstruction->srcSize));
     }
 

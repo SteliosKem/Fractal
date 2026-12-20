@@ -264,12 +264,12 @@ void IRBuilder::visit(VariableDefinition& node) {
             // initial value. The image is in 4-byte units (object sizes are
             // multiples of 4).
             int64_t bytes = typeByteSize(node.variableType);
-            std::vector<int64_t> image((size_t)(bytes / 4), 0);
+            std::vector<int64_t> image((size_t)bytes, 0); // one entry per byte
             bool any = false;
             auto put = [&](int64_t offset, Size sz, int64_t value) {
                 any = true;
-                image[(size_t)(offset / 4)] = (int32_t)value;
-                if (sz == Size::QWord) image[(size_t)(offset / 4) + 1] = (int32_t)(value >> 32);
+                for (int64_t k = 0; k < (int64_t)sz; k++) // little-endian
+                    image[(size_t)(offset + k)] = (uint8_t)((uint64_t)value >> (8 * k));
             };
             // An initializer's pieces already include the initial values of
             // the fields it doesn't give.
@@ -277,7 +277,7 @@ void IRBuilder::visit(VariableDefinition& node) {
                 for (const auto& piece : node.constantPieces) put(piece.offset, piece.size, piece.value);
             else
                 forEachInitialValue(node.variableType, 0, put);
-            global.elementSize = Size::DWord;
+            global.elementSize = Size::Byte;
             if (any) global.values = std::move(image);
             else global.zeroBytes = bytes;
         } else if (isArrayType(node.variableType)) {
@@ -498,7 +498,8 @@ void IRBuilder::visit(StringLiteral& node) {
 }
 
 void IRBuilder::visit(CharacterLiteral& node) {
-    notImplemented("CharacterLiteral", node.position);
+    // A u8: the analyzer checked it is exactly one byte.
+    m_result = Value::makeConstant(node.value.empty() ? 0 : (uint8_t)node.value[0], Size::Byte);
 }
 
 void IRBuilder::visit(NullPointer& node) {
@@ -936,9 +937,7 @@ void IRBuilder::visit(CastExpression& node) {
 
     // Casting a constant is folded at compile time.
     if (inner.isConstant()) {
-        int64_t value = inner.constant;
-        if (target == Size::DWord) value = (int32_t)value;
-        m_result = Value::makeConstant(value, target);
+        m_result = Value::makeConstant(fitConstant(inner.constant, node.target), target);
         return;
     }
     if (inner.size == target) {
@@ -946,7 +945,8 @@ void IRBuilder::visit(CastExpression& node) {
         return;
     }
     m_result = newTemp(target);
-    emit(make((int)target > (int)inner.size ? Op::SignExtend : Op::Truncate, m_result, inner));
+    Op widen = isUnsignedType(node.expr->expressionType) ? Op::ZeroExtend : Op::SignExtend;
+    emit(make((int)target > (int)inner.size ? widen : Op::Truncate, m_result, inner));
 }
 
 // -- Memory -------------------------------------------------------------------
@@ -1158,10 +1158,19 @@ void IRBuilder::copyObject(const Place& dst, const Place& src, int64_t bytes) {
     };
 
     int64_t whole = bytes / 8 * 8;
+    // What's left after the 8-byte words: 4, 2 and 1 byte pieces.
+    auto tail = [&](const Place& to, const Place& from) {
+        int64_t offset = whole;
+        for (Size size : {Size::DWord, Size::Word, Size::Byte})
+            if (bytes - offset >= (int64_t)size) {
+                chunk(to, from, offset, size);
+                offset += (int64_t)size;
+            }
+    };
     // Small objects: one load and store per 8 bytes.
     if (bytes <= 128) {
         for (int64_t offset = 0; offset < whole; offset += 8) chunk(dst, src, offset, Size::QWord);
-        if (bytes % 8) chunk(dst, src, whole, Size::DWord);
+        tail(dst, src);
         return;
     }
 
@@ -1185,7 +1194,7 @@ void IRBuilder::copyObject(const Place& dst, const Place& src, int64_t bytes) {
     emit(make(Op::Copy, offset, next));
     emit(jump(Op::Jump, loop));
     emit(jump(Op::Label, done));
-    if (bytes % 8) chunk({{}, to}, {{}, from}, whole, Size::DWord);
+    tail({{}, to}, {{}, from});
 }
 
 void IRBuilder::storeConstant(const Place& place, int64_t offset, Size size, int64_t value) {
@@ -1264,7 +1273,11 @@ void IRBuilder::zeroFill(const Place& place, int64_t bytes) {
     if (bytes <= 128) {
         int64_t offset = 0;
         for (; offset + 8 <= bytes; offset += 8) storeConstant(place, offset, Size::QWord, 0);
-        if (offset < bytes) storeConstant(place, offset, Size::DWord, 0);
+        for (Size size : {Size::DWord, Size::Word, Size::Byte})
+            if (bytes - offset >= (int64_t)size) {
+                storeConstant(place, offset, size, 0);
+                offset += (int64_t)size;
+            }
         return;
     }
     Value base = placeAddress(place);

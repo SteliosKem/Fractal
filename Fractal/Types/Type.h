@@ -299,11 +299,18 @@ namespace Fractal {
 		}
 	}
 
+	// The size of an integer type, or None for anything else.
 	inline Size isNumType(TypePtr type) {
 		if(!type || type->typeInfo() != TypeInfo::Fundamental) return Size::None;
 		std::shared_ptr<const FundamentalType> funType = static_pointer_cast<const FundamentalType>(type);
 		switch (funType->type)
 		{
+		case BasicType::I8:
+		case BasicType::U8:
+			return Size::Byte;
+		case BasicType::I16:
+		case BasicType::U16:
+			return Size::Word;
 		case BasicType::I32:
 		case BasicType::U32:
 			return Size::DWord;
@@ -323,6 +330,12 @@ namespace Fractal {
 	inline bool isFundamental(TypePtr type, BasicType basic) {
 		return type && type->typeInfo() == TypeInfo::Fundamental
 			&& static_pointer_cast<const FundamentalType>(type)->type == basic;
+	}
+
+	// u8, u16, u32, u64: widened with zeros instead of copies of the sign bit.
+	inline bool isUnsignedType(TypePtr type) {
+		return isFundamental(type, BasicType::U8) || isFundamental(type, BasicType::U16)
+			|| isFundamental(type, BasicType::U32) || isFundamental(type, BasicType::U64);
 	}
 
 	inline bool isEnumType(TypePtr type) {
@@ -364,6 +377,12 @@ namespace Fractal {
 		switch (type->typeInfo()) {
 		case TypeInfo::Fundamental:
 			switch (static_pointer_cast<const FundamentalType>(type)->type) {
+			case BasicType::I8:
+			case BasicType::U8:
+				return Size::Byte;
+			case BasicType::I16:
+			case BasicType::U16:
+				return Size::Word;
 			case BasicType::I64:
 			case BasicType::U64:
 			case BasicType::F64:
@@ -379,6 +398,20 @@ namespace Fractal {
 		default:
 			return Size::DWord;
 		}
+	}
+
+	// A constant converted to `type`: wrapped to its size, sign- or zero-
+	// extended as the type says (a bool is 0 or 1).
+	inline int64_t fitConstant(int64_t value, const TypePtr& type) {
+	    if (isBoolType(type)) return value != 0;
+	    bool isUnsigned = isUnsignedType(type);
+	    switch (typeSize(type)) {
+	    case Size::Byte:  return isUnsigned ? (int64_t)(uint8_t)value : (int64_t)(int8_t)value;
+	    case Size::Word:  return isUnsigned ? (int64_t)(uint16_t)value : (int64_t)(int16_t)value;
+	    case Size::DWord: return isPointerType(type) ? value
+	                           : isUnsigned ? (int64_t)(uint32_t)value : (int64_t)(int32_t)value;
+	    default:          return value;
+	    }
 	}
 
 	// Size in bytes of a value of `type` in memory. Same as typeSize() for

@@ -359,6 +359,14 @@ namespace Fractal {
     void CodeGenerator::lowerInstruction(const IR::Instruction& in) {
         using IR::Op;
         switch (in.op) {
+        case Op::ZeroExtend: {
+            auto widen = std::make_unique<MoveInstruction>(operand(in.a), operand(in.dst));
+            widen->destSize = in.dst.size;
+            widen->srcSize = in.a.size;
+            widen->zeroExtend = true;
+            emit(std::move(widen));
+            return;
+        }
         case Op::Copy:
         case Op::SignExtend:
         case Op::Truncate: {
@@ -771,8 +779,8 @@ namespace Fractal {
         }
         if (moveInstruction->destSize > moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
-            moveInstruction->signExtend = true;
-            // movsx needs a register destination; widen into AX, then store.
+            moveInstruction->signExtend = !moveInstruction->zeroExtend;
+            // movsx / movzx need a register destination; widen into AX, then store.
             if (moveInstruction->destination->getType() != OperandType::Register) {
                 OperandPtr scratchReg = reg(Register::AX, moveInstruction->destSize);
                 OperandPtr oldDest = moveInstruction->destination;

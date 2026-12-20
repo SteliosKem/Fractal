@@ -55,6 +55,7 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     switch (in.op) {
     case Op::Copy:          return dst() + v(in.a);
     case Op::SignExtend:    return dst() + "sext " + v(in.a);
+    case Op::ZeroExtend:    return dst() + "zext " + v(in.a);
     case Op::Truncate:      return dst() + "trunc " + v(in.a);
     case Op::Negate:        return dst() + "-" + v(in.a);
     case Op::BitNot:        return dst() + "~" + v(in.a);

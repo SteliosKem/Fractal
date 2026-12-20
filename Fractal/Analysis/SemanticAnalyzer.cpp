@@ -70,11 +70,14 @@ static Position exprPosition(Expression* e) {
 // division by zero), and analyzer-inserted casts.
 static bool evalConstant(Expression* e, int64_t& out) {
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
+    if (auto* n = dynamic_cast<CharacterLiteral*>(e)) {
+        out = n->value.empty() ? 0 : (uint8_t)n->value[0];
+        return true;
+    }
     if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
     if (auto* n = dynamic_cast<CastExpression*>(e)) {
         if (!evalConstant(n->expr.get(), out)) return false;
-        if (isBoolType(n->target)) out = out != 0;
-        else if (typeSize(n->target) == Size::DWord && !isPointerType(n->target)) out = (int32_t)out;
+        out = fitConstant(out, n->target);
         return true;
     }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
@@ -607,6 +610,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     }
     // C functions take and return objects with the platform's C rules (see
     // IRBuilder::externalCall), which only cover integer fields here.
+    if (m_declaringExternal && isStructType(f->returnType) && typeByteSize(f->returnType) % 4 != 0) {
+        m_errorHandler->reportError({"External function '" + f->nameToken.value + "' returns a "
+                                         + std::to_string(typeByteSize(f->returnType))
+                                         + "-byte object; C objects whose size isn't a multiple of 4 aren't supported yet",
+                                     f->nameToken.position});
+        m_ok = false;
+        return;
+    }
     if (m_declaringExternal && isStructType(f->returnType) && containsFloat(f->returnType)) {
         m_errorHandler->reportError({"External function '" + f->nameToken.value
                                          + "' cannot return an object with floating-point fields",
@@ -621,6 +632,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         if (m_declaringExternal && structLayout(param->type) && structLayout(param->type)->enumInfo) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
                                              + f->nameToken.value + "' cannot take an enum with values; C has no such type",
+                                         param->nameToken.position});
+            m_ok = false;
+            return;
+        }
+        if (m_declaringExternal && isStructType(param->type) && typeByteSize(param->type) % 4 != 0) {
+            m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
+                                             + f->nameToken.value + "' is a " + std::to_string(typeByteSize(param->type))
+                                             + "-byte object; C objects whose size isn't a multiple of 4 aren't supported yet",
                                          param->nameToken.position});
             m_ok = false;
             return;
@@ -799,8 +818,17 @@ void SemanticAnalyzer::visit(StringLiteral& node) {
     node.expressionType = fundamental(BasicType::String);
 }
 
+// `'a'`: a u8 holding the character's byte (escapes like '\n' count as one).
 void SemanticAnalyzer::visit(CharacterLiteral& node) {
-    node.expressionType = fundamental(BasicType::Character);
+    if (node.value.size() != 1) {
+        m_errorHandler->reportError({node.value.empty()
+                                         ? "A character literal needs one character"
+                                         : "A character literal holds one byte; use \"...\" for a string",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
+    node.expressionType = fundamental(BasicType::U8);
 }
 
 void SemanticAnalyzer::visit(NullPointer& node) {
@@ -910,6 +938,9 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     }
     if (isBoolType(l)) cast(&node.left, fundamental(BasicType::I32));
     if (isBoolType(r)) cast(&node.right, fundamental(BasicType::I32));
+    // Like C, integers smaller than 4 bytes (u8, i16, ...) work as i32.
+    promoteSmall(&node.left);
+    promoteSmall(&node.right);
     const TypePtr& lt = node.left->expressionType;
     const TypePtr& rt = node.right->expressionType;
 
@@ -1005,6 +1036,7 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
 
     if (node.operatorToken.type != BANG && isBoolType(node.expression->expressionType))
         cast(&node.expression, fundamental(BasicType::I32)); // `-b`, `~b`: as an integer
+    if (node.operatorToken.type != BANG) promoteSmall(&node.expression);
     const TypePtr& t = node.expression->expressionType;
     if (node.operatorToken.type == BANG) {
         // Logical not: a bool, number or pointer; the result is a bool.
@@ -1084,8 +1116,12 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
         for (size_t i = paramList.size(); i < argList.size(); i++) {
             ExpressionPtr& extra = argList[i]->expression;
             const TypePtr type = extra->expressionType;
-            if (isBoolType(type) || isEnumType(type)) {
-                cast(&extra, fundamental(BasicType::I32));
+            if (isBoolType(type) || isEnumType(type)
+                || ((bool)isNumType(type) && (int)isNumType(type) < (int)Size::DWord)) {
+                cast(&extra, fundamental(BasicType::I32)); // C's promotion
+            } else if (isArrayType(type) && std::static_pointer_cast<const ArrayType>(type)->size > 0) {
+                // An array passes its first element's address, as in C.
+                cast(&extra, std::make_shared<PointerType>(std::static_pointer_cast<const ArrayType>(type)->arrayType));
             } else if (!(bool)isNumType(type) && !isPointerType(type)
                        && !isFundamental(type, BasicType::String)) {
                 m_errorHandler->reportError(
@@ -1678,6 +1714,8 @@ void SemanticAnalyzer::visit(IndexExpression& node) {
     TypePtr element;
     if (isArrayType(base)) {
         element = std::static_pointer_cast<const ArrayType>(base)->arrayType;
+    } else if (isFundamental(base, BasicType::String)) {
+        element = fundamental(BasicType::U8); // a string's bytes
     } else if (isPointerType(base)
                && !isFundamental(std::static_pointer_cast<const PointerType>(base)->pointingType,
                                  BasicType::Null)) {
@@ -2635,6 +2673,13 @@ TypePtr SemanticAnalyzer::checkArrayLiteral(ArrayList& list, const TypePtr& targ
     return resolved;
 }
 
+// Integers smaller than 4 bytes become i32 (u8 and u16 without a sign) before
+// arithmetic and comparisons, as in C.
+void SemanticAnalyzer::promoteSmall(ExpressionPtr* e) {
+    Size size = isNumType((*e)->expressionType);
+    if ((bool)size && (int)size < (int)Size::DWord) cast(e, fundamental(BasicType::I32));
+}
+
 bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) {
     if (sameType((*a)->expressionType, (*b)->expressionType)) return true;
     Size x = isNumType((*a)->expressionType);
@@ -2691,6 +2736,22 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
             return true;
         }
         return false;
+    }
+
+    // A string is its bytes: str <-> (u8), and a [u8, N] array to str.
+    auto bytePointer = [](const TypePtr& t) {
+        return isPointerType(t)
+            && isFundamental(std::static_pointer_cast<const PointerType>(t)->pointingType, BasicType::U8);
+    };
+    {
+        const TypePtr& source = (*original)->expressionType;
+        bool toStr = isFundamental(target, BasicType::String);
+        if ((toStr && bytePointer(source)) || (bytePointer(target) && isFundamental(source, BasicType::String))
+            || (toStr && isArrayType(source)
+                && isFundamental(std::static_pointer_cast<const ArrayType>(source)->arrayType, BasicType::U8))) {
+            cast(original, target);
+            return true;
+        }
     }
 
     // `(null)` is C's `void *`: any pointer (and a string) converts to it,

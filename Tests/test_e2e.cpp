@@ -404,3 +404,9 @@ TEST_CASE("e2e: extracting the wrong variant stops the program") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("extract_wrong"), 102);
 }
+
+TEST_CASE("e2e: bytes, characters and string bytes") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bytes"), 42);
+    CHECK_EQ(compileAndRun("bytes", false), 42);
+}

@@ -1,0 +1,73 @@
+<define>
+
+// Bytes: u8 / i8 / u16 / i16 sizes and wrapping, character literals,
+// changing a string's bytes, byte arrays as strings, classes with small
+// fields, byte pointers, conversions, matching characters.
+
+class Header {
+    public tag: u8;
+    public kind: i16;
+    public size: i32;
+    public flag: u8;
+}
+
+let greeting: [u8, 6] = ['h', 'e', 'l', 'l', 'o', 0];
+
+fn upper(s: str) {
+    let i: i64 = 0;
+    while s[i] != 0 => {
+        if s[i] >= 'a' and s[i] <= 'z' => s[i] -= 32;
+        i += 1;
+    }
+}
+
+fn count(s: str, c: u8): i32 {
+    let n: i32 = 0;
+    let i: i64 = 0;
+    while s[i] != 0 => {
+        if s[i] == c => n += 1;
+        i += 1;
+    }
+    return n;
+}
+
+<!define>
+
+<external>
+fn strdup(s: str): str;
+fn strcmp(a: str, b: str): i32;
+<!external>
+
+let b: u8 = 250;
+b += 10;
+if b != 4 => return 1;
+let negative: i8 = -5;
+let wide: i64 = negative;
+let unsigned: i64 = u8(200);
+if wide != -5 or unsigned != 200 => return 2;
+let big: u8 = 200;
+if big + 100 != 300 => return 3;            // promoted to i32: no wrap
+
+let s = strdup("hello, world");
+upper(s);
+if strcmp(s, "HELLO, WORLD") != 0 or count(s, 'L') != 3 => return 4;
+if strcmp(greeting, "hello") != 0 => return 5;
+
+let h: Header;
+h.tag = 7;
+h.kind = -300;
+h.size = 100000;
+h.flag = 'x';
+let copy = h;
+if copy.tag != 7 or copy.kind != -300 or copy.size != 100000 or copy.flag != 'x' => return 6;
+
+let p: (u8) = s;
+p += 7;
+if p[0] != 'W' or p[2] != 'R' => return 7;
+
+if i32(u8(300)) != 44 or i32(i8(200)) != -56 or i64(u16(-1)) != 65535 => return 8;
+
+match s[0] {
+    'H' => return 42;
+    else => return 9;
+}

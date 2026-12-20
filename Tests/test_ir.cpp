@@ -710,3 +710,24 @@ TEST_CASE("ir: a match on an enum with values compares its tag") {
         }
     CHECK_EQ(compares, size_t{3});
 }
+
+// -- Bytes ----------------------------------------------------------------------
+
+TEST_CASE("ir: unsigned values widen with zeros, signed ones with the sign") {
+    auto program = buildIR("fn f(a: u8, b: i8): i64 { let x: i64 = a; let y: i64 = b; return x + y; }", "ir_widen");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::ZeroExtend), size_t{1});
+    CHECK_EQ(countOps(*f, Op::SignExtend), size_t{1});
+}
+
+TEST_CASE("ir: indexing a string loads one byte") {
+    auto program = buildIR("fn f(s: str, i: i64): u8 { return s[i]; }", "ir_string_index");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool byteLoad = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Load && in.dst.size == Size::Byte) byteLoad = true;
+    CHECK(byteLoad);
+    CHECK_EQ(countOps(*f, Op::Mul), size_t{0}); // 1-byte elements: no scaling
+}

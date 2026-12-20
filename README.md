@@ -342,13 +342,14 @@ let n: i32 = square(7);     // 49
 
 | Keyword       | Meaning                          | Codegen status |
 | ------------- | -------------------------------- | -------------- |
-| `i8` / `i16`  | 8/16-bit signed integers         | parsed; widened to i32 |
+| `i8` / `i16`  | 8/16-bit signed integers         | full; 1 and 2 bytes in memory; arithmetic in i32 |
+| `u8` / `u16`  | 8/16-bit unsigned integers (a `u8` is a byte or character) | full; widened with zeros; arithmetic in i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
+| `u32` / `u64` | unsigned integers                | full in memory and widening (zeros); arithmetic is signed |
 | `f32` / `f64` | floating-point                   | parsed         |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
-| `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
+| `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
@@ -624,8 +625,17 @@ expr;
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
 | Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
-| Literals       | `3.14`  `'c'`                               | parsed |
+| Literals       | `'c'`  `'\n'`                               | full; one byte, a `u8` |
+| Literals       | `3.14`                                      | parsed |
 | Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
+
+**Small integers:** `i8`, `u8`, `i16` and `u16` take 1 and 2 bytes in
+memory (arrays, fields, globals), but like C they become `i32` in arithmetic
+and comparisons, so `u8(200) + 100` is 300; storing back wraps
+(`let b: u8 = 250; b += 10;` gives 4). Unsigned values widen with zeros.
+A character literal `'a'` is the `u8` of that byte. A string's bytes are
+`s[i]`, and `str` converts to and from `(u8)` (a `[u8, N]` array converts
+to `str`), so text can be read and changed byte by byte.
 
 **Booleans:** `true`, `false`, comparisons and `and` / `or` / `!` are
 `bool`. Like C, a bool is 0 or 1 when used as a number (`true + 1` is 2; two
