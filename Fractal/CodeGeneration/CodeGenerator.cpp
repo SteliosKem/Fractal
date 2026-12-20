@@ -60,6 +60,7 @@ namespace Fractal {
     const InstructionList& CodeGenerator::generate(const ProgramFile& program, Platform platform) {
         m_instructions.clear();
         m_allocationSummary.clear();
+        m_debugFunctions.clear();
         m_platform = platform;
 
         // AST -> IR.
@@ -279,7 +280,7 @@ namespace Fractal {
         std::vector<RegisterMove> toRegisters;
         for (size_t i = 0; i < function.params.size(); i++) {
             const IR::Value& param = function.params[i];
-            if (!used[param.id]) continue;
+            if (!used[param.id] && !m_debugInfo) continue;
             OperandPtr incoming;
             if (i < registers.size()) {
                 incoming = reg(registers[i], param.size);
@@ -304,6 +305,27 @@ namespace Fractal {
         // Keep rsp 16-byte aligned after the prologue, as both the System V
         // and Windows x64 ABIs require at every call.
         funcInstr->stackAlloc = (m_currentStackIndex + 15) & ~int64_t(15);
+
+        // For debuggers: where each named variable ended up. Variables in
+        // registers (with register allocation) aren't listed; `-g` turns it off.
+        DebugFunction debug{function.name, function.file, function.line, {}};
+        for (uint32_t t = 0; t < function.temps.size(); t++) {
+            const IR::TempInfo& info = function.temps[t];
+            if (info.name.empty() || info.type.empty()) continue;
+            auto slot = m_tempSlots.find(t);
+            if (slot == m_tempSlots.end() || slot->second->getType() != OperandType::Temp) continue;
+            auto* temp = static_cast<const TempOperand*>(slot->second.get());
+            debug.variables.push_back({info.name, info.type, info.line, -temp->stackOffset,
+                                       (int64_t)info.size, info.indirect});
+        }
+        for (uint32_t o = 0; o < function.stackObjectInfo.size(); o++) {
+            const IR::StackObjectInfo& info = function.stackObjectInfo[o];
+            auto base = m_objectOffsets.find(o);
+            if (info.name.empty() || base == m_objectOffsets.end()) continue;
+            debug.variables.push_back({info.name, info.type, info.line, -base->second,
+                                       function.stackObjects[o], false});
+        }
+        m_debugFunctions.push_back(std::move(debug));
 
         m_currentList = &m_instructions;
         m_instructions.push_back(std::move(funcInstr));

@@ -88,6 +88,9 @@ Options:
   --json                 Same as --diagnostics-format json
   --check                Only report errors and warnings: write no files,
                          don't assemble or link (for editors)
+  -g                     Debug build: a DWARF line table (nasm -g), every
+                         variable in memory, and <name>.debug.json saying
+                         where each variable lives (for debuggers)
   --std / --no-std       Compile with / without the standard library
                          (default: the project's "Std"; off for -f)
   --std-path <dir>       Where the standard library is (also FRACTAL_STD_PATH)

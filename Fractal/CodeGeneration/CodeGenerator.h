@@ -27,6 +27,24 @@ enum class Platform {
     Mac
 };
 
+// Where a function's variables live, for debuggers (`Fractal -g`). Offsets
+// are from rbp; `indirect` means the slot holds the value's address.
+struct DebugVariable {
+    std::string name;
+    std::string type;
+    uint32_t line{ 0 };   // where it's declared (a parameter: the function's line)
+    int64_t offset{ 0 };  // the value (or its address) is at [rbp + offset]
+    int64_t size{ 0 };
+    bool indirect{ false };
+};
+
+struct DebugFunction {
+    std::string name;
+    std::string file;     // relative to the source root, as in line markers
+    uint32_t line{ 0 };
+    std::vector<DebugVariable> variables;
+};
+
 struct CodeGenObjects {
     const std::vector<std::string>* externals{};
     const std::unordered_map<std::string, std::string>* strings{};
@@ -47,10 +65,15 @@ public:
     // Turn register allocation off to keep every temp in a stack slot
     // (`Fractal --no-regalloc`); useful for debugging and comparison.
     void setRegisterAllocation(bool enabled) { m_registerAllocation = enabled; }
+    // Debug builds (`-g`): every parameter gets its slot, even unread ones,
+    // so a debugger can show it.
+    void setDebugInfo(bool enabled) { m_debugInfo = enabled; }
     // Runtime array bounds checks (`Fractal --no-bounds-checks` turns off).
     void setBoundsChecks(bool enabled) { m_boundsChecks = enabled; }
     // Line markers name files relative to this folder; empty: by file name.
     void setSourceRoot(const std::filesystem::path& root) { m_sourceRoot = root; }
+    // Each function's variables and where they live (`Fractal -g`).
+    const std::vector<DebugFunction>& debugFunctions() const { return m_debugFunctions; }
     // Which temp went to which register, per function (`Fractal -v`).
     const std::string& allocationSummary() const { return m_allocationSummary; }
     const CodeGenObjects genObjects() const {
@@ -153,6 +176,8 @@ private:
     std::vector<std::pair<Register, OperandPtr>> m_savedRegisters{};
     int64_t m_currentStackIndex{};
     std::unordered_map<uint32_t, OperandPtr> m_tempSlots{};    // temp id -> slot
+    std::vector<DebugFunction> m_debugFunctions{};
+    bool m_debugInfo{ false };
     std::unordered_map<uint32_t, int64_t> m_objectOffsets{};   // stack object id -> offset
     InstructionList* m_currentList{ nullptr };
 

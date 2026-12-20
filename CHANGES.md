@@ -1973,3 +1973,31 @@ projects and `-f` builds are unchanged unless they opt in):
     errors;
   - `(null)` conversions and byte arithmetic, end to end.
 - **Parser (1):** `...` parses and must be last.
+
+---
+
+# `-g`: debug builds
+
+For debuggers (Fractal Editor drives LLDB with it):
+
+- **Line table:** after each `; line N <file>` marker the assembly gets a
+  NASM `%line N+0 /absolute/file` directive, and nasm runs with
+  `-g -F dwarf` (macOS; `-F cv8` on Windows), so the object file maps
+  instructions to source lines. Breakpoints and stepping work by line.
+- **Variables in memory:** register allocation is off and every parameter
+  is stored, even one the function never reads.
+- **`<name>.debug.json`** next to the `.asm`: each function's symbol, file
+  and line, and its variables — name, source type, declaration line,
+  `[rbp + offset]`, size, and `indirect` when the slot holds the value's
+  address (object and array parameters; an array parameter's count is the
+  variable `<name>.size`) — plus the globals. NASM can't write DWARF
+  variable information, so this is how a debugger finds and types values.
+- **How:** `IR::TempInfo` gains the type, declaration line and `indirect`;
+  `IR::Function::stackObjectInfo` names local arrays and objects; the
+  code generator records each named temp's slot and each named stack
+  object's offset (`CodeGenerator::debugFunctions`); `IntelCodeEmission::
+  setDebugLines` writes the directives.
+- **Tests: 375 → 378** (`Tests/test_debug.cpp`): `%line` with the absolute
+  path (and none without `-g`); the variable map (scalars, a local array,
+  object and array parameters with `indirect`, an object local, a global);
+  the `-g` program runs with the same result.

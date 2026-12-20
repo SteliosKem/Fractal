@@ -195,7 +195,7 @@ namespace Fractal {
             return;
         case InstructionType::SourceLine: {
             const auto* marker = static_cast<const SourceLineInstruction*>(instruction);
-            writeILine(sourceLineMarker(marker->line, marker->file));
+            writeSourceLine(marker->line, marker->file);
             return;
         }
         default:
@@ -210,12 +210,21 @@ namespace Fractal {
         writeLine("global " + sym);
         label(sym);
         if (functionDefinition->line)
-            writeILine(sourceLineMarker(functionDefinition->line, functionDefinition->file));
+            writeSourceLine(functionDefinition->line, functionDefinition->file);
 
         emitFunctionPrologue(functionDefinition->stackAlloc);
 
         for (const auto& instruction : functionDefinition->instructions)
             emitInstruction(instruction.get());
+    }
+
+    // `; line N file`, and with debug info `%line N+0 /abs/file` (every
+    // following assembly line counts as source line N).
+    void IntelCodeEmission::writeSourceLine(uint32_t line, const std::string& file) {
+        writeILine(sourceLineMarker(line, file));
+        if (!m_debugLines || file.empty()) return;
+        std::filesystem::path path = m_debugRoot.empty() ? std::filesystem::path(file) : m_debugRoot / file;
+        writeLine("%line " + std::to_string(line) + "+0 " + path.lexically_normal().string());
     }
 
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {

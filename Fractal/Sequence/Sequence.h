@@ -36,6 +36,10 @@ namespace Fractal {
         bool checkOnly{ false };
         // Add every definition, reference and name type to the JSON (implies JSON).
         bool symbols{ false };
+        // Debug build (`-g`): every variable in memory (no register
+        // allocation), a DWARF line table (nasm -g), and <name>.debug.json
+        // saying where each variable lives.
+        bool debugInfo{ false };
         // Compile the standard library with the program: unset follows the
         // project's "Std" setting (off for single files).
         std::optional<bool> standardLibrary{};

@@ -14,6 +14,7 @@ add_executable(fractal_tests
     test_files.cpp
     test_lines.cpp
     test_symbols.cpp
+    test_debug.cpp
     test_std.cpp
 )
 

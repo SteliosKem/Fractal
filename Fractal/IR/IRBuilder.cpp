@@ -113,6 +113,13 @@ Value IRBuilder::newTemp(Size size, const std::string& name) {
     return Value::makeTemp((uint32_t)m_function->temps.size() - 1, size);
 }
 
+void IRBuilder::describeTemp(const Value& temp, const std::string& type, uint32_t line, bool indirect) {
+    IR::TempInfo& info = m_function->temps[temp.id];
+    info.type = type;
+    info.line = line;
+    info.indirect = indirect;
+}
+
 std::string IRBuilder::newLabel(const std::string& prefix) {
     return "." + prefix + std::to_string(++m_labelIndex);
 }
@@ -219,6 +226,8 @@ void IRBuilder::visit(FunctionDefinition& node) {
             const std::string& name = param->nameToken.value;
             std::string base = name.substr(0, name.rfind('.'));
             ArrayParameter array{newTemp(Size::QWord, base), newTemp(Size::QWord, base + ".size")};
+            describeTemp(array.pointer, param->type->typeName(), node.line, true);
+            describeTemp(array.size, "i64", node.line);
             m_function->params.push_back(array.pointer);
             m_function->params.push_back(array.size);
             m_arrayParameters[name] = array;
@@ -227,11 +236,13 @@ void IRBuilder::visit(FunctionDefinition& node) {
         // An object parameter is the address of the caller's copy.
         if (isStructType(param->type)) {
             Value pointer = newTemp(Size::QWord, param->nameToken.value);
+            describeTemp(pointer, param->type->typeName(), node.line, true);
             m_function->params.push_back(pointer);
             m_objectParameters[param->nameToken.value] = pointer;
             continue;
         }
         Value temp = newTemp(typeSize(param->type), param->nameToken.value);
+        describeTemp(temp, param->type->typeName(), node.line);
         m_function->params.push_back(temp);
         m_locals[param->nameToken.value] = temp;
     }
@@ -287,6 +298,7 @@ void IRBuilder::visit(VariableDefinition& node) {
         } else {
             global.values = {node.constantValue};
         }
+        global.type = node.variableType->typeName();
         m_program.globals.push_back(std::move(global));
         m_globals[node.nameToken.value] = Value::makeGlobal(node.nameToken.value, size);
         return;
@@ -296,6 +308,8 @@ void IRBuilder::visit(VariableDefinition& node) {
     // reached through its address or a constant offset.
     if (isAggregateType(node.variableType)) {
         Value object = newStackObject(typeByteSize(node.variableType));
+        m_function->stackObjectInfo.resize(m_function->stackObjects.size());
+        m_function->stackObjectInfo.back() = {node.nameToken.value, node.variableType->typeName(), node.line};
         if (dynamic_cast<ArrayList*>(node.initializer.get())
             || dynamic_cast<ObjectLiteral*>(node.initializer.get())
             || dynamic_cast<EnumValue*>(node.initializer.get())) {
@@ -319,6 +333,7 @@ void IRBuilder::visit(VariableDefinition& node) {
     }
 
     Value variable = newTemp(size, node.nameToken.value);
+    describeTemp(variable, node.variableType->typeName(), node.line);
     m_locals[node.nameToken.value] = variable;
     if (node.initializer) {
         Value init = generate(node.initializer.get());

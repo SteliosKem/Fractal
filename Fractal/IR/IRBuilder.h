@@ -172,6 +172,8 @@ private:
     void visitStatement(Statement* statement);
     std::string displayPath(const std::filesystem::path& path) const;
     IR::Value newTemp(Size size, const std::string& name = "");
+    // Source type and line of a variable's temp, for debuggers (-g).
+    void describeTemp(const IR::Value& temp, const std::string& type, uint32_t line, bool indirect = false);
     std::string newLabel(const std::string& prefix);
     IR::Value lookupVariable(const std::string& name);
     std::string internString(const std::string& str);

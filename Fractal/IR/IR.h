@@ -33,6 +33,7 @@ struct GlobalVariable {
     Size elementSize;
     std::vector<int64_t> values;
     int64_t zeroBytes{ 0 };
+    std::string type{};   // its source type, for debuggers (-g)
 };
 
 namespace IR {
@@ -134,6 +135,19 @@ struct TempInfo {
     Size size;
     std::string name;          // source variable name, empty for temporaries
     bool addressTaken{ false }; // must live in memory (its address escapes)
+    // For debuggers (`-g`): the variable's source type and the line it's
+    // declared on, and whether the temp holds the address of the value (an
+    // object or array parameter) rather than the value itself.
+    std::string type{};
+    uint32_t line{ 0 };
+    bool indirect{ false };
+};
+
+// A local array or object (a stack object), for debuggers (`-g`).
+struct StackObjectInfo {
+    std::string name;  // empty for compiler-made temporaries
+    std::string type;
+    uint32_t line{ 0 };
 };
 
 struct Function {
@@ -144,6 +158,7 @@ struct Function {
     std::vector<Value> params;         // temps, in parameter order
     std::vector<TempInfo> temps;       // indexed by temp id
     std::vector<int64_t> stackObjects; // byte size, indexed by stack object id
+    std::vector<StackObjectInfo> stackObjectInfo; // same index; may be shorter
     std::vector<Instruction> body;
 };
 

@@ -56,6 +56,8 @@ void printUsage() {
         << "  --json                            Same as --diagnostics-format json\n"
         << "  --check                           Only report errors and warnings: write\n"
         << "                                    no files, don't assemble or link\n"
+        << "  -g                                Debug build: DWARF line table, every\n"
+        << "                                    variable in memory, <name>.debug.json\n"
         << "  --symbols                         Add definitions, references and types\n"
         << "                                    to the JSON output (implies --json)\n"
         << "  --std / --no-std                  Compile with / without the standard library\n"
@@ -89,6 +91,7 @@ int main(int argc, char **argv) {
     options.jsonDiagnostics = input.cmdOptionExists("--json");
     options.checkOnly = input.cmdOptionExists("--check");
     options.symbols = input.cmdOptionExists("--symbols");
+    options.debugInfo = input.cmdOptionExists("-g");
     if (input.cmdOptionExists("--std")) options.standardLibrary = true;
     if (input.cmdOptionExists("--no-std")) options.standardLibrary = false;
     if (input.cmdOptionExists("--std-path")) {

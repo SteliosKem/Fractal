@@ -124,6 +124,32 @@ println("Hello from Fractal!");
     return true;
 }
 
+// <name>.debug.json (`-g`): each function's symbol, file and line, and where
+// its variables live ([rbp + offset]; `indirect`: the slot holds the
+// value's address), plus the globals. Debuggers use it to show variables,
+// since the assembly carries no DWARF variable information.
+static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::filesystem::path& root,
+                                Platform platform) {
+    auto symbol = [&](const std::string& name) { return platform == Platform::Mac ? "_" + name : name; };
+    json functions = json::array();
+    for (const DebugFunction& f : codeGenerator.debugFunctions()) {
+        json variables = json::array();
+        for (const DebugVariable& v : f.variables)
+            variables.push_back({{"name", v.name}, {"type", v.type}, {"line", v.line},
+                                 {"offset", v.offset}, {"size", v.size}, {"indirect", v.indirect}});
+        functions.push_back({{"name", f.name}, {"symbol", symbol(f.name)},
+                             {"file", f.file.empty() ? json(nullptr) : json((root / f.file).lexically_normal().string())},
+                             {"line", f.line}, {"variables", variables}});
+    }
+    json globals = json::array();
+    for (const GlobalVariable& g : codeGenerator.ir().globals) {
+        if (g.type.empty()) continue;
+        int64_t size = g.zeroBytes ? g.zeroBytes : (int64_t)g.values.size() * (int64_t)g.elementSize;
+        globals.push_back({{"name", g.name}, {"symbol", symbol(g.name)}, {"type", g.type}, {"size", size}});
+    }
+    return json{{"version", 1}, {"functions", functions}, {"globals", globals}}.dump(2) + "\n";
+}
+
 // Parses an architecture string to a Platform. Returns false on unknown values.
 static bool parseArchitecture(const std::string &arch, Platform &platform) {
     if (arch == "x86_64-intel-win") { platform = Platform::Win; return true; }
@@ -165,7 +191,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             const std::vector<std::filesystem::path> &libraries = {}) {
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
-    codeGenerator.setRegisterAllocation(options.registerAllocation);
+    codeGenerator.setRegisterAllocation(options.registerAllocation && !options.debugInfo);
+    codeGenerator.setDebugInfo(options.debugInfo);
     codeGenerator.setBoundsChecks(options.boundsChecks);
     codeGenerator.setSourceRoot(sourceRoot);
     IntelCodeEmission emitter{};
@@ -232,6 +259,11 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
         std::cout << '\n';
     }
 
+    // Line markers name files relative to this folder (a single file: its own).
+    std::error_code absError;
+    std::filesystem::path absoluteRoot = std::filesystem::absolute(
+        sourceRoot.empty() ? sourceFile.parent_path() : sourceRoot, absError);
+    if (options.debugInfo) emitter.setDebugLines(absoluteRoot);
     std::string asmOutput = emitter.emit(&codeGenerator.instructions(),
                                          codeGenerator.genObjects(), platform);
     if (options.verbose) std::cout << asmOutput;
@@ -243,16 +275,20 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     std::filesystem::path objPath = outDir / (stem + ".o");
 
     writeFile(asmOutput, asmPath);
+    if (options.debugInfo)
+        writeFile(debugMapJson(codeGenerator, absoluteRoot, platform), outDir / (stem + ".debug.json"));
 
     bool ok = false;
     std::filesystem::path binPath = outDir / (platform == Platform::Win ? stem + ".exe" : stem);
     if (platform == Platform::Win) {
-        ok = runCommand("nasm -f win64 " + quote(asmPath) + " -o " + quote(objPath),
+        ok = runCommand(std::string("nasm -f win64 ") + (options.debugInfo ? "-g -F cv8 " : "")
+                            + quote(asmPath) + " -o " + quote(objPath),
                         "Assembler (nasm)", errorHandler, options)
           && runCommand("gcc " + quote(objPath) + " -o " + quote(binPath),
                         "Linker (gcc)", errorHandler, options);
     } else {
-        ok = runCommand("nasm -f macho64 " + quote(asmPath) + " -o " + quote(objPath),
+        ok = runCommand(std::string("nasm -f macho64 ") + (options.debugInfo ? "-g -F dwarf " : "")
+                            + quote(asmPath) + " -o " + quote(objPath),
                         "Assembler (nasm)", errorHandler, options)
           && runCommand("arch -x86_64 gcc " + quote(objPath) + " -o " + quote(binPath),
                         "Linker (gcc)", errorHandler, options);
