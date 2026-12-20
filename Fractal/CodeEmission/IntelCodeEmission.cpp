@@ -426,7 +426,10 @@ namespace Fractal {
         line("    .byte 8                       # address size");
         line("    .uleb128 1");
         line("    .asciz \"Fractal\"");
-        line("    .short 0x8001                 # DW_LANG_Mips_Assembler");
+        // C, not assembly: gdb skips a function's prologue on stepping into
+        // it only outside assembly, and would show the parameters before
+        // they are stored. (lldb, on macOS, skips it either way.)
+        line("    .short 0x000c                 # DW_LANG_C99");
         line("    .asciz " + gasString(main.filename().string()));
         line("    .asciz " + gasString(main.parent_path().string()));
         line("    .secrel32 .Lfractal_line");
@@ -478,6 +481,11 @@ namespace Fractal {
                     line("    .sleb128 " + std::to_string((int64_t)row.line - current));
                     current = row.line;
                 }
+                // The body's first row: where a debugger stops on entering
+                // the function, after the prologue has set up rbp and stored
+                // the parameters (gdb only skips a prologue marked so).
+                if (&row == f->rows.data() + 1)
+                    line("    .byte 10                      # DW_LNS_set_prologue_end");
                 line("    .byte 1                       # DW_LNS_copy");
             }
             line("    .byte 0, 9, 2");
@@ -582,6 +590,8 @@ namespace Fractal {
                 }
                 if (previous) // DW_LNS_fixed_advance_pc
                     writeLine("    db 9\n    dw " + row.offset + " - " + previous->offset);
+                if (&row == f->rows.data() + 1) // the body's first row (see writeGasDwarf)
+                    writeLine("    db 10                   ; DW_LNS_set_prologue_end");
                 writeLine("    db 1                    ; DW_LNS_copy");
                 previous = &row;
             }
