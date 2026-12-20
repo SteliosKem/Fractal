@@ -187,6 +187,17 @@ TEST_CASE("lexer: line numbers advance on newlines") {
     CHECK_EQ((int)tokens[2].position.line, 3);
 }
 
+TEST_CASE("lexer: Windows (CRLF) line endings") {
+    bool err;
+    auto tokens = lex("a\r\nb // note\r\nc\r\n", err, "crlf");
+    CHECK(!err);
+    REQUIRE(tokens.size() == 4); // a b c EOF
+    CHECK_EQ(tokens[1].value, std::string("b"));
+    CHECK_EQ((int)tokens[0].position.line, 1);
+    CHECK_EQ((int)tokens[1].position.line, 2);
+    CHECK_EQ((int)tokens[2].position.line, 3);
+}
+
 TEST_CASE("lexer: unknown character reports an error") {
     bool err;
     auto tokens = lex("?", err, "unknown");

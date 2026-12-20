@@ -261,7 +261,7 @@ namespace Fractal {
     void IntelCodeEmission::writeSourceLine(uint32_t line, const std::string& file) {
         writeILine(sourceLineMarker(line, file));
         if (!m_debugLines || file.empty()) return;
-        std::filesystem::path path = m_debugRoot.empty() ? std::filesystem::path(file) : m_debugRoot / file;
+        std::filesystem::path path = debugPath(file);
         if (ownDwarf()) {
             if (m_debugFunctions.empty()) return;
             std::string offset = "__fractal_line_" + std::to_string(++m_debugLabel);
@@ -270,6 +270,19 @@ namespace Fractal {
             return;
         }
         writeLine("%line " + std::to_string(line) + "+0 " + path.lexically_normal().string());
+    }
+
+    // A name relative to the source folder, or (not there) a library file's
+    // name: `std.frc` is the standard library's, not one beside the program.
+    // A wrong path would break `nasm -F cv8`, which hashes each file it names.
+    std::filesystem::path IntelCodeEmission::debugPath(const std::string& file) const {
+        std::filesystem::path path = m_debugRoot.empty() ? std::filesystem::path(file) : m_debugRoot / file;
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) return path;
+        for (const auto& library : m_debugLibraries)
+            if (library.filename() == std::filesystem::path(file))
+                return std::filesystem::absolute(library, ec);
+        return path;
     }
 
     bool IntelCodeEmission::ownDwarf() const {

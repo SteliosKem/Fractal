@@ -21,8 +21,16 @@ namespace Fractal {
 		const std::string& output() const override;
 		// Debug info (`Fractal -g`): after each line marker, a NASM `%line`
 		// directive naming the absolute source file, so `nasm -g` writes a
-		// DWARF line table. Markers name files relative to `root`.
-		void setDebugLines(const std::filesystem::path& root) { m_debugRoot = root; m_debugLines = true; }
+		// DWARF line table. Markers name files relative to `root`, and files
+		// outside it (the standard library's, in `libraries`) by name.
+		void setDebugLines(const std::filesystem::path& root,
+		                   std::vector<std::filesystem::path> libraries = {}) {
+			m_debugRoot = root;
+			m_debugLibraries = std::move(libraries);
+			m_debugLines = true;
+		}
+		// The file on disk a line marker's name means (see setDebugLines).
+		std::filesystem::path debugPath(const std::string& file) const;
 	private:
 		// -- FROM INSTRUCTION LIST --
 		void emitInstruction(const Instruction* instruction);
@@ -75,6 +83,7 @@ namespace Fractal {
 		std::string m_output;
 		bool m_debugLines{ false };
 		std::filesystem::path m_debugRoot{};
+		std::vector<std::filesystem::path> m_debugLibraries{};
 		void writeSourceLine(uint32_t line, const std::string& file);
 
 		// DWARF line information written by the compiler itself (macOS). NASM's

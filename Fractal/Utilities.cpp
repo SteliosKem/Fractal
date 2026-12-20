@@ -31,7 +31,9 @@ std::string readLine(const std::filesystem::path &path, uint32_t lineIndex) {
 }
 
 void writeFile(const std::string &source, const std::filesystem::path &path) {
-    std::ofstream file{path};
+    // Binary: the bytes as given. In text mode Windows would turn each \n
+    // into \r\n, so what readFile (binary) reads back would differ.
+    std::ofstream file{path, std::ios::binary};
     if (!file.is_open()) {
         std::cerr << "writeFile: cannot open " << path << " for writing\n";
         return;

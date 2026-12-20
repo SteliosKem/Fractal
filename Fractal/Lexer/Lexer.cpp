@@ -86,6 +86,8 @@ namespace Fractal {
 				// If character is space or tab just advance
 			case ' ':
 			case '\t':
+			// The \r of a Windows (CRLF) line ending; the \n after it ends the line.
+			case '\r':
 				advance();
 				break;
 				// In case of a newline, increase the current line index

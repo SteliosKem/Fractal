@@ -128,7 +128,7 @@ println("Hello from Fractal!");
 // its variables live ([rbp + offset]; `indirect`: the slot holds the
 // value's address), plus the globals. Debuggers use it to show variables,
 // since the assembly carries no DWARF variable information.
-static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::filesystem::path& root,
+static std::string debugMapJson(const CodeGenerator& codeGenerator, const IntelCodeEmission& emitter,
                                 Platform platform) {
     auto symbol = [&](const std::string& name) { return assemblySymbol(name, platform); };
     json functions = json::array();
@@ -138,7 +138,7 @@ static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::f
             variables.push_back({{"name", v.name}, {"type", v.type}, {"line", v.line},
                                  {"offset", v.offset}, {"size", v.size}, {"indirect", v.indirect}});
         functions.push_back({{"name", f.name}, {"symbol", symbol(f.name)},
-                             {"file", f.file.empty() ? json(nullptr) : json((root / f.file).lexically_normal().string())},
+                             {"file", f.file.empty() ? json(nullptr) : json(emitter.debugPath(f.file).lexically_normal().string())},
                              {"line", f.line}, {"variables", variables}});
     }
     json globals = json::array();
@@ -274,7 +274,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     std::error_code absError;
     std::filesystem::path absoluteRoot = std::filesystem::absolute(
         sourceRoot.empty() ? sourceFile.parent_path() : sourceRoot, absError);
-    if (options.debugInfo) emitter.setDebugLines(absoluteRoot);
+    if (options.debugInfo) emitter.setDebugLines(absoluteRoot, libraries);
     std::string asmOutput = emitter.emit(&codeGenerator.instructions(),
                                          codeGenerator.genObjects(), platform);
     if (options.verbose) std::cout << asmOutput;
@@ -287,7 +287,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 
     writeFile(asmOutput, asmPath);
     if (options.debugInfo)
-        writeFile(debugMapJson(codeGenerator, absoluteRoot, platform), outDir / (stem + ".debug.json"));
+        writeFile(debugMapJson(codeGenerator, emitter, platform), outDir / (stem + ".debug.json"));
 
     bool ok = false;
     std::filesystem::path binPath = outDir / (platform == Platform::Win ? stem + ".exe" : stem);
