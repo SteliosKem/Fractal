@@ -92,6 +92,7 @@ public:
     void visit(VariableDefinition& node) override;
     void visit(ClassDefinition& node) override;
     void visit(EnumDefinition& node) override;
+    void visit(GenericDefinition& node) override;
     void visit(DecoratedDefinition& node) override;
 
 private:
@@ -159,6 +160,7 @@ private:
     void externalCall(Call& node);
     void compoundAssignment(Assignment& node);
     void pruneUnused();
+    IR::Value convertFloat(IR::Value value, const TypePtr& from, const TypePtr& to);
     // An enum whose variants carry values: tag at 0, value at payloadOffset.
     void buildEnumValue(const Place& place, EnumValue& value);
     // Checks the tag (exit 102 if it's another variant), then the place of

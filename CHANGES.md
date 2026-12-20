@@ -1976,6 +1976,203 @@ projects and `-f` builds are unchanged unless they opt in):
 
 ---
 
+# Bytes: real 1- and 2-byte integers, characters, string bytes
+
+- **Small integers:** `i8` / `u8` are 1 byte and `i16` / `u16` 2 bytes in
+  memory (locals, arrays, fields, globals). Before, they were stored as
+  `i32`, and integer literals didn't even convert to them. Like C, they
+  become `i32` in arithmetic, comparisons and unary operators, so `u8(200)
+  + 100` is 300; storing back wraps (`let b: u8 = 250; b += 10;` gives 4).
+  Passing one to `...` widens it to `i32`, as C does.
+- **Unsigned widening:** `u8` / `u16` / `u32` / `u64` now widen with zeros
+  (a new IR `ZeroExtend`, emitted as `movzx`, or a 32-bit `mov` for 32-bit
+  sources). Signed ones still widen with their sign (`movsx` / `movsxd`).
+- **Characters:** `'a'` is the `u8` 97, and escapes like `'\n'` work. A
+  literal must be exactly one byte: "A character literal holds one byte;
+  use "..." for a string". It used to fail in code generation.
+- **String bytes:** `s[i]` reads or writes a string's byte as a `u8`.
+  `str` converts to and from `(u8)`, a `[u8, N]` array converts to `str`,
+  and an array passed to `...` passes its first element's address, as C
+  does.
+- **Constants:** conversions wrap to the target's size and sign:
+  `u8(300)` is 44, `i8(200)` is -56, `u16(-1)` is 65535. The analyzer and
+  the IR share one `fitConstant`.
+- **Objects:** classes with small fields are laid out with their real
+  alignment, so sizes need not be multiples of 4. Copies, zeroing and
+  global object images now work byte by byte past the last 8-byte word.
+  Global images are emitted as bytes (`db`), and globals can be `db` / `dw`
+  too. C functions can't take or return an object whose size isn't a
+  multiple of 4 yet (an error says so).
+- **Standard library:** new `toUpper`, `toLower`, `trim` and `indexOfChar`,
+  written in Fractal with `s[i]`.
+
+**Tests: 375 → 383.**
+- **Analyzer (5):** sizes, promotion types and a class layout with small
+  fields; character literals and their two errors; conversions between
+  `str` and `(u8)`; constant wrapping; the C-object size error.
+- **IR (2):** zero- vs sign-extension; a string index loads one byte with
+  no scaling.
+- **End to end:** `Tests/programs/bytes.frc`, with and without register
+  allocation.
+- **Standard library:** the new string functions are added to its test.
+
+---
+
+# Floating point
+
+`f32` and `f64` now compile (they used to fail in code generation).
+
+- **Literals:** `1.5`, `1e-3` are `f64`; `f32(1.5)` is an `f32`.
+- **Operators:** `+ - * /`, comparisons and unary `-`. Comparisons follow
+  IEEE: NaN is unequal to everything (`nan != nan` is true; every other
+  comparison with NaN is false). `%`, bitwise operators, `~` and using a
+  float as a condition are errors.
+- **Conversions:** integers convert to floats implicitly (`let x: f64 = 1;`,
+  `x * 2`), and `f32` with `f64` gives `f64`. A float converts to an integer
+  only with a cast, rounding toward zero (`i64(-7.9)` is -7); assigning one
+  to an integer is an error, and so is `n += 0.5` on an integer.
+- **Constants** fold: `const A: f64 = 1.5 * 2.0 + 1;`, `f32(0.5)`,
+  `i32(-7.9)`, `1.5 < 2.0`.
+- **C functions:** float arguments go in SSE registers and float results
+  come back in `xmm0`, by each platform's rules.
+  - System V: `xmm0`-`xmm7`, then the stack; `al` holds the count for
+    variadic calls.
+  - Windows: `xmm<position>`, and the general register too.
+
+  So `printf("%f", x)`, `sqrt(x)` and `pow(x, y)` work, and `f32`
+  arguments to `...` become `f64`, as in C. C objects with float fields are
+  still rejected.
+
+## How
+
+- **Storage:** a float is stored as its bits: in general registers, stack
+  slots, fields, arrays and constants, like an integer of its size. So
+  copies, loads, stores, objects and calls between Fractal functions needed
+  no change, and neither did the register allocator.
+- **New IR operations:** `FAdd`, `FSub`, `FMul`, `FDiv`, `FCompare`,
+  `FNegate`, `IntToFloat`, `FloatToInt`, `FloatConvert`.
+  - Arithmetic loads its operands into `xmm0` / `xmm1` (`movq`, or `movsd`
+    / `movss` from memory), computes with the scalar SSE instruction
+    (`addsd`, `addss`, ...) and moves the result back.
+  - `FCompare` uses `ucomisd` with `seta` / `setae` (operands swapped for
+    `<` / `<=`), and `sete & setnp` / `setne | setp` for `==` / `!=`.
+  - `FNegate` flips the sign bit.
+  - Conversions use `cvtsi2sd`, `cvttsd2si`, `cvtsd2ss` and their `ss`
+    forms. Unsigned integers are zero-extended to 64 bits first, and small
+    ones widened to 32.
+- **Code generator:** `xmm0`-`xmm7` are registers in the code generator
+  (never allocated). A `TextInstruction` emits SSE instructions as written.
+- **C calls:** `Instruction::argFloat` / `floatResult` mark a C call's
+  float arguments and result; `lowerCall` places them by the platform's
+  rules.
+- **Standard library:** `std/c.frc` declares `math.h` (`sqrt`, `pow`,
+  `sin`, `floor`, `fmod`, `strtod`, ...); `std.frc` adds `printFloat`,
+  `printlnFloat` and `parseFloat`.
+
+## Tests: 383 → 389
+
+- **Analyzer (3):** float types and mixing; the six things floats can't
+  do; constant folding.
+- **IR (2):** float operations; float flags on C calls (including `...`).
+- **End to end:** `Tests/programs/floats.frc`, with and without register
+  allocation. It covers NaN, conversions, `f32`, fields with float initial
+  values, `[f64]` parameters, a Fractal function with 10 float parameters,
+  C's math functions, and `snprintf` with 10 floats (8 in registers, 2 on
+  the stack).
+- **Standard library:** its test covers the float functions.
+
+---
+
+# Generics
+
+Classes, enums and functions take type parameters:
+
+```frc
+class Box<T> { public value: T; }
+enum Option<T> { Some(T), None }
+fn largest<T>(a: T, b: T): T { if a > b => return a; return b; }
+
+let b: Box<i64>;
+let o = Option.Some(5);                  // Option<i32>
+let none: Option<i64> = Option.None;
+let m = largest(3, 9);                   // largest<i32>
+let n = largest::<i64>(3, 9);
+let p = Box::<f64> { value: 2.5 };
+```
+
+## Rules
+
+- **Types:** `Name<Type, ...>`, nesting included (`Box<Box<i32>>`: the `>>`
+  is split).
+- **In expressions:** explicit type arguments are written `Name::<Type>`,
+  then a call, an object literal or `.Variant`. `max<i64>(...)` would read
+  as comparisons.
+- **Inference:**
+  - A generic function's type arguments come from its arguments; numbers
+    combine like arithmetic (the wider integer, a float over an integer).
+  - A generic enum's come from the value it carries (`Option.Some(5)`), or
+    from the type the value is going to: a declared variable, an
+    assignment's target, or the function's return type
+    (`let x: Option<i64> = Option.None;`).
+  - When nothing decides them, an error suggests the explicit form.
+- **`T(x)`** inside a template converts to `T`'s type.
+- **Lazy methods:** a generic class's methods are checked and compiled only
+  if something calls them, so `List<Point>` works even though `List.sort`
+  uses `<`.
+- **Errors in a template's code** carry a note naming the instance and
+  where it was made: "In 'largest<P>', made here".
+- **Other errors:** a missing or wrong number of type arguments, type
+  arguments on a non-generic type, conflicting inferred types, and type
+  parameters on methods.
+
+## How
+
+- **Templates:** the parser turns a definition with `<T, ...>` after its
+  name into a `GenericDefinition`. That node holds its parameters, its own
+  tokens, and a parse of the template with the parameters as plain names,
+  which is used to infer types from function parameters and enum payloads.
+- **Instances:** the analyzer makes an instance per distinct list of type
+  arguments (`instantiate`). It parses the template's tokens again with
+  each parameter replaced by its type (`Parser::instantiate`; `parseType`
+  substitutes) and renames the definition to `Box<i64>`. It then declares
+  the instance like any definition: its types, layout and signatures
+  immediately, its body after the program's own code. Instances join the
+  program's definitions, so the rest of the compiler needs nothing new.
+  - Instances are cached by name.
+  - Instances that keep making deeper ones stop at depth 32, with an error.
+  - Instances made from library templates count as library code, and are
+    left out when unused.
+- **Lazy methods:** a generic class's methods are marked `lazy`. A method
+  call queues its body for checking; the IR builder skips methods that
+  were never checked.
+- **Symbols:** instance names like `Box<i64>.get` are kept in the IR. In the
+  assembly, characters NASM symbols can't hold become `$` plus their hex
+  code. Source names never contain `$`, so this can't clash.
+- **`ErrorHandler::addNoteToErrorsFrom`** adds the instance note to the
+  errors found while checking an instance.
+
+## Standard library
+
+- **`min`, `max` and `clamp` are generic:** they work on any number type.
+  `min(3, 9)` is now an `i32`; it was an `i64` before.
+- **New `sizeOf::<T>()`:** the size of a `T`, taken from pointer arithmetic.
+- **New generic `List<T>`:** `push`, `pop`, `get`, `set`, `at` (an
+  element's address), `size`, `isEmpty`, `indexOf`, `contains`, `sum`,
+  `reverse`, `sort`, `clear` and `release`. `I64List` and `StrList` stay.
+
+## Tests: 389 → 401
+
+- **Parser (3):** templates, type arguments in types and expressions (with
+  `>>`), methods with type parameters.
+- **Analyzer (5):** one instance per type; inferred, widened, given and
+  expected type arguments; six errors; the instance note; lazy methods.
+- **IR (1):** instance names; an unused method left out.
+- **End to end:** `Tests/programs/generics.frc`, with and without register
+  allocation.
+- **Projects (1):** a generic defined in one file and used in two others.
+- **Standard library (1):** `List<T>` with `i32`, `str`, `Point` (changed
+  through `at`) and `f64`, plus the generic `min`, `max` and `clamp`, and
+  `sizeOf`.
 # `-g`: debug builds
 
 For debuggers (Fractal Editor drives LLDB with it):

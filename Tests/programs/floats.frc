@@ -1,0 +1,77 @@
+<define>
+
+// Floats: f64 / f32 arithmetic, comparisons (NaN), conversions, constants,
+// fields, arrays, parameters, results, and C's math and printf-style calls
+// (floats in xmm registers, more than 8 of them).
+
+class Point {
+    public x: f64;
+    public y: f64 = 1.5;
+}
+
+const PI: f64 = 3.14159265358979;
+const HALF: f32 = f32(0.5);
+
+fn area(r: f64): f64 {
+    return PI * r * r;
+}
+
+fn length(p: Point): f64 {
+    return sqrt(p.x * p.x + p.y * p.y);
+}
+
+fn average(values: [f64]): f64 {
+    let total = 0.0;
+    let i: i64 = 0;
+    while i < values.size => {
+        total += values[i];
+        i += 1;
+    }
+    return total / values.size;
+}
+
+fn sum10(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64): f64 {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+
+<!define>
+
+<external>
+fn sqrt(x: f64): f64;
+fn pow(x: f64, y: f64): f64;
+fn floor(x: f64): f64;
+fn sqrtf(x: f32): f32;
+fn snprintf(buffer: str, size: i64, format: str, ...): i32;
+fn strcmp(a: str, b: str): i32;
+fn malloc(size: i64): (null);
+<!external>
+
+let x = 1.5;
+let y: f64 = 2;
+if x * y + 1 != 4.0 => return 1;
+if i64(area(2.0) * 1000) != 12566 => return 2;
+if length(Point { x: 3.0, y: 4.0 }) != 5.0 => return 3;
+if pow(2.0, 10.0) != 1024.0 or floor(-1.5) != -2.0 => return 4;
+
+let f: f32 = 2.5;
+if f * 2 != f32(5.0) or sqrtf(f32(9.0)) != f32(3.0) or HALF + HALF != 1.0 => return 5;
+
+if !(x < y) or x > y or !(x <= 1.5) or x >= 2.0 or x != 1.5 => return 6;
+let nan = 0.0 / 0.0;
+if nan == nan or !(nan != nan) or nan < 1.0 or nan > 1.0 => return 7;
+
+if i64(-7.9) != -7 or i32(3.99) != 3 or f64(7) / 2 != 3.5 or f64(u8(200)) != 200.0 => return 8;
+
+let values = [1.0, 2.0, 4.5];
+if average(values) != 2.5 or -x != -1.5 => return 9;
+if sum10(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0) != 55.0 => return 10;
+
+// A C variadic function with 10 floats: 8 in xmm registers, 2 on the stack.
+let text: str = malloc(128);
+snprintf(text, 128, "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f|%d",
+         1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 42);
+if strcmp(text, "1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0|42") != 0 => return 11;
+
+let p: Point;
+if p.y != 1.5 => return 12;
+return 42;

@@ -179,6 +179,8 @@ namespace Fractal {
 	public:
 		Token classToken;
 		std::vector<ObjectLiteralField> fields;
+		// `List::<i64> { }`: the generic class's type arguments.
+		std::vector<TypePtr> typeArgs;
 	};
 
 	// `Node.Value2("text")` / `Node.Empty` for an enum whose variants carry
@@ -273,6 +275,8 @@ namespace Fractal {
 
 	public:
 		Token idToken;
+		// `Option::<i64>` (before `.None`): explicit type arguments.
+		std::vector<TypePtr> typeArgs;
 	};
 
 	class Assignment : public Expression {
@@ -424,6 +428,8 @@ namespace Fractal {
 	public:
 		Token funcToken;
 		ArgumentList argumentList;
+		// `max::<i64>(...)`: explicit type arguments of a generic function.
+		std::vector<TypePtr> typeArgs;
 		// The callee's signature, set by the SemanticAnalyzer. The IRBuilder
 		// uses it to pass array arguments as (pointer, size).
 		std::shared_ptr<const FunctionType> calleeType;
@@ -668,6 +674,11 @@ namespace Fractal {
 		std::string methodName{};
 		// `fn printf(fmt: str, ...)`: more arguments may follow (C functions).
 		bool variadic{ false };
+		// A method of a generic class's instance: checked and compiled only
+		// once something calls it (`analyzed`), so `List<Point>` works even if
+		// `List.sort` compares with `<`.
+		bool lazy{ false };
+		bool analyzed{ false };
 		// Defined in a standard library file (unused ones are left out).
 		bool fromLibrary{ false };
 	};
@@ -729,6 +740,34 @@ namespace Fractal {
 		StructLayout layout;
 	};
 
+	// `class List<T> { ... }`, `enum Option<T> { ... }`, `fn max<T>(...)`: a
+	// template. Its tokens are parsed again for each instance, with the type
+	// parameters replaced (Parser::instantiate); the analyzer makes instances
+	// as types and calls need them.
+	class GenericDefinition : public Definition {
+	public:
+		enum class Kind { Class, Enum, Function };
+		GenericDefinition(Kind kind, const Token& nameToken, std::vector<Token> parameters,
+		                  std::vector<Token> tokens, DefinitionPtr templateDefinition)
+			: kind{ kind }, nameToken{ nameToken }, parameters{ std::move(parameters) },
+			  tokens{ std::move(tokens) }, templateDefinition{ std::move(templateDefinition) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "=>  Generic '" << nameToken.value << "<";
+			for (size_t i = 0; i < parameters.size(); i++) std::cout << (i ? ", " : "") << parameters[i].value;
+			std::cout << ">'\n";
+		}
+		std::string getName() const override { return nameToken.value; }
+	public:
+		Kind kind;
+		Token nameToken;
+		std::vector<Token> parameters;
+		std::vector<Token> tokens;            // the whole definition, ending in EOF
+		DefinitionPtr templateDefinition;     // parsed once with the parameters as names
+		bool fromLibrary{ false };
+	};
+
 	enum class ClassDecoration {
 		Public,
 		Private,
@@ -742,6 +781,7 @@ namespace Fractal {
 		ClassDefinition(const Token& nameToken, MemberList definitions)
 			: className{ nameToken.value }, nameToken{ nameToken }, definitions{ std::move(definitions) } {}
 		STMT_ACCEPT()
+		std::string getName() const override { return className; }
 		void print(uint8_t indent = 0) const override {
 			std::cout << "=>  " << "Class '" << className << "': {\n";
 			for (auto& [definition, decoration] : definitions) {

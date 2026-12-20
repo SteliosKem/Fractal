@@ -5,9 +5,11 @@
 // static_pointer_cast) and reports errors through m_ok rather than returning
 // bool down a deep call chain.
 
+#include <bit>
 #include <map>
 #include <set>
 #include "SemanticAnalyzer.h"
+#include "Parser/Parser.h"
 #include "Parser/Nodes.h"
 
 namespace Fractal {
@@ -68,13 +70,75 @@ static Position exprPosition(Expression* e) {
 // Folds the constant expressions allowed as global initializers: integer
 // and bool literals, `&null`, unary and binary operators on constants (no
 // division by zero), and analyzer-inserted casts.
+static bool evalConstant(Expression* e, int64_t& out);
+
+// Folds a constant float expression (literals, integers converted to
+// floats, unary minus, + - * /).
+static bool evalFloat(Expression* e, double& out) {
+    if (auto* n = dynamic_cast<FloatLiteral*>(e)) { out = n->value; return true; }
+    if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (isFloatType(n->expr->expressionType)) {
+            if (!evalFloat(n->expr.get(), out)) return false;
+        } else {
+            int64_t value = 0;
+            if (!evalConstant(n->expr.get(), value)) return false;
+            out = isUnsignedType(n->expr->expressionType) ? (double)(uint64_t)value : (double)value;
+        }
+        if (isFundamental(n->target, BasicType::F32)) out = (float)out;
+        return true;
+    }
+    if (auto* n = dynamic_cast<UnaryOperation*>(e); n && n->operatorToken.type == MINUS) {
+        if (!evalFloat(n->expression.get(), out)) return false;
+        out = -out;
+        return true;
+    }
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
+        double a = 0, b = 0;
+        if (!evalFloat(n->left.get(), a) || !evalFloat(n->right.get(), b)) return false;
+        switch (n->operatorToken.type) {
+        case PLUS: out = a + b; break;
+        case MINUS: out = a - b; break;
+        case STAR: out = a * b; break;
+        case SLASH: out = a / b; break;
+        default: return false;
+        }
+        if (isFundamental(n->expressionType, BasicType::F32)) out = (float)out;
+        return true;
+    }
+    int64_t value = 0;
+    if (evalConstant(e, value)) { out = (double)value; return true; }
+    return false;
+}
+
+// A float's bits as an integer constant (how floats are stored and moved).
+static int64_t floatBits(double value, const TypePtr& type) {
+    if (isFundamental(type, BasicType::F32)) return (int64_t)std::bit_cast<uint32_t>((float)value);
+    return std::bit_cast<int64_t>(value);
+}
+
 static bool evalConstant(Expression* e, int64_t& out) {
+    // A float constant is folded as a number, then kept as its bits.
+    if (e && e->expressionType && isFloatType(e->expressionType)) {
+        double value = 0;
+        if (!evalFloat(e, value)) return false;
+        out = floatBits(value, e->expressionType);
+        return true;
+    }
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
+    if (auto* n = dynamic_cast<CharacterLiteral*>(e)) {
+        out = n->value.empty() ? 0 : (uint8_t)n->value[0];
+        return true;
+    }
     if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
     if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (n->expr->expressionType && isFloatType(n->expr->expressionType)) { // toward zero
+            double value = 0;
+            if (!evalFloat(n->expr.get(), value)) return false;
+            out = fitConstant((int64_t)value, n->target);
+            return true;
+        }
         if (!evalConstant(n->expr.get(), out)) return false;
-        if (isBoolType(n->target)) out = out != 0;
-        else if (typeSize(n->target) == Size::DWord && !isPointerType(n->target)) out = (int32_t)out;
+        out = fitConstant(out, n->target);
         return true;
     }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
@@ -87,6 +151,19 @@ static bool evalConstant(Expression* e, int64_t& out) {
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
         int64_t a = 0, b = 0;
         if (n->leftScale != 1 || n->rightScale != 1 || n->resultDivisor != 1) return false; // pointers
+        if (n->left->expressionType && isFloatType(n->left->expressionType)) { // a float comparison
+            double x = 0, y = 0;
+            if (!evalFloat(n->left.get(), x) || !evalFloat(n->right.get(), y)) return false;
+            switch (n->operatorToken.type) {
+            case LESS: out = x < y; return true;
+            case LESS_EQUAL: out = x <= y; return true;
+            case GREATER: out = x > y; return true;
+            case GREATER_EQUAL: out = x >= y; return true;
+            case EQUAL_EQUAL: out = x == y; return true;
+            case BANG_EQUAL: out = x != y; return true;
+            default: return false;
+            }
+        }
         if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
         bool wide = typeSize(n->expressionType) == Size::QWord;
         int bits = wide ? 64 : 32;
@@ -261,6 +338,23 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
         auto user = std::static_pointer_cast<const UserDefinedType>(type);
         if (user->layout) return true;
         const Position& written = user->position.sourceFilePath.empty() ? pos : user->position;
+        // `List<i64>`: the instance of a generic class or enum.
+        if (auto g = m_genericTypes.find(user->name); g != m_genericTypes.end()) {
+            if (user->typeArgs.empty()) {
+                m_errorHandler->reportError({"'" + user->name + "' is generic: write " + user->name + "<"
+                                                 + parameterList(*g->second) + ">",
+                                             written});
+                return false;
+            }
+            Definition* instance = instantiate(*g->second, user->typeArgs, written);
+            if (!instance) return false;
+            type = std::make_shared<UserDefinedType>(instance->getName(), nullptr, user->position);
+            return validateType(type, pos);
+        }
+        if (!user->typeArgs.empty()) {
+            m_errorHandler->reportError({"'" + user->name + "' is not generic: it takes no type arguments", written});
+            return false;
+        }
         auto cls = m_userDefinedTypes.find(user->name);
         if (cls == m_userDefinedTypes.end()) {
             if (auto e = m_enums.find(user->name); e != m_enums.end()) {
@@ -397,6 +491,21 @@ static std::string signatureOf(const std::string& name, const ParameterList& par
 }
 
 void SemanticAnalyzer::declareTypes(Definition* d) {
+    if (auto* g = dynamic_cast<GenericDefinition*>(d)) {
+        if (g->kind == GenericDefinition::Kind::Function) {
+            if (m_genericFunctions.count(g->nameToken.value)) {
+                m_errorHandler->reportError({"Function '" + g->nameToken.value + "' is already defined",
+                                             g->nameToken.position});
+                m_ok = false;
+                return;
+            }
+            m_genericFunctions[g->nameToken.value] = g;
+            return;
+        }
+        if (typeNameTaken(g->nameToken, g->kind == GenericDefinition::Kind::Class ? "Class" : "Enum")) return;
+        m_genericTypes[g->nameToken.value] = g;
+        return;
+    }
     if (auto* e = dynamic_cast<EnumDefinition*>(d)) {
         declareEnum(*e);
         return;
@@ -597,6 +706,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         return;
     }
     if (classNameClash("Function", f->nameToken)) return;
+    if (auto g = m_genericFunctions.find(f->nameToken.value); g != m_genericFunctions.end()) {
+        m_errorHandler->reportError({"Function '" + f->nameToken.value + "' is already defined",
+                                     f->nameToken.position,
+                                     {{"'" + f->nameToken.value + "' was first defined here (generic)",
+                                       g->second->nameToken.position}}});
+        m_ok = false;
+        return;
+    }
 
     if (!validateType(f->returnType, f->nameToken.position)) { m_ok = false; return; }
     if (isArrayType(f->returnType)) {
@@ -607,6 +724,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     }
     // C functions take and return objects with the platform's C rules (see
     // IRBuilder::externalCall), which only cover integer fields here.
+    if (m_declaringExternal && isStructType(f->returnType) && typeByteSize(f->returnType) % 4 != 0) {
+        m_errorHandler->reportError({"External function '" + f->nameToken.value + "' returns a "
+                                         + std::to_string(typeByteSize(f->returnType))
+                                         + "-byte object; C objects whose size isn't a multiple of 4 aren't supported yet",
+                                     f->nameToken.position});
+        m_ok = false;
+        return;
+    }
     if (m_declaringExternal && isStructType(f->returnType) && containsFloat(f->returnType)) {
         m_errorHandler->reportError({"External function '" + f->nameToken.value
                                          + "' cannot return an object with floating-point fields",
@@ -621,6 +746,14 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         if (m_declaringExternal && structLayout(param->type) && structLayout(param->type)->enumInfo) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
                                              + f->nameToken.value + "' cannot take an enum with values; C has no such type",
+                                         param->nameToken.position});
+            m_ok = false;
+            return;
+        }
+        if (m_declaringExternal && isStructType(param->type) && typeByteSize(param->type) % 4 != 0) {
+            m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
+                                             + f->nameToken.value + "' is a " + std::to_string(typeByteSize(param->type))
+                                             + "-byte object; C objects whose size isn't a multiple of 4 aren't supported yet",
                                          param->nameToken.position});
             m_ok = false;
             return;
@@ -693,6 +826,14 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_globalTable.clear();
     m_userDefinedTypes.clear();
     m_enums.clear();
+    m_genericTypes.clear();
+    m_genericFunctions.clear();
+    m_instances.clear();
+    m_instanceCache.clear();
+    m_instanceOrigins.clear();
+    m_pendingBodies.clear();
+    m_lazyMethods.clear();
+    m_instantiationDepth = 0;
     m_localStack.clear();
     m_loopStack.clear();
     m_currentFunction = nullptr;
@@ -751,6 +892,31 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     }
     popScope();
 
+    // Generic instances: their bodies (and the methods called so far, which
+    // may make more instances and call more methods).
+    for (size_t i = 0; i < m_pendingBodies.size(); i++) {
+        Definition* body = m_pendingBodies[i];
+        m_ok = true;
+        m_localStack.clear();
+        m_loopStack.clear();
+        m_currentFunction = nullptr;
+        size_t errorsBefore = m_errorHandler->errors().size();
+        body->accept(*this);
+        failed |= !m_ok;
+        if (m_errorHandler->errors().size() > errorsBefore) {
+            // Say which instance the errors are in (they point at the template).
+            std::string instance = body->getName();
+            for (const auto& [key, origin] : m_instanceOrigins)
+                if (instance == key || instance.rfind(key + ".", 0) == 0) {
+                    m_errorHandler->addNoteToErrorsFrom(errorsBefore,
+                        {"In '" + key + "', made here", origin.position});
+                    break;
+                }
+        }
+    }
+    for (auto& instance : m_instances) m_program->definitions.push_back(std::move(instance));
+    m_instances.clear();
+
     recordLayouts();
     m_ok = !failed;
     return m_ok;
@@ -791,16 +957,26 @@ void SemanticAnalyzer::visit(IntegerLiteral& node) {
     node.expressionType = fundamental(fits32 ? BasicType::I32 : BasicType::I64);
 }
 
+// `1.5`: an f64 (`f32(1.5)` for an f32).
 void SemanticAnalyzer::visit(FloatLiteral& node) {
-    node.expressionType = fundamental(BasicType::F32);
+    node.expressionType = fundamental(BasicType::F64);
 }
 
 void SemanticAnalyzer::visit(StringLiteral& node) {
     node.expressionType = fundamental(BasicType::String);
 }
 
+// `'a'`: a u8 holding the character's byte (escapes like '\n' count as one).
 void SemanticAnalyzer::visit(CharacterLiteral& node) {
-    node.expressionType = fundamental(BasicType::Character);
+    if (node.value.size() != 1) {
+        m_errorHandler->reportError({node.value.empty()
+                                         ? "A character literal needs one character"
+                                         : "A character literal holds one byte; use \"...\" for a string",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
+    node.expressionType = fundamental(BasicType::U8);
 }
 
 void SemanticAnalyzer::visit(NullPointer& node) {
@@ -910,6 +1086,9 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     }
     if (isBoolType(l)) cast(&node.left, fundamental(BasicType::I32));
     if (isBoolType(r)) cast(&node.right, fundamental(BasicType::I32));
+    // Like C, integers smaller than 4 bytes (u8, i16, ...) work as i32.
+    promoteSmall(&node.left);
+    promoteSmall(&node.right);
     const TypePtr& lt = node.left->expressionType;
     const TypePtr& rt = node.right->expressionType;
 
@@ -929,6 +1108,19 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
             return;
         }
         node.expressionType = fundamental(BasicType::Bool);
+        return;
+    }
+
+    // Floats: `+ - * /` and comparisons, with an integer side converted to
+    // the float type (and f32 to f64 when the other side is f64).
+    if (isFloatType(lt) || isFloatType(rt)) {
+        bool arithmetic = op == PLUS || op == MINUS || op == STAR || op == SLASH;
+        if ((!arithmetic && !isComparison(op)) || !isArithmeticType(lt) || !isArithmeticType(rt)) return fail();
+        TypePtr type = isFundamental(lt, BasicType::F64) || isFundamental(rt, BasicType::F64)
+                           ? fundamental(BasicType::F64) : fundamental(BasicType::F32);
+        if (!sameType(lt, type)) cast(&node.left, type);
+        if (!sameType(node.right->expressionType, type)) cast(&node.right, type);
+        node.expressionType = isComparison(op) ? fundamental(BasicType::Bool) : type;
         return;
     }
 
@@ -1005,6 +1197,7 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
 
     if (node.operatorToken.type != BANG && isBoolType(node.expression->expressionType))
         cast(&node.expression, fundamental(BasicType::I32)); // `-b`, `~b`: as an integer
+    if (node.operatorToken.type != BANG) promoteSmall(&node.expression);
     const TypePtr& t = node.expression->expressionType;
     if (node.operatorToken.type == BANG) {
         // Logical not: a bool, number or pointer; the result is a bool.
@@ -1012,6 +1205,9 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
             node.expressionType = fundamental(BasicType::Bool);
             return;
         }
+    } else if (node.operatorToken.type == MINUS && isFloatType(t)) {
+        node.expressionType = t;
+        return;
     } else if ((bool)isNumType(t)) {
         // `-x` and `~x` keep the operand's type.
         node.expressionType = t;
@@ -1084,9 +1280,15 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
         for (size_t i = paramList.size(); i < argList.size(); i++) {
             ExpressionPtr& extra = argList[i]->expression;
             const TypePtr type = extra->expressionType;
-            if (isBoolType(type) || isEnumType(type)) {
-                cast(&extra, fundamental(BasicType::I32));
-            } else if (!(bool)isNumType(type) && !isPointerType(type)
+            if (isBoolType(type) || isEnumType(type)
+                || ((bool)isNumType(type) && (int)isNumType(type) < (int)Size::DWord)) {
+                cast(&extra, fundamental(BasicType::I32)); // C's promotion
+            } else if (isArrayType(type) && std::static_pointer_cast<const ArrayType>(type)->size > 0) {
+                // An array passes its first element's address, as in C.
+                cast(&extra, std::make_shared<PointerType>(std::static_pointer_cast<const ArrayType>(type)->arrayType));
+            } else if (isFundamental(type, BasicType::F32)) {
+                cast(&extra, fundamental(BasicType::F64)); // C's promotion
+            } else if (!isArithmeticType(type) && !isPointerType(type)
                        && !isFundamental(type, BasicType::String)) {
                 m_errorHandler->reportError(
                     {"Argument " + std::to_string(i + 1 - hidden) + " of '" + callee + "' is a '"
@@ -1141,6 +1343,15 @@ void SemanticAnalyzer::visit(Call& node) {
             ExpressionPtr converted = std::move(cast);
             analyze(converted);
             if (m_ok) m_replacement = std::move(converted);
+            return;
+        }
+    }
+
+    // A generic function: its instance for these types (given, or inferred
+    // from the arguments).
+    if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
+        if (auto g = m_genericFunctions.find(node.funcToken.value); g != m_genericFunctions.end()) {
+            callGeneric(node, *g->second);
             return;
         }
     }
@@ -1248,7 +1459,10 @@ void SemanticAnalyzer::visit(Assignment& node) {
         if (!m_ok) return;
         if (!checkArrayLiteral(*literal, node.left->expressionType, "the array")) return;
     } else {
+        TypePtr saved = m_expectedType;
+        m_expectedType = node.left->expressionType; // `x = Option.None;`
         analyze(node.right);
+        m_expectedType = saved;
     }
     if (!m_ok) return;
 
@@ -1326,6 +1540,11 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
         m_ok = false;
         return;
     }
+    // A generic class's method is checked once something calls it.
+    if (auto lazy = m_lazyMethods.find(method->symbol); lazy != m_lazyMethods.end()) {
+        m_pendingBodies.push_back(lazy->second);
+        m_lazyMethods.erase(lazy);
+    }
     auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
     referTo(call->funcToken.position, symbol->second.symbolId);
     typeAt(call->funcToken.position, funcType->returnType);
@@ -1359,6 +1578,20 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
 }
 
 void SemanticAnalyzer::visit(ObjectLiteral& node) {
+    // `List::<i64> { }`: an instance of a generic class.
+    if (auto g = m_genericTypes.find(node.classToken.value); g != m_genericTypes.end()) {
+        if (node.typeArgs.empty()) {
+            m_errorHandler->reportError({"'" + node.classToken.value + "' is generic: write "
+                                             + node.classToken.value + "::<" + parameterList(*g->second) + "> { ... }",
+                                         node.classToken.position});
+            m_ok = false;
+            return;
+        }
+        Definition* instance = instantiate(*g->second, node.typeArgs, node.classToken.position);
+        if (!instance) { m_ok = false; return; }
+        node.classToken.value = instance->getName();
+        node.typeArgs.clear();
+    }
     auto cls = m_userDefinedTypes.find(node.classToken.value);
     if (cls == m_userDefinedTypes.end()) {
         m_errorHandler->reportError({"Unknown class '" + node.classToken.value + "'",
@@ -1500,6 +1733,11 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
             analyzeEnumValue(node, *e->second);
             return;
         }
+        if (auto g = m_genericTypes.find(id->idToken.value);
+            g != m_genericTypes.end() && g->second->kind == GenericDefinition::Kind::Enum) {
+            analyzeGenericEnumValue(node, *g->second);
+            return;
+        }
     }
     if (!isLvalue(node.left.get()) && !dynamic_cast<ObjectLiteral*>(node.left.get())) {
         m_errorHandler->reportError(
@@ -1606,6 +1844,8 @@ void SemanticAnalyzer::visit(CastExpression& node) {
     auto integer = [](const TypePtr& t) { return (bool)isNumType(t); };
     bool allowed = sameType(from, to)
         || (integer(from) && integer(to))
+        || (isArithmeticType(from) && isFloatType(to))  // to a float
+        || (isFloatType(from) && integer(to))           // a float toward zero
         || (isBoolType(to) && (integer(from) || isPointerType(from)))
         || (isBoolType(from) && integer(to))
         || (isPointerType(from) && typeSize(to) == Size::QWord && integer(to))
@@ -1678,6 +1918,8 @@ void SemanticAnalyzer::visit(IndexExpression& node) {
     TypePtr element;
     if (isArrayType(base)) {
         element = std::static_pointer_cast<const ArrayType>(base)->arrayType;
+    } else if (isFundamental(base, BasicType::String)) {
+        element = fundamental(BasicType::U8); // a string's bytes
     } else if (isPointerType(base)
                && !isFundamental(std::static_pointer_cast<const PointerType>(base)->pointingType,
                                  BasicType::Null)) {
@@ -1908,7 +2150,12 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
         return;
     }
 
-    analyze(node.expression);
+    {
+        TypePtr saved = m_expectedType;
+        m_expectedType = m_currentFunction->returnType; // `return Option.None;`
+        analyze(node.expression);
+        m_expectedType = saved;
+    }
     if (!m_ok) return;
 
     Position valuePos = exprPosition(node.expression.get());
@@ -2018,6 +2265,7 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
         m_ok = false;
     }
 
+    node.analyzed = true;
     m_currentFunction = nullptr;
     m_currentClass = nullptr;
     m_inTopLevelMain = m_inFileCode = false;
@@ -2090,7 +2338,10 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             return;
         }
     } else if (node.initializer) {
+        TypePtr saved = m_expectedType;
+        if (!isFundamental(node.variableType, BasicType::None)) m_expectedType = node.variableType;
         analyze(node.initializer);
+        m_expectedType = saved;
         if (!m_ok) return;
 
         // `let b = a;` copies the array; its size must be known here.
@@ -2253,6 +2504,9 @@ bool SemanticAnalyzer::typeNameTaken(const Token& name, const std::string& kind)
     } else if (auto e = m_enums.find(name.value); e != m_enums.end()) {
         first = &e->second->nameToken.position;
         firstKind = "Enum";
+    } else if (auto g = m_genericTypes.find(name.value); g != m_genericTypes.end()) {
+        first = &g->second->nameToken.position;
+        firstKind = g->second->kind == GenericDefinition::Kind::Class ? "Class" : "Enum";
     }
     if (!first) return false;
     std::vector<Note> notes;
@@ -2348,7 +2602,8 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
 // `Color.Red` becomes the constant itself (typed Color); see analyze().
 // For an enum whose variants carry values, `Node.Value2(x)` / `Node.Empty`
 // becomes an EnumValue object.
-void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition) {
+void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition,
+                                         bool payloadAnalyzed) {
     const EnumInfo& info = definition.info;
     auto* enumName = static_cast<Identifier*>(node.left.get());
     if (SymbolIndex* symbols = index())
@@ -2408,7 +2663,7 @@ void SemanticAnalyzer::analyzeEnumValue(MemberAccess& node, const EnumDefinition
             m_arrayLiteralHasTarget = savedTarget;
             if (!m_ok || !checkArrayLiteral(*literal, payloadType, written)) { m_ok = false; return; }
         } else {
-            analyze(payload);
+            if (!payloadAnalyzed) analyze(payload);
             if (!m_ok) return;
             if (!tryCast(&payload, payloadType)) {
                 m_errorHandler->reportError({"'" + written + "' carries a value of type '" + payloadType->typeName()
@@ -2554,6 +2809,244 @@ void SemanticAnalyzer::ensureLayout(const std::string& name) {
 void SemanticAnalyzer::visit(EnumValue& node) { (void)node; }   // made analyzed
 void SemanticAnalyzer::visit(EnumExtract& node) { (void)node; } // made analyzed
 
+// -- Generics ---------------------------------------------------------------------
+
+void SemanticAnalyzer::visit(GenericDefinition& node) {
+    (void)node; // a template: its instances are analyzed instead
+}
+
+std::string SemanticAnalyzer::parameterList(const GenericDefinition& g) {
+    std::string text;
+    for (size_t i = 0; i < g.parameters.size(); i++) text += (i ? ", " : "") + g.parameters[i].value;
+    return text;
+}
+
+// The instance of template `g` for `arguments` (resolved here): made once,
+// by parsing the template's tokens with the parameters replaced. Its types
+// and signatures are declared now; its body (a class's field values, a
+// function's code) is checked after the program's own code, and a class's
+// methods once something calls them. Null after an error.
+Definition* SemanticAnalyzer::instantiate(GenericDefinition& g, std::vector<TypePtr> arguments,
+                                          const Position& at) {
+    if (arguments.size() != g.parameters.size()) {
+        m_errorHandler->reportError({"'" + g.nameToken.value + "' takes " + std::to_string(g.parameters.size())
+                                         + " type argument" + (g.parameters.size() == 1 ? "" : "s")
+                                         + " (" + parameterList(g) + "), got " + std::to_string(arguments.size()),
+                                     at});
+        return nullptr;
+    }
+    std::string key = g.nameToken.value + "<";
+    for (size_t i = 0; i < arguments.size(); i++) {
+        if (!validateType(arguments[i], at)) return nullptr;
+        key += (i ? ", " : "") + arguments[i]->typeName();
+    }
+    key += ">";
+    if (auto cached = m_instanceCache.find(key); cached != m_instanceCache.end()) return cached->second;
+
+    if (m_instantiationDepth >= 32) {
+        m_errorHandler->reportError({"'" + key + "' makes generic instances without end (each needs a deeper one)", at});
+        return nullptr;
+    }
+    std::unordered_map<std::string, TypePtr> substitution;
+    for (size_t i = 0; i < arguments.size(); i++) substitution[g.parameters[i].value] = arguments[i];
+    Parser parser(m_errorHandler);
+    DefinitionPtr definition = parser.instantiate(g.tokens, substitution, key);
+    if (!definition) return nullptr;
+
+    Definition* instance = definition.get();
+    m_instances.push_back(std::move(definition));
+    m_instanceCache[key] = instance;
+    m_instanceOrigins[key] = {&g, arguments, at};
+    auto* cls = dynamic_cast<ClassDefinition*>(instance);
+    auto* function = dynamic_cast<FunctionDefinition*>(instance);
+    if (function) function->fromLibrary = g.fromLibrary;
+    if (cls)
+        for (auto& [member, access] : cls->definitions)
+            if (auto* method = dynamic_cast<FunctionDefinition*>(member.get())) {
+                method->fromLibrary = g.fromLibrary;
+                method->lazy = true;
+            }
+
+    m_instantiationDepth++;
+    bool saved = m_ok;
+    m_ok = true;
+    declareTypes(instance);
+    if (cls) {
+        computeLayout(*cls);
+        for (auto& [member, access] : cls->definitions)
+            if (auto* method = dynamic_cast<FunctionDefinition*>(member.get()))
+                m_lazyMethods[method->nameToken.value] = method;
+    } else if (auto* e = dynamic_cast<EnumDefinition*>(instance); e && e->info.hasPayloads) {
+        computeEnumLayout(*e);
+    }
+    declareFunctions(instance);
+    if (!dynamic_cast<EnumDefinition*>(instance)) m_pendingBodies.push_back(instance);
+    bool ok = m_ok;
+    m_ok = saved && ok;
+    m_instantiationDepth--;
+    return ok ? instance : nullptr;
+}
+
+// Binds the type parameters in `pattern` (a template's type) by matching it
+// against `actual`. Two bindings of the same parameter merge like
+// arithmetic does (the wider integer, a float over an integer).
+bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern, const TypePtr& actual,
+                             std::map<std::string, TypePtr>& bound, const Position& at) {
+    if (!pattern || !actual) return true;
+    if (pattern->typeInfo() == TypeInfo::UserDefined) {
+        auto user = std::static_pointer_cast<const UserDefinedType>(pattern);
+        bool parameter = user->typeArgs.empty()
+            && std::any_of(g.parameters.begin(), g.parameters.end(),
+                           [&](const Token& p) { return p.value == user->name; });
+        if (parameter) {
+            auto [it, fresh] = bound.emplace(user->name, actual);
+            if (fresh || sameType(it->second, actual)) return true;
+            const TypePtr& had = it->second;
+            if (isArithmeticType(had) && isArithmeticType(actual)) {
+                if (isFloatType(had) && isFloatType(actual)) {
+                    it->second = fundamental(BasicType::F64); // f32 with f64 (they differ)
+                } else if (isFloatType(actual)) {
+                    it->second = actual;                      // a float over an integer
+                } else if (!isFloatType(had) && (int)isNumType(actual) > (int)isNumType(had)) {
+                    it->second = actual;
+                }
+                return true;
+            }
+            m_errorHandler->reportError({"'" + user->name + "' of '" + g.nameToken.value + "' can't be both '"
+                                             + had->typeName() + "' and '" + actual->typeName() + "'; write "
+                                             + g.nameToken.value + "::<...> with the types",
+                                         at});
+            return false;
+        }
+        // `List<T>` against an instance of List: match the arguments.
+        if (!user->typeArgs.empty() && actual->typeInfo() == TypeInfo::UserDefined) {
+            auto origin = m_instanceOrigins.find(std::static_pointer_cast<const UserDefinedType>(actual)->name);
+            if (origin != m_instanceOrigins.end() && origin->second.generic->nameToken.value == user->name)
+                for (size_t i = 0; i < user->typeArgs.size() && i < origin->second.arguments.size(); i++)
+                    if (!unify(g, user->typeArgs[i], origin->second.arguments[i], bound, at)) return false;
+        }
+        return true;
+    }
+    if (pattern->typeInfo() == TypeInfo::Pointer && isPointerType(actual))
+        return unify(g, std::static_pointer_cast<const PointerType>(pattern)->pointingType,
+                     std::static_pointer_cast<const PointerType>(actual)->pointingType, bound, at);
+    if (pattern->typeInfo() == TypeInfo::Array && isArrayType(actual))
+        return unify(g, std::static_pointer_cast<const ArrayType>(pattern)->arrayType,
+                     std::static_pointer_cast<const ArrayType>(actual)->arrayType, bound, at);
+    return true;
+}
+
+// `max(3, 4)` / `max::<i64>(3, 4)`: a call of a generic function's instance.
+void SemanticAnalyzer::callGeneric(Call& node, GenericDefinition& g) {
+    auto* fn = static_cast<FunctionDefinition*>(g.templateDefinition.get());
+    std::vector<TypePtr> arguments = node.typeArgs;
+    bool analyzed = false;
+    if (arguments.empty()) {
+        // Infer the type arguments from the arguments' types.
+        for (auto& arg : node.argumentList) {
+            analyze(arg->expression);
+            if (!m_ok) return;
+        }
+        analyzed = true;
+        std::map<std::string, TypePtr> bound;
+        for (size_t i = 0; i < fn->parameterList.size() && i < node.argumentList.size(); i++)
+            if (!unify(g, fn->parameterList[i]->type, node.argumentList[i]->expression->expressionType, bound,
+                       exprPosition(node.argumentList[i]->expression.get()))) {
+                m_ok = false;
+                return;
+            }
+        for (const Token& parameter : g.parameters) {
+            auto it = bound.find(parameter.value);
+            if (it == bound.end()) {
+                m_errorHandler->reportError({"Can't tell what '" + parameter.value + "' is in this call of '"
+                                                 + g.nameToken.value + "'; write " + g.nameToken.value
+                                                 + "::<" + parameterList(g) + ">(...) with the types",
+                                             node.funcToken.position});
+                m_ok = false;
+                return;
+            }
+            arguments.push_back(it->second);
+        }
+    }
+    Definition* instance = instantiate(g, arguments, node.funcToken.position);
+    if (!instance) { m_ok = false; return; }
+    if (SymbolIndex* symbols = index())
+        symbols->refer(node.funcToken.position, symbols->find("g:" + instance->getName()));
+    node.funcToken.value = instance->getName();
+    node.typeArgs.clear();
+    if (!analyzed) { // explicit types: an ordinary call from here on
+        node.accept(*this);
+        return;
+    }
+    auto symbol = m_globalTable.find(node.funcToken.value);
+    if (symbol == m_globalTable.end()) { m_ok = false; return; }
+    auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
+    node.calleeType = funcType;
+    node.expressionType = funcType->returnType;
+    typeAt(node.funcToken.position, funcType->returnType);
+    if (!compareArgsToParams(funcType->parameterTypes, node)) m_ok = false;
+}
+
+// `Option.Some(5)`, `Option::<i64>.None`, or `Option.None` where the type is
+// expected to be an Option instance: a value of a generic enum's instance.
+void SemanticAnalyzer::analyzeGenericEnumValue(MemberAccess& node, GenericDefinition& g) {
+    auto* id = static_cast<Identifier*>(node.left.get());
+    auto* e = static_cast<EnumDefinition*>(g.templateDefinition.get());
+    std::vector<TypePtr> arguments = id->typeArgs;
+    bool payloadAnalyzed = false;
+    if (arguments.empty()) {
+        std::map<std::string, TypePtr> bound;
+        // From the value it carries: `Option.Some(5)`.
+        auto* call = dynamic_cast<Call*>(node.right.get());
+        if (call && call->argumentList.size() == 1 && !dynamic_cast<ArrayList*>(call->argumentList[0]->expression.get())) {
+            for (auto& member : e->members)
+                if (member.name.value == call->funcToken.value && member.payload) {
+                    analyze(call->argumentList[0]->expression);
+                    if (!m_ok) return;
+                    payloadAnalyzed = true;
+                    if (!unify(g, member.payload, call->argumentList[0]->expression->expressionType, bound,
+                               exprPosition(call->argumentList[0]->expression.get()))) {
+                        m_ok = false;
+                        return;
+                    }
+                }
+        }
+        // From where it goes: `let x: Option<i64> = Option.None;`.
+        if (m_expectedType && m_expectedType->typeInfo() == TypeInfo::UserDefined) {
+            auto origin = m_instanceOrigins.find(std::static_pointer_cast<const UserDefinedType>(m_expectedType)->name);
+            if (origin != m_instanceOrigins.end() && origin->second.generic == &g)
+                for (size_t i = 0; i < g.parameters.size(); i++)
+                    bound.emplace(g.parameters[i].value, origin->second.arguments[i]);
+        } else if (isEnumType(m_expectedType)) {
+            auto origin = m_instanceOrigins.find(std::static_pointer_cast<const EnumType>(m_expectedType)->name);
+            if (origin != m_instanceOrigins.end() && origin->second.generic == &g)
+                for (size_t i = 0; i < g.parameters.size(); i++)
+                    bound.emplace(g.parameters[i].value, origin->second.arguments[i]);
+        }
+        for (const Token& parameter : g.parameters) {
+            auto it = bound.find(parameter.value);
+            if (it == bound.end()) {
+                auto* variantCall = dynamic_cast<Call*>(node.right.get());
+                auto* variantName = dynamic_cast<Identifier*>(node.right.get());
+                std::string variant = variantCall ? variantCall->funcToken.value + "(...)"
+                                    : variantName ? variantName->idToken.value : "Variant";
+                m_errorHandler->reportError({"Can't tell what '" + parameter.value + "' is here; write "
+                                                 + g.nameToken.value + "::<" + parameterList(g) + ">." + variant
+                                                 + " with the types, or give the variable a type",
+                                             node.operatorToken.position});
+                m_ok = false;
+                return;
+            }
+            arguments.push_back(it->second);
+        }
+    }
+    Definition* instance = instantiate(g, arguments, id->idToken.position);
+    if (!instance) { m_ok = false; return; }
+    id->idToken.value = instance->getName();
+    id->typeArgs.clear();
+    analyzeEnumValue(node, *static_cast<EnumDefinition*>(instance), payloadAnalyzed);
+}
+
 void SemanticAnalyzer::visit(EnumDefinition& node) {
     (void)node; // declared, with its values, in pass 1
 }
@@ -2571,7 +3064,8 @@ void SemanticAnalyzer::visit(ClassDefinition& node) {
         failed |= !m_ok;
     }
     for (auto& [definition, access] : node.definitions) {
-        if (!dynamic_cast<FunctionDefinition*>(definition.get())) continue;
+        auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+        if (!method || method->lazy) continue; // lazy: checked when called
         m_ok = true;
         m_localStack.clear();
         m_loopStack.clear();
@@ -2635,6 +3129,13 @@ TypePtr SemanticAnalyzer::checkArrayLiteral(ArrayList& list, const TypePtr& targ
     return resolved;
 }
 
+// Integers smaller than 4 bytes become i32 (u8 and u16 without a sign) before
+// arithmetic and comparisons, as in C.
+void SemanticAnalyzer::promoteSmall(ExpressionPtr* e) {
+    Size size = isNumType((*e)->expressionType);
+    if ((bool)size && (int)size < (int)Size::DWord) cast(e, fundamental(BasicType::I32));
+}
+
 bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) {
     if (sameType((*a)->expressionType, (*b)->expressionType)) return true;
     Size x = isNumType((*a)->expressionType);
@@ -2649,6 +3150,13 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // Integers and floats convert to floats implicitly; floats to integers
+    // only with a cast (`i64(x)`), since that drops the fraction.
+    if (isFloatType(target) && isArithmeticType((*original)->expressionType)) {
+        cast(original, target);
+        return true;
+    }
+    if (isFloatType((*original)->expressionType)) return false;
     // An enum value converts to an integer (its number), not the reverse.
     if (isEnumType((*original)->expressionType) && (bool)isNumType(target)) {
         cast(original, target);
@@ -2691,6 +3199,22 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
             return true;
         }
         return false;
+    }
+
+    // A string is its bytes: str <-> (u8), and a [u8, N] array to str.
+    auto bytePointer = [](const TypePtr& t) {
+        return isPointerType(t)
+            && isFundamental(std::static_pointer_cast<const PointerType>(t)->pointingType, BasicType::U8);
+    };
+    {
+        const TypePtr& source = (*original)->expressionType;
+        bool toStr = isFundamental(target, BasicType::String);
+        if ((toStr && bytePointer(source)) || (bytePointer(target) && isFundamental(source, BasicType::String))
+            || (toStr && isArrayType(source)
+                && isFundamental(std::static_pointer_cast<const ArrayType>(source)->arrayType, BasicType::U8))) {
+            cast(original, target);
+            return true;
+        }
     }
 
     // `(null)` is C's `void *`: any pointer (and a string) converts to it,

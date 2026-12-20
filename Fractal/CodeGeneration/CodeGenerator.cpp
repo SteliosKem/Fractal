@@ -381,6 +381,14 @@ namespace Fractal {
     void CodeGenerator::lowerInstruction(const IR::Instruction& in) {
         using IR::Op;
         switch (in.op) {
+        case Op::ZeroExtend: {
+            auto widen = std::make_unique<MoveInstruction>(operand(in.a), operand(in.dst));
+            widen->destSize = in.dst.size;
+            widen->srcSize = in.a.size;
+            widen->zeroExtend = true;
+            emit(std::move(widen));
+            return;
+        }
         case Op::Copy:
         case Op::SignExtend:
         case Op::Truncate: {
@@ -438,6 +446,89 @@ namespace Fractal {
             emit(move(reg(in.op == Op::Div ? Register::AX : Register::DX, size), operand(in.dst)));
             return;
         }
+        // Floats: their bits live in general registers / memory; arithmetic
+        // goes through xmm0 / xmm1.
+        case Op::FAdd:
+        case Op::FSub:
+        case Op::FMul:
+        case Op::FDiv: {
+            const char* base = in.op == Op::FAdd ? "add" : in.op == Op::FSub ? "sub"
+                             : in.op == Op::FMul ? "mul" : "div";
+            loadXmm(0, in.a);
+            loadXmm(1, in.b);
+            emit(text(std::string(base) + floatSuffix(in.dst.size), {xmm(0), xmm(1)}));
+            emit(move(xmm(0, in.dst.size), operand(in.dst)));
+            return;
+        }
+        case Op::FCompare: {
+            // ucomis* sets the flags like an unsigned compare; NaN makes it
+            // "unordered" (parity set), which only != counts as true.
+            // a < b is b > a: seta / setae are false when unordered.
+            bool swap = in.cond == IR::Cond::Less || in.cond == IR::Cond::LessEqual;
+            loadXmm(0, swap ? in.b : in.a);
+            loadXmm(1, swap ? in.a : in.b);
+            emit(text(std::string("ucomis") + floatSuffix(in.a.size).substr(1), {xmm(0), xmm(1)}));
+            OperandPtr low = reg(Register::R10, Size::Byte), other = reg(Register::R11, Size::Byte);
+            switch (in.cond) {
+            case IR::Cond::Equal:
+                emit(text("sete", {low}));
+                emit(text("setnp", {other}));
+                emit(text("and", {low, other}));
+                break;
+            case IR::Cond::NotEqual:
+                emit(text("setne", {low}));
+                emit(text("setp", {other}));
+                emit(text("or", {low, other}));
+                break;
+            case IR::Cond::Less:
+            case IR::Cond::Greater:
+                emit(text("seta", {low}));
+                break;
+            default: // LessEqual, GreaterEqual
+                emit(text("setae", {low}));
+                break;
+            }
+            emit(text("movzx", {reg(Register::R10, Size::DWord), low}));
+            emit(move(reg(Register::R10, Size::DWord), operand(in.dst)));
+            return;
+        }
+        case Op::FNegate: {
+            // Flip the sign bit.
+            Size size = in.dst.size;
+            emit(move(operand(in.a), reg(Register::R10, size)));
+            if (size == Size::QWord) {
+                emit(move(intConst(INT64_MIN), reg(Register::R11, Size::QWord)));
+                emit(text("xor", {reg(Register::R10, size), reg(Register::R11, size)}));
+            } else {
+                emit(text("xor", {reg(Register::R10, size), intConst(INT32_MIN)}));
+            }
+            emit(move(reg(Register::R10, size), operand(in.dst)));
+            return;
+        }
+        case Op::IntToFloat: {
+            OperandPtr source = operand(in.a);
+            if (in.a.isConstant()) {
+                emit(move(source, reg(Register::R10, in.a.size)));
+                source = reg(Register::R10, in.a.size);
+            }
+            emit(text(std::string("cvtsi2") + floatSuffix(in.dst.size), {xmm(0), source}));
+            emit(move(xmm(0, in.dst.size), operand(in.dst)));
+            return;
+        }
+        case Op::FloatToInt: {
+            loadXmm(0, in.a);
+            OperandPtr result = reg(Register::R10, in.dst.size);
+            emit(text(std::string("cvtt") + floatSuffix(in.a.size) + "2si", {result, xmm(0)}));
+            emit(move(result, operand(in.dst)));
+            return;
+        }
+        case Op::FloatConvert: {
+            loadXmm(0, in.a);
+            emit(text(in.a.size == Size::QWord ? "cvtsd2ss" : "cvtss2sd", {xmm(0), xmm(0)}));
+            emit(move(xmm(0, in.dst.size), operand(in.dst)));
+            return;
+        }
+
         case Op::BitAnd:
         case Op::BitOr:
         case Op::BitXor: {
@@ -546,11 +637,28 @@ namespace Fractal {
         // Arguments take the argument registers in order; the rest, and any
         // the IR marks as stack-only (System V C structs), go on the stack in
         // argument order.
+        //
+        // Floats of C calls (argFloat) go in xmm registers: on System V, the
+        // next of xmm0-7 (they don't use a general register; past 8, the
+        // stack); on Windows, xmm<position> as well as their general
+        // register (which variadic callees read).
         std::vector<size_t> registerArgs, stackArgList;
+        std::vector<std::pair<size_t, int>> xmmArgs; // arg index, xmm number
+        const bool windows = m_platform == Platform::Win;
         for (size_t i = 0; i < in.args.size(); i++) {
             bool onStack = i < in.argOnStack.size() && in.argOnStack[i];
-            if (!onStack && registerArgs.size() < registers.size()) registerArgs.push_back(i);
-            else stackArgList.push_back(i);
+            bool isFloat = i < in.argFloat.size() && in.argFloat[i];
+            if (isFloat && !windows) {
+                if (xmmArgs.size() < 8) xmmArgs.push_back({i, (int)xmmArgs.size()});
+                else stackArgList.push_back(i);
+                continue;
+            }
+            if (!onStack && registerArgs.size() < registers.size()) {
+                if (isFloat) xmmArgs.push_back({i, (int)registerArgs.size()});
+                registerArgs.push_back(i);
+            } else {
+                stackArgList.push_back(i);
+            }
         }
         size_t stackArgs = stackArgList.size();
 
@@ -565,6 +673,10 @@ namespace Fractal {
         for (size_t k = stackArgList.size(); k > 0; k--)
             emit(push(operand(in.args[stackArgList[k - 1]])));
 
+        // Float arguments first, while the general registers still hold
+        // their sources (xmm registers are never allocated).
+        for (const auto& [index, number] : xmmArgs) loadXmm(number, in.args[index]);
+
         // Register arguments, sized to each argument's value. An argument may
         // itself live in another argument register, so load them as one
         // parallel move.
@@ -577,9 +689,9 @@ namespace Fractal {
         if (shadowSpace)
             emit(sub(reg(Register::SP, Size::QWord), intConst(shadowSpace)));
         // System V variadic calls (printf, ...) read the number of vector
-        // registers used from al; we never pass floats in registers.
+        // registers used from al.
         if (m_platform == Platform::Mac)
-            emit(move(intConst(0), reg(Register::AX, Size::DWord)));
+            emit(move(intConst((int64_t)xmmArgs.size()), reg(Register::AX, Size::DWord)));
 
         emit(call(in.label));
 
@@ -587,11 +699,38 @@ namespace Fractal {
         if (cleanup)
             emit(add(reg(Register::SP, Size::QWord), intConst(cleanup)));
 
-        // Copy the return value out of rax (and rdx) into the result temps.
+        // Copy the return value out of rax (and rdx), or xmm0 for a C
+        // function's float, into the result temps.
         if (in.dst)
-            emit(move(reg(Register::AX, in.dst.size), operand(in.dst)));
+            emit(move(in.floatResult ? xmm(0, in.dst.size) : reg(Register::AX, in.dst.size),
+                      operand(in.dst)));
         if (in.dst2)
             emit(move(reg(Register::DX, in.dst2.size), operand(in.dst2)));
+    }
+
+    // -- Floats -------------------------------------------------------------------
+
+    // "sd" for f64, "ss" for f32 (the suffix of SSE scalar instructions).
+    std::string CodeGenerator::floatSuffix(Size size) {
+        return size == Size::QWord ? "sd" : "ss";
+    }
+
+    OperandPtr CodeGenerator::xmm(int n, Size size) {
+        return reg((Register)((int)Register::XMM0 + n), size);
+    }
+
+    // xmm<n> = a float's bits (a constant goes through r10).
+    void CodeGenerator::loadXmm(int n, const IR::Value& value) {
+        OperandPtr source = operand(value);
+        if (value.isConstant()) {
+            emit(move(source, reg(Register::R10, value.size)));
+            source = reg(Register::R10, value.size);
+        }
+        emit(move(source, xmm(n, value.size)));
+    }
+
+    InstructionPtr CodeGenerator::text(const std::string& mnemonic, std::vector<OperandPtr> operands) {
+        return std::make_unique<TextInstruction>(mnemonic, std::move(operands));
     }
 
     // -- Instruction factories --------------------------------------------------
@@ -793,8 +932,8 @@ namespace Fractal {
         }
         if (moveInstruction->destSize > moveInstruction->srcSize &&
             moveInstruction->source->getType() != OperandType::IntegerConstant) {
-            moveInstruction->signExtend = true;
-            // movsx needs a register destination; widen into AX, then store.
+            moveInstruction->signExtend = !moveInstruction->zeroExtend;
+            // movsx / movzx need a register destination; widen into AX, then store.
             if (moveInstruction->destination->getType() != OperandType::Register) {
                 OperandPtr scratchReg = reg(Register::AX, moveInstruction->destSize);
                 OperandPtr oldDest = moveInstruction->destination;

@@ -121,6 +121,10 @@ private:
 
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
+    InstructionPtr text(const std::string& mnemonic, std::vector<OperandPtr> operands);
+    static std::string floatSuffix(Size size);
+    OperandPtr xmm(int n, Size size = Size::QWord);
+    void loadXmm(int n, const IR::Value& value);
     InstructionPtr lea(OperandPtr source, OperandPtr destination);
     OperandPtr indirect(Register baseReg, Size size);
     InstructionPtr negate(OperandPtr source);

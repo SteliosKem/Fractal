@@ -710,3 +710,70 @@ TEST_CASE("ir: a match on an enum with values compares its tag") {
         }
     CHECK_EQ(compares, size_t{3});
 }
+
+// -- Bytes ----------------------------------------------------------------------
+
+TEST_CASE("ir: unsigned values widen with zeros, signed ones with the sign") {
+    auto program = buildIR("fn f(a: u8, b: i8): i64 { let x: i64 = a; let y: i64 = b; return x + y; }", "ir_widen");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::ZeroExtend), size_t{1});
+    CHECK_EQ(countOps(*f, Op::SignExtend), size_t{1});
+}
+
+TEST_CASE("ir: indexing a string loads one byte") {
+    auto program = buildIR("fn f(s: str, i: i64): u8 { return s[i]; }", "ir_string_index");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    bool byteLoad = false;
+    for (const auto &in : f->body)
+        if (in.op == Op::Load && in.dst.size == Size::Byte) byteLoad = true;
+    CHECK(byteLoad);
+    CHECK_EQ(countOps(*f, Op::Mul), size_t{0}); // 1-byte elements: no scaling
+}
+
+// -- Floats -------------------------------------------------------------------
+
+TEST_CASE("ir: float arithmetic, comparisons and conversions have their own operations") {
+    auto program = buildIR("fn f(a: f64, n: i32): i64 { let b = a * 2.0 + n; if b > 1.0 => return i64(-b); return 0; }",
+                           "ir_floats");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::FMul), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FAdd), size_t{1});
+    CHECK_EQ(countOps(*f, Op::IntToFloat), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FCompare), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FNegate), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FloatToInt), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Compare), size_t{0});
+}
+
+TEST_CASE("ir: C calls mark float arguments and results") {
+    auto program = buildIR("@external fn pow(x: f64, y: f64): f64; @external fn printf(f: str, ...): i32; "
+                           "fn f(a: f64): f64 { printf(\"%f %d\", a, 1); return pow(a, 2.0); }", "ir_float_calls");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    for (const auto &in : f->body) {
+        if (in.op != Op::Call) continue;
+        if (in.label == "pow") {
+            CHECK(in.argFloat == (std::vector<bool>{true, true}));
+            CHECK(in.floatResult);
+        } else if (in.label == "printf") {
+            CHECK(in.argFloat == (std::vector<bool>{false, true, false}));
+            CHECK(!in.floatResult);
+        }
+    }
+}
+
+// -- Generics -----------------------------------------------------------------
+
+TEST_CASE("ir: instances are functions named after their types; unused methods are left out") {
+    auto program = buildIR("class Box<T> { public value: T; public get(): T { return value; } public twice(): T { return value + value; } }"
+                           " fn max<T>(a: T, b: T): T { if a > b => return a; return b; }"
+                           " fn f(): i64 { let b: Box<i64>; b.value = 3; return b.get() + max(1, 2) + max(i64(1), 2); }",
+                           "ir_generics");
+    CHECK(findFunction(program, "Box<i64>.get") != nullptr);
+    CHECK(findFunction(program, "Box<i64>.twice") == nullptr); // never called
+    CHECK(findFunction(program, "max<i32>") != nullptr);
+    CHECK(findFunction(program, "max<i64>") != nullptr);
+}

@@ -306,6 +306,16 @@ TEST_CASE("files: a file's code can take and return objects by value") {
     CHECK_EQ(r.exitCode, 26); // 4 + 20 + 2: the caller's v is unchanged
 }
 
+TEST_CASE("files: a generic defined in one file is used in another") {
+    auto r = buildProject("generic_across_files", {
+        {"app.frc", "let b: Box<i64>;\nb.value = 20;\nreturn twice(b.value) + largest(1, 2);\n"},
+        {"box.frc", "<define>\nclass Box<T> { public value: T; }\nfn largest<T>(a: T, b: T): T { if a > b => return a; return b; }\n<!define>\n"},
+        {"twice.frc", "expects(n: i64): i64;\nlet b = Box::<i64> { value: n };\nreturn b.value * 2;\n"},
+    });
+    REQUIRE(r.ok);
+    CHECK_EQ(r.exitCode, 42);
+}
+
 TEST_CASE("files: a program without code to run") {
     auto r = buildProject("errors_no_main", {
         {"app.frc", "<define>\nfn f(): i32 { return 1; }\n<!define>\n"},

@@ -2,6 +2,7 @@
 // Contains the IntelCodeEmmision method implementations
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
+#include <cctype>
 #include "IntelCodeEmission.h"
 
 namespace Fractal {
@@ -46,7 +47,21 @@ namespace Fractal {
     // Single source of truth for platform-specific name mangling. Mach-O (Mac)
     // expects leading underscores on every C symbol; PE/ELF (Win/Linux) does not.
     std::string IntelCodeEmission::mangle(const std::string& name) const {
-        return m_platform == Platform::Mac ? "_" + name : name;
+        // Generic instances have names like `List<(i64)>.push`: characters
+        // NASM symbols can't hold become `$` and their hex code (source names
+        // never contain `$`, so this can't clash).
+        std::string symbol;
+        for (unsigned char c : name) {
+            if (std::isalnum(c) || c == '_' || c == '.') {
+                symbol += (char)c;
+            } else {
+                static const char* hex = "0123456789abcdef";
+                symbol += '$';
+                symbol += hex[c >> 4];
+                symbol += hex[c & 15];
+            }
+        }
+        return m_platform == Platform::Mac ? "_" + symbol : symbol;
     }
 
     const std::string& IntelCodeEmission::emit(const InstructionList* instructions,
@@ -95,7 +110,9 @@ namespace Fractal {
                     continue;
                 }
                 std::string line = mangle(global.name) + ": "
-                                 + (global.elementSize == Size::QWord ? "dq " : "dd ");
+                                 + (global.elementSize == Size::QWord ? "dq "
+                                    : global.elementSize == Size::DWord ? "dd "
+                                    : global.elementSize == Size::Word ? "dw " : "db ");
                 for (size_t i = 0; i < global.values.size(); i++)
                     line += (i ? ", " : "") + std::to_string(global.values[i]);
                 writeLine(line);
@@ -160,6 +177,14 @@ namespace Fractal {
             auto* bitwise = static_cast<const BitwiseInstruction*>(instruction);
             writeILine(bitwise->mnemonic + " " + getOperandStr(bitwise->destination) + ", "
                        + getOperandStr(bitwise->other));
+            return;
+        }
+        case InstructionType::Text: {
+            auto* text = static_cast<const TextInstruction*>(instruction);
+            std::string line = text->mnemonic;
+            for (size_t i = 0; i < text->operands.size(); i++)
+                line += (i ? ", " : " ") + getOperandStr(text->operands[i]);
+            writeILine(line);
             return;
         }
         case InstructionType::Shift: {
@@ -242,8 +267,38 @@ namespace Fractal {
     void IntelCodeEmission::emitMove(const Instruction* instruction) {
         auto* moveInstruction = static_cast<const MoveInstruction*>(instruction);
 
-        writeILine((moveInstruction->signExtend ? "movsx " : "mov ") +
-                   getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", " +
+        // Into or out of an SSE register: movq (8 bytes) / movd (4 bytes).
+        auto isXmm = [](const OperandPtr& o) {
+            return o && o->getType() == OperandType::Register
+                && static_cast<const RegisterOperand*>(o.get())->reg >= Register::XMM0;
+        };
+        if (isXmm(moveInstruction->destination) || isXmm(moveInstruction->source)) {
+            Size size = moveInstruction->destSize;
+            // With memory: movsd / movss; with a general register: movq / movd.
+            bool memory = !(moveInstruction->destination->getType() == OperandType::Register
+                            && moveInstruction->source->getType() == OperandType::Register);
+            const char* mnemonic = memory ? (size == Size::QWord ? "movsd " : "movss ")
+                                          : (size == Size::QWord ? "movq " : "movd ");
+            writeILine(std::string(mnemonic)
+                       + getOperandStr(moveInstruction->destination, size) + ", "
+                       + getOperandStr(moveInstruction->source, size));
+            return;
+        }
+        if (moveInstruction->zeroExtend && moveInstruction->destSize > moveInstruction->srcSize) {
+            // A 32-bit move clears the register's top half; movzx covers 8 and 16 bits.
+            if (moveInstruction->srcSize == Size::DWord) {
+                writeILine("mov " + getOperandStr(moveInstruction->destination, Size::DWord) + ", "
+                           + getOperandStr(moveInstruction->source, Size::DWord));
+                return;
+            }
+            writeILine("movzx " + getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", "
+                       + getOperandStr(moveInstruction->source, moveInstruction->srcSize));
+            return;
+        }
+        // movsx from 32 bits is spelled movsxd.
+        const char* mnemonic = !moveInstruction->signExtend ? "mov "
+                             : moveInstruction->srcSize == Size::DWord ? "movsxd " : "movsx ";
+        writeILine(mnemonic + getOperandStr(moveInstruction->destination, moveInstruction->destSize) + ", " +
                    getOperandStr(moveInstruction->source, moveInstruction->srcSize));
     }
 
@@ -352,6 +407,9 @@ namespace Fractal {
     std::string IntelCodeEmission::getRegister(OperandPtr operand, Size externalSize) {
         auto* reg = static_cast<const RegisterOperand*>(operand.get());
         Size s = ((bool)externalSize ? externalSize : reg->size);
+
+        if (reg->reg >= Register::XMM0)
+            return "xmm" + std::to_string((int)reg->reg - (int)Register::XMM0);
 
         // r8-r11: size is a suffix (r8b, r8w, r8d, r8).
         if ((uint8_t)reg->reg >= 8) {

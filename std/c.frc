@@ -3,7 +3,7 @@
    (or "Std": true in build_config.json). Only the functions a program uses
    end up in it.
 
-   Types: `int` is i32, `long long` and `size_t` are i64, `char *` is str,
+   Types: `int` is i32, `long long` and `size_t` are i64, `double` is f64, `char *` is str,
    `void *` is (null) (any pointer converts to it, and it converts to any
    pointer or str), `FILE *` is (File) (std.frc). Functions that may return
    NULL instead of a string return (null): compare it with &null, then use it
@@ -83,6 +83,30 @@ fn islower(c: i32): i32;
 fn ispunct(c: i32): i32;
 fn toupper(c: i32): i32;
 fn tolower(c: i32): i32;
+
+// -- math.h (f64) ------------------------------------------------------------
+fn sqrt(x: f64): f64;
+fn cbrt(x: f64): f64;
+fn pow(x: f64, y: f64): f64;
+fn exp(x: f64): f64;
+fn log(x: f64): f64;
+fn log2(x: f64): f64;
+fn log10(x: f64): f64;
+fn sin(x: f64): f64;
+fn cos(x: f64): f64;
+fn tan(x: f64): f64;
+fn asin(x: f64): f64;
+fn acos(x: f64): f64;
+fn atan(x: f64): f64;
+fn atan2(y: f64, x: f64): f64;
+fn hypot(x: f64, y: f64): f64;
+fn floor(x: f64): f64;
+fn ceil(x: f64): f64;
+fn round(x: f64): f64;
+fn trunc(x: f64): f64;
+fn fabs(x: f64): f64;
+fn fmod(x: f64, y: f64): f64;
+fn strtod(text: str, end: (null)): f64;
 
 // -- time.h ------------------------------------------------------------------
 fn time(result: (null)): i64;

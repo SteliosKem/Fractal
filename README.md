@@ -345,13 +345,14 @@ let n: i32 = square(7);     // 49
 
 | Keyword       | Meaning                          | Codegen status |
 | ------------- | -------------------------------- | -------------- |
-| `i8` / `i16`  | 8/16-bit signed integers         | parsed; widened to i32 |
+| `i8` / `i16`  | 8/16-bit signed integers         | full; 1 and 2 bytes in memory; arithmetic in i32 |
+| `u8` / `u16`  | 8/16-bit unsigned integers (a `u8` is a byte or character) | full; widened with zeros; arithmetic in i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | parsed; arithmetic is signed |
-| `f32` / `f64` | floating-point                   | parsed         |
+| `u32` / `u64` | unsigned integers                | full in memory and widening (zeros); arithmetic is signed |
+| `f32` / `f64` | floating-point                   | full: arithmetic, comparisons, conversions, C calls (`sqrt`, `printf("%f")`) |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
-| `str`         | pointer to a NUL-terminated string | full (literals, passing to C) |
+| `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
 | `null`        | no value (function without a return type) | full  |
 | `(T)`         | pointer to `T`                   | full, including pointer arithmetic |
 | `[T, N]`      | array of `N` elements of `T`     | full (locals, globals, parameters, nested) |
@@ -460,6 +461,53 @@ match a {
   (aligned for it). A variant can't carry its own enum directly (use a
   pointer, as in `Cons((Cell))`); `==` doesn't apply (use `match`); C
   functions can't take one.
+
+### Generics
+
+Classes, enums and functions can take type parameters:
+
+```frc
+class Box<T> {
+    public value: T;
+    public get(): T { return value; }
+}
+
+enum Option<T> { Some(T), None }
+
+fn largest<T>(a: T, b: T): T {
+    if a > b => return a;
+    return b;
+}
+
+let b: Box<i64>;                         // types: Name<Type, ...>
+let o = Option.Some(5);                  // Option<i32>, from the value
+let none: Option<i64> = Option.None;     // from the declared type
+let e = Option::<str>.None;              // or given: Name::<Type>
+let m = largest(3, 9);                   // largest<i32>, from the arguments
+let n = largest::<i64>(3, 9);
+let p = Box::<f64> { value: 2.5 };
+```
+
+- **Instances:** each combination of types used (`Box<i64>`, `Box<f64>`,
+  `largest<i32>`) is a separate instance, made from the template as if it
+  had been written out with the types in place. Instances behave like
+  ordinary classes, enums and functions: layouts, methods, copies,
+  `match`, C calls.
+- **Type arguments of a function call** come from the arguments' types.
+  When they disagree, numbers combine as arithmetic does: `largest(3, w)`
+  with an `i64` `w` is `largest<i64>`, and `largest(2, 1.5)` is
+  `largest<f64>`. When they can't be inferred (`zero<T>(): T`, or
+  `Option.None` without a declared type), write them: `zero::<i64>()`,
+  `Option::<i64>.None`.
+- **`T(x)`** inside a template converts to the type `T` stands for (`T(0)`
+  is a zero of any number type).
+- **Methods of a generic class are checked only when called:** `List<Point>`
+  works even though `List.sort` compares with `<`, as long as `sort` isn't
+  called on it. Errors inside a template's code name the instance: "In
+  'largest<P>', made here".
+- Nesting works (`Box<Box<i32>>`: the `>>` closes both lists).
+- **Limitations:** methods can't have their own type parameters, and
+  generic definitions can't be `@external`.
 
 ### Classes
 
@@ -627,8 +675,25 @@ expr;
 | Grouping       | `(expr)`                                    | full |
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
 | Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
-| Literals       | `3.14`  `'c'`                               | parsed |
+| Literals       | `'c'`  `'\n'`                               | full; one byte, a `u8` |
+| Literals       | `3.14`  `1e-3`                              | full; an `f64` (`f32(1.5)` for an `f32`) |
 | Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
+
+**Floats:** `f64` and `f32` support `+ - * /`, comparisons (NaN is unequal
+to everything, itself included) and unary `-`; not `%`, bitwise operators or
+use as a condition. An integer converts to a float implicitly (`let x: f64 =
+1;`, `x * 2`), and `f32` mixes with `f64` as `f64`; a float converts to an
+integer only explicitly, rounding toward zero (`i64(x)`). Floats are passed
+to and returned from C functions in SSE registers (`printf("%f", x)`,
+`sqrt(x)`); `f32` arguments to `...` become `f64`, as in C.
+
+**Small integers:** `i8`, `u8`, `i16` and `u16` take 1 and 2 bytes in
+memory (arrays, fields, globals), but like C they become `i32` in arithmetic
+and comparisons, so `u8(200) + 100` is 300; storing back wraps
+(`let b: u8 = 250; b += 10;` gives 4). Unsigned values widen with zeros.
+A character literal `'a'` is the `u8` of that byte. A string's bytes are
+`s[i]`, and `str` converts to and from `(u8)` (a `[u8, N]` array converts
+to `str`), so text can be read and changed byte by byte.
 
 **Booleans:** `true`, `false`, comparisons and `and` / `or` / `!` are
 `bool`. Like C, a bool is 0 or 1 when used as a number (`true + 1` is 2; two
@@ -824,16 +889,18 @@ two files are compiled with the program:
   (`malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memset`, ...), strings
   (`strlen`, `strcmp`, `strcpy`, `strcat`, `strdup`, `strstr`, ...),
   conversions (`atoi`, `atoll`, `strtoll`), `abs` / `llabs`, `rand` /
-  `srand`, `exit`, `getenv`, `system`, `time` and `ctype.h`.
+  `srand`, `exit`, `getenv`, `system`, `time`, `ctype.h` and `math.h`
+  (`sqrt`, `pow`, `sin`, `floor`, `fmod`, ...).
 - **[`std/std.frc`](std/std.frc)**: Fractal code built on them.
 
 | Area | What `std.frc` has |
 |---|---|
-| Printing | `print`, `println`, `printInt`, `printlnInt`, `printBool`, `printlnBool`, `newline` |
+| Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `newline` |
 | Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
-| Integer math | `min`, `max`, `clamp`, `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime` |
-| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `prefix`, `split` (new strings: `free()` them) |
+| Math | `min`, `max`, `clamp` (generic: any number type), `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime`; `sizeOf::<T>()` |
+| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `parseFloat`, `prefix`, `split`, `toUpper`, `toLower`, `trim`, `indexOfChar` (new strings: `free()` them) |
 | `StringBuilder` | `append`, `appendInt`, `appendChar`, `length`, `toStr`, `clear`, `release` |
+| `List<T>` | a growable list of any type: `push`, `pop`, `get`, `set`, `at` (an element's address), `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` (`indexOf`, `sum`, `sort` need `==`, `+`, `<` on T) |
 | `I64List` | a growable list of integers: `push`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` |
 | `StrList` | a growable list of strings: `push`, `get`, `size`, `indexOf`, `join`, `release` |
 | Input | `readLine(): Line`, where `enum Line { Text(str), End }` |

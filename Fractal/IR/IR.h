@@ -82,6 +82,7 @@ struct Value {
 enum class Op {
     Copy,          // dst = a              (same size)
     SignExtend,    // dst = a              (dst wider than a)
+    ZeroExtend,    // dst = a              (dst wider than a; a is unsigned)
     Truncate,      // dst = a              (dst narrower than a: low bits)
     Negate,        // dst = -a
     BitNot,        // dst = ~a
@@ -96,6 +97,16 @@ enum class Op {
     BitXor,        // dst = a ^ b
     ShiftLeft,     // dst = a << b
     ShiftRight,    // dst = a >> b         (arithmetic: keeps the sign)
+    // Floats (f32 / f64 by the operands' size; values are their bits):
+    FAdd,          // dst = a + b
+    FSub,          // dst = a - b
+    FMul,          // dst = a * b
+    FDiv,          // dst = a / b
+    FCompare,      // dst = (a <cond> b)   (0 or 1, i32; false when either is NaN, except !=)
+    FNegate,       // dst = -a
+    IntToFloat,    // dst = a              (a: signed i32 / i64)
+    FloatToInt,    // dst = a              (toward zero; dst: i32 / i64)
+    FloatConvert,  // dst = a              (f32 <-> f64)
     Compare,       // dst = (a <cond> b)   (0 or 1, i32)
     Jump,          // goto label
     JumpIfZero,    // if a == 0 goto label
@@ -127,6 +138,10 @@ struct Instruction {
     std::vector<bool> argOnStack;
     // Call: a second result, from rdx (a C struct returned in rax:rdx).
     Value dst2;
+    // Call of a C function: which args are floats (passed in xmm registers),
+    // and whether the result is one (in xmm0). Empty / false: none.
+    std::vector<bool> argFloat;
+    bool floatResult{ false };
     bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
     uint32_t line{ 0 };       // source line it came from (0: generated, no line)
 };

@@ -543,3 +543,45 @@ TEST_CASE("parser: ... ends a C function's parameters") {
     CHECK(!notLast.ok);
     CHECK(notLast.errors[0].message == "'...' must be the last parameter");
 }
+
+// -- Generics -----------------------------------------------------------------
+
+TEST_CASE("parser: generic definitions are templates") {
+    auto r = parse("<define> class Box<T> { public value: T; } enum Option<T> { Some(T), None }"
+                   " fn max<T>(a: T, b: T): T { return a; } <!define>", "generic_defs");
+    REQUIRE(r.ok);
+    REQUIRE(r.program.definitions.size() == 3);
+    auto *box = dynamic_cast<Fractal::GenericDefinition *>(r.program.definitions[0].get());
+    REQUIRE(box != nullptr);
+    CHECK(box->kind == Fractal::GenericDefinition::Kind::Class);
+    CHECK(box->nameToken.value == "Box");
+    REQUIRE(box->parameters.size() == 1);
+    CHECK(box->parameters[0].value == "T");
+    CHECK(box->tokens.back().type == Fractal::SPECIAL_EOF);
+    auto *max = dynamic_cast<Fractal::GenericDefinition *>(r.program.definitions[2].get());
+    REQUIRE(max != nullptr);
+    CHECK(max->kind == Fractal::GenericDefinition::Kind::Function);
+}
+
+TEST_CASE("parser: type arguments in types and expressions, and >> closing two lists") {
+    auto r = parse("let a: Box<Box<i64>>; let b = max::<i64>(1, 2); let c = Box::<i32> { value: 1 };"
+                   " let d = Option::<str>.None;", "generic_args");
+    REQUIRE(r.ok);
+    auto *a = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[0].get());
+    REQUIRE(a != nullptr);
+    CHECK(a->variableType->typeName() == "Box<Box<i64>>");
+    auto *b = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[1].get());
+    auto *call = dynamic_cast<Fractal::Call *>(b->initializer.get());
+    REQUIRE(call != nullptr);
+    REQUIRE(call->typeArgs.size() == 1);
+    auto *c = dynamic_cast<Fractal::VariableDefinition *>(r.program.statements[2].get());
+    auto *object = dynamic_cast<Fractal::ObjectLiteral *>(c->initializer.get());
+    REQUIRE(object != nullptr);
+    CHECK(object->typeArgs.size() == 1);
+}
+
+TEST_CASE("parser: methods can't have their own type parameters") {
+    auto r = parse("<define> class C { public f<T>(x: T) { } } <!define>", "generic_method");
+    CHECK(!r.ok);
+    CHECK(r.errors[0].message == "Methods can't have their own type parameters; give them to the class");
+}

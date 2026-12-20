@@ -2,6 +2,7 @@
 // Unit tests for Fractal::SemanticAnalyzer. Each test lexes + parses a small
 // source and runs semantic analysis, then asserts on the error/warning state.
 
+#include <cstring>
 #include <map>
 #include "test_framework.h"
 
@@ -1302,4 +1303,183 @@ TEST_CASE("analyzer: enum value definition errors") {
           == "'F.B' cannot carry a '[i32]'");
     CHECK(firstError(*analyze("<define>\nenum N { A(i32) }\n<!define>\n<external>\nfn f(n: N);\n<!external>\nreturn 0;",
                               "enum_external")).find("cannot take an enum with values") != std::string::npos);
+}
+
+// -- Bytes: i8 / u8 / i16 / u16, characters, string bytes ---------------------
+
+TEST_CASE("analyzer: small integers have their real sizes and work as i32") {
+    CHECK(typeOf("u8(1)", "byte_type") == "u8");
+    CHECK(typeOf("'a'", "char_type") == "u8");
+    CHECK(typeOf("'a' + 1", "byte_promote") == "i32");
+    CHECK(typeOf("u8(1) + u8(2)", "byte_plus_byte") == "i32");
+    CHECK(typeOf("i16(1) * w", "word_times_i64") == "i64");
+    CHECK(typeOf("-u8(1)", "byte_negate") == "i32");
+    CHECK(typeOf("\"text\"[1]", "string_index") == "u8");
+    auto r = analyze("<define>\nclass H { public a: u8; public b: i16; public c: i32; public d: u8; }\n<!define>\nreturn 0;",
+                     "byte_layout");
+    REQUIRE(r->analyzeOk);
+    const auto *h = layoutOf(*r, "H");
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h->fields[1].offset, (int64_t)2);
+    CHECK_EQ(h->fields[2].offset, (int64_t)4);
+    CHECK_EQ(h->fields[3].offset, (int64_t)8);
+    CHECK_EQ(h->size, (int64_t)12);
+}
+
+TEST_CASE("analyzer: character literals and string bytes") {
+    CHECK(analyze("let c: u8 = 'x'; let n: i32 = '\\n'; let s: str = \"abc\"; s[0] = 'z'; let b = s[1] == 'b';"
+                  " return c;", "char_ok")->analyzeOk);
+    CHECK(firstError(*analyze("let c = 'ab'; return 0;", "char_two")) == "A character literal holds one byte; use \"...\" for a string");
+    CHECK(firstError(*analyze("let c = ''; return 0;", "char_empty")) == "A character literal needs one character");
+}
+
+TEST_CASE("analyzer: strings and byte pointers convert into each other") {
+    CHECK(analyze("let s: str = \"abc\"; let p: (u8) = s; let t: str = p + 1; let a: [u8, 3] = ['h', 'i', 0];"
+                  " let u: str = a; return 0;", "str_bytes")->analyzeOk);
+    CHECK(!analyze("let s: str = \"abc\"; let p: (i32) = s; return 0;", "str_not_i32_pointer")->analyzeOk);
+}
+
+TEST_CASE("analyzer: constant conversions wrap to small sizes") {
+    auto r = analyze("<define>\nconst A: i32 = u8(300);\nconst B: i32 = i8(200);\nconst C: i64 = u16(-1);\n"
+                     "const D: u8 = 'A';\n<!define>\nreturn 0;", "byte_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    CHECK_EQ(values["A"], (int64_t)44);
+    CHECK_EQ(values["B"], (int64_t)-56);
+    CHECK_EQ(values["C"], (int64_t)65535);
+    CHECK_EQ(values["D"], (int64_t)65);
+}
+
+TEST_CASE("analyzer: C functions don't take objects whose size isn't a multiple of 4") {
+    auto r = analyze("<define>\nclass B { public a: u8; }\n<!define>\n<external>\nfn f(b: B);\n<!external>\nreturn 0;",
+                     "c_odd_object");
+    CHECK(firstError(*r).find("aren't supported yet") != std::string::npos);
+}
+
+// -- Floats -------------------------------------------------------------------
+
+TEST_CASE("analyzer: float types and arithmetic") {
+    CHECK(typeOf("1.5", "float_literal") == "f64");
+    CHECK(typeOf("1.5 * a", "float_times_int") == "f64");
+    CHECK(typeOf("f32(1.5) + 1", "f32_plus_int") == "f32");
+    CHECK(typeOf("f32(1.5) + 1.0", "f32_plus_f64") == "f64");
+    CHECK(typeOf("1.5 < 2", "float_compare") == "bool");
+    CHECK(typeOf("-1.5", "float_negate") == "f64");
+    CHECK(typeOf("i64(2.7)", "float_to_int") == "i64");
+    CHECK(analyze("let x: f64 = 1; let y: f32 = 2.5; let z: f64 = y; x += 0.5; x /= 2; let i = i32(x); return i;",
+                  "float_ok")->analyzeOk);
+}
+
+TEST_CASE("analyzer: what floats can't do") {
+    CHECK(firstError(*analyze("let x = 1.5; let i: i32 = x; return 0;", "float_to_int_implicit"))
+          == "Cannot initialize 'i' of type 'i32' with a value of type 'f64'");
+    CHECK(firstError(*analyze("let x = 1.5; return x % 2;", "float_mod")) == "Cannot use '%' between 'f64' and 'i32'");
+    CHECK(firstError(*analyze("let x = 1.5; return x & 1;", "float_and")) == "Cannot use '&' between 'f64' and 'i32'");
+    CHECK(firstError(*analyze("let x = 1.5; if x => return 1; return 0;", "float_condition"))
+          .find("got 'f64'") != std::string::npos);
+    CHECK(firstError(*analyze("let n: i32 = 1; n += 0.5; return n;", "float_compound_int"))
+          == "Cannot use '+=' on 'i32': the result is 'f64'");
+    CHECK(firstError(*analyze("let x = 1.5; return ~x;", "float_not")) == "Cannot apply '~' to type 'f64'");
+}
+
+TEST_CASE("analyzer: float constants fold") {
+    auto r = analyze("<define>\nconst A: f64 = 1.5 * 2.0 + 1;\nconst B: f32 = f32(0.5);\nconst C: i32 = i32(-7.9);\n"
+                     "const D: bool = 1.5 < 2.0;\n<!define>\nreturn 0;", "float_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    double a;
+    int64_t bits = values["A"];
+    std::memcpy(&a, &bits, 8);
+    CHECK(a == 4.0);
+    uint32_t halfBits = (uint32_t)values["B"];
+    float half;
+    std::memcpy(&half, &halfBits, 4);
+    CHECK(half == 0.5f);
+    CHECK_EQ(values["C"], (int64_t)-7);
+    CHECK_EQ(values["D"], (int64_t)1);
+}
+
+// -- Generics -----------------------------------------------------------------
+
+namespace {
+const std::string generics =
+    "<define>\n"
+    "class Box<T> { public value: T; public twice(): T { return value + value; } }\n"
+    "enum Option<T> { Some(T), None }\n"
+    "fn max<T>(a: T, b: T): T { if a > b => return a; return b; }\n"
+    "fn zero<T>(): T { return T(0); }\n"
+    "class P { public x: i32; }\n"
+    "<!define>\n";
+} // namespace
+
+TEST_CASE("analyzer: generic instances are made once per type") {
+    auto r = analyze(generics + "let a: Box<i32>; let b: Box<i32>; let c: Box<f64>; a.value = 1; return a.value;",
+                     "generic_instances");
+    REQUIRE(r->analyzeOk);
+    size_t boxes = 0;
+    for (const auto &definition : r->program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get()))
+            if (cls->className.rfind("Box<", 0) == 0) boxes++;
+    CHECK_EQ(boxes, size_t{2}); // Box<i32> and Box<f64>
+}
+
+// The type of `let x = <expr>;` after the generic definitions above.
+std::string genericTypeOf(const std::string &expr, const std::string &name) {
+    auto r = analyze(generics + "let w: i64 = 2; let x = " + expr + "; return 0;", name);
+    if (!r->analyzeOk) return "error: " + firstError(*r);
+    for (const auto &definition : r->program.definitions)
+        if (auto *main = dynamic_cast<Fractal::FunctionDefinition *>(definition.get());
+            main && main->nameToken.value == "main")
+            if (auto *body = dynamic_cast<Fractal::CompoundStatement *>(main->functionBody.get()))
+                for (auto &statement : body->statements)
+                    if (auto *let = dynamic_cast<Fractal::VariableDefinition *>(statement.get());
+                        let && let->nameToken.value.rfind("x", 0) == 0)
+                        return let->variableType->typeName();
+    return "?";
+}
+
+TEST_CASE("analyzer: type arguments are inferred, given or expected") {
+    CHECK(genericTypeOf("max(3, 9)", "infer_i32") == "i32");
+    CHECK(genericTypeOf("max(3, w)", "infer_widen") == "i64");
+    CHECK(genericTypeOf("max(2, 1.5)", "infer_float") == "f64");
+    CHECK(genericTypeOf("max::<i64>(3, 9)", "explicit_call") == "i64");
+    CHECK(genericTypeOf("Box::<str> { value: \"s\" }", "explicit_object") == "Box<str>");
+    CHECK(analyze(generics + "let o = Option.Some(5); let n: Option<i64> = Option.None; let e = Option::<str>.None;"
+                             " let z = zero::<f64>(); return 0;", "generic_enum_values")->analyzeOk);
+}
+
+TEST_CASE("analyzer: generic errors") {
+    CHECK(firstError(*analyze(generics + "let b: Box; return 0;", "generic_missing")) == "'Box' is generic: write Box<T>");
+    CHECK(firstError(*analyze(generics + "let b: Box<i32, i64>; return 0;", "generic_count"))
+          == "'Box' takes 1 type argument (T), got 2");
+    CHECK(firstError(*analyze(generics + "let b: P<i32>; return 0;", "not_generic"))
+          == "'P' is not generic: it takes no type arguments");
+    CHECK(firstError(*analyze(generics + "let o = Option.None; return 0;", "generic_enum_unknown"))
+          .find("Can't tell what 'T' is here; write Option::<T>.None") == 0);
+    CHECK(firstError(*analyze(generics + "let z = zero(); return 0;", "generic_call_unknown"))
+          .find("Can't tell what 'T' is in this call of 'zero'") == 0);
+    CHECK(firstError(*analyze(generics + "let m = max(1, \"s\"); return 0;", "generic_conflict"))
+          == "'T' of 'max' can't be both 'i32' and 'str'; write max::<...> with the types");
+}
+
+TEST_CASE("analyzer: errors inside an instance say which instance") {
+    auto r = analyze(generics + "let p: P; let q: P; let m = max(p, q); return 0;", "generic_body_error");
+    CHECK(!r->analyzeOk);
+    REQUIRE(!r->eh.errors().empty());
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message == "Cannot use '>' between 'P' and 'P'");
+    REQUIRE(error.notes.size() == 1);
+    CHECK(error.notes[0].message == "In 'max<P>', made here");
+}
+
+TEST_CASE("analyzer: a generic class's methods are checked only when called") {
+    CHECK(analyze(generics + "let b: Box<P>; b.value.x = 1; return b.value.x;", "lazy_unused")->analyzeOk);
+    auto used = analyze(generics + "let b: Box<P>; let t = b.twice(); return 0;", "lazy_used");
+    CHECK(firstError(*used) == "Cannot use '+' between 'P' and 'P'");
 }

@@ -1,0 +1,107 @@
+<define>
+
+// Generics: classes (one and two parameters, nested), enums (Option),
+// functions (inferred and explicit type arguments), T(0) inside a template,
+// methods checked only when used, instances across the program.
+
+class Box<T> {
+    public value: T;
+    public get(): T { return value; }
+    public set(v: T) { value = v; }
+}
+
+class Pair<A, B> {
+    public first: A;
+    public second: B;
+}
+
+class Stack<T> {
+    private items: [T, 16];
+    private count: i64 = 0;
+    public push(v: T) { items[count] = v; count += 1; }
+    public pop(): T { count -= 1; return items[count]; }
+    public size(): i64 { return count; }
+    public sum(): T {
+        let total = T(0);
+        let i: i64 = 0;
+        while i < count => { total += items[i]; i += 1; }
+        return total;
+    }
+}
+
+enum Option<T> {
+    Some(T),
+    None
+}
+
+fn largest<T>(a: T, b: T): T {
+    if a > b => return a;
+    return b;
+}
+
+fn valueOr<T>(o: Option<T>, fallback: T): T {
+    match o {
+        Some => return o.extract(Some);
+        None => return fallback;
+    }
+}
+
+fn find(values: [i64], target: i64): Option<i64> {
+    let i: i64 = 0;
+    while i < values.size => {
+        if values[i] == target => return Option.Some(i);
+        i += 1;
+    }
+    return Option.None;
+}
+
+class Point {
+    public x: i64;
+    public y: i64;
+}
+
+<!define>
+
+<external>
+fn strcmp(a: str, b: str): i32;
+<!external>
+
+let b: Box<i64>;
+b.set(41);
+let fb = Box::<f64> { value: 2.5 };
+if b.get() + 1 != 42 or fb.get() != 2.5 => return 1;
+
+let p = Pair::<i32, str> { first: 7, second: "seven" };
+if p.first != 7 or strcmp(p.second, "seven") != 0 => return 2;
+
+if largest(3, 9) != 9 or largest(2.5, 1) != 2.5 or largest::<i64>(5, 2) != 5 => return 3;
+
+let s: Stack<i32>;
+s.push(1);
+s.push(2);
+s.push(3);
+if s.pop() != 3 or s.size() != 2 or s.sum() != 3 => return 4;
+let floats: Stack<f64>;
+floats.push(0.5);
+floats.push(0.25);
+if floats.sum() != 0.75 => return 5;
+
+// sum() isn't used for Point (it couldn't be: no `+` on Point).
+let points: Stack<Point>;
+points.push(Point { x: 1, y: 2 });
+if points.size() != 1 or points.pop().y != 2 => return 6;
+
+let values: [i64, 3] = [10, 20, 30];
+let none: Option<i64> = Option.None;
+if valueOr(find(values, 20), -1) != 1 or valueOr(find(values, 99), -1) != -1 or valueOr(none, 7) != 7 => return 7;
+
+let nested: Box<Box<i32>>;
+nested.value.value = 5;
+if nested.get().get() != 5 => return 8;
+
+let text = Option::<str>.Some("hi");
+match text {
+    Some => if strcmp(text.extract(Some), "hi") != 0 => return 9;
+    None => return 10;
+}
+return 42;
