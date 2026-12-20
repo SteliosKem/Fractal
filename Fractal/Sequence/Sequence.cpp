@@ -291,11 +291,16 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 
     bool ok = false;
     std::filesystem::path binPath = outDir / (platform == Platform::Win ? stem + ".exe" : stem);
+    // Windows, -g: the DWARF, as GNU assembler source that gcc assembles and
+    // links with the program (see IntelCodeEmission::writeGasDwarf).
+    std::filesystem::path dwarfPath = outDir / (stem + ".debug.s");
+    const bool dwarf = platform == Platform::Win && !emitter.debugAssembly().empty();
+    if (dwarf) writeFile(emitter.debugAssembly(), dwarfPath);
     if (platform == Platform::Win) {
-        ok = runCommand(std::string("nasm -f win64 ") + (options.debugInfo ? "-g -F cv8 " : "")
-                            + quote(asmPath) + " -o " + quote(objPath),
+        ok = runCommand("nasm -f win64 " + quote(asmPath) + " -o " + quote(objPath),
                         "Assembler (nasm)", errorHandler, options)
-          && runCommand("gcc " + quote(objPath) + " -o " + quote(binPath),
+          && runCommand("gcc " + quote(objPath) + (dwarf ? " " + quote(dwarfPath) : "") + " -o "
+                            + quote(binPath),
                         "Linker (gcc)", errorHandler, options);
     } else {
         // -g: the compiler writes the DWARF itself (see IntelCodeEmission::writeDwarf).
@@ -308,6 +313,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     if (!options.keepAsm) {
         std::error_code ec;
         std::filesystem::remove(asmPath, ec);
+        if (dwarf) std::filesystem::remove(dwarfPath, ec);
     }
 
     if (ok) produced = binPath;

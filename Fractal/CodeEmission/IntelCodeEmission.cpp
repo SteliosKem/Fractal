@@ -78,6 +78,7 @@ namespace Fractal {
         m_output.clear();
         m_debugFunctions.clear();
         m_debugLabel = 0;
+        m_debugAssembly.clear();
 
         if (!m_externals->empty()) {
             std::string writeExt = "extern ";
@@ -126,7 +127,30 @@ namespace Fractal {
         }
 
         if (ownDwarf()) writeDwarf();
+        if (m_debugLines && m_platform == Platform::Win) writeUnwindInfo();
         return m_output;
+    }
+
+    // Windows x64 debuggers unwind through .pdata / .xdata; a function
+    // without an entry counts as a leaf (its return address at [rsp]), which
+    // stopped inside any of ours gives a garbage call stack. Every function
+    // starts `push rbp` (1 byte) / `mov rbp, rsp` (3 bytes), so each gets the
+    // same two unwind codes, with rbp as the frame register.
+    void IntelCodeEmission::writeUnwindInfo() {
+        if (m_debugFunctions.empty()) return;
+        writeLine("section .pdata rdata align=4");
+        for (size_t i = 0; i < m_debugFunctions.size(); i++) {
+            const auto& f = m_debugFunctions[i];
+            if (f.end.empty()) continue;
+            writeLine("    dd " + f.symbol + " wrt ..imagebase");
+            writeLine("    dd " + f.end + " wrt ..imagebase");
+            writeLine("    dd ..@fractal_unwind wrt ..imagebase");
+        }
+        writeLine("section .xdata rdata align=8");
+        writeLine("..@fractal_unwind:");
+        writeLine("    db 1, 4, 2, 0x05        ; version 1, prolog 4 bytes, 2 codes, frame register rbp");
+        writeLine("    db 4, 0x03              ; at 4: UWOP_SET_FPREG (rbp = rsp)");
+        writeLine("    db 1, 0x50              ; at 1: UWOP_PUSH_NONVOL rbp");
     }
 
     const std::string& IntelCodeEmission::output() const {
@@ -251,8 +275,7 @@ namespace Fractal {
             emitInstruction(instruction.get());
         if (ownDwarf()) {
             // The function's size, where its last line-table row ends.
-            m_debugFunctions.back().end = "__fractal_line_" + std::to_string(++m_debugLabel);
-            writeLine(m_debugFunctions.back().end + " equ $ - $$");
+            m_debugFunctions.back().end = debugAddressLabel();
         }
     }
 
@@ -264,8 +287,7 @@ namespace Fractal {
         std::filesystem::path path = debugPath(file);
         if (ownDwarf()) {
             if (m_debugFunctions.empty()) return;
-            std::string offset = "__fractal_line_" + std::to_string(++m_debugLabel);
-            writeLine(offset + " equ $ - $$");
+            std::string offset = debugAddressLabel();
             m_debugFunctions.back().rows.push_back({offset, path.lexically_normal().string(), line});
             return;
         }
@@ -286,7 +308,28 @@ namespace Fractal {
     }
 
     bool IntelCodeEmission::ownDwarf() const {
-        return m_debugLines && m_platform == Platform::Mac;
+        return m_debugLines && (m_platform == Platform::Mac || m_platform == Platform::Win);
+    }
+
+    // A line-table address here. macOS: an `equ` of the offset in .text (see
+    // DebugRow). Windows: a real label, exported so the DWARF in <stem>.debug.s
+    // can name it (the linker relocates it); a `..@` label doesn't start a new
+    // scope for local (`.x`) labels, as a plain one would.
+    std::string IntelCodeEmission::debugAddressLabel() {
+        std::string n = std::to_string(++m_debugLabel);
+        if (m_platform == Platform::Win) {
+            std::string name = "..@fractal_line_" + n;
+            writeLine("global " + name);
+            writeLine(name + ":");
+            return name;
+        }
+        std::string name = "__fractal_line_" + n;
+        writeLine(name + " equ $ - $$");
+        return name;
+    }
+
+    const std::string& IntelCodeEmission::debugAssembly() const {
+        return m_debugAssembly;
     }
 
     namespace {
@@ -314,6 +357,136 @@ namespace Fractal {
         }
     }
 
+    namespace {
+        // A GNU assembler string literal: `\` and `"` escaped, bytes outside
+        // printable ASCII in octal.
+        std::string gasString(const std::string& s) {
+            std::string out = "\"";
+            for (unsigned char c : s) {
+                if (c == '\\' || c == '"') {
+                    out += '\\';
+                    out += (char)c;
+                } else if (c >= 32 && c < 127) {
+                    out += (char)c;
+                } else {
+                    char octal[5];
+                    std::snprintf(octal, sizeof octal, "\\%03o", c);
+                    out += octal;
+                }
+            }
+            return out + "\"";
+        }
+    }
+
+    // Windows: the compile unit, a subprogram per function and the line table
+    // (DWARF 4), as GNU assembler source. NASM's win64 output carries only
+    // CodeView, which GNU ld and gdb don't read, and has no section-relative
+    // relocation, which the references between DWARF sections need: the C
+    // runtime's own DWARF can be linked in front of ours. GNU as (which gcc
+    // runs on a .s) has `.secrel32`. Addresses are the program's exported
+    // `..@fractal_line_N` labels, relocated by the linker; each row sets its
+    // own address, so no distance between labels is needed here.
+    template <typename FileIndex>
+    void IntelCodeEmission::writeGasDwarf(const std::vector<const DebugFunction*>& functions,
+                                          const std::vector<std::string>& dirs,
+                                          const std::vector<std::string>& files,
+                                          const std::vector<size_t>& fileDirs, FileIndex& fileIndex) {
+        std::string& out = m_debugAssembly;
+        auto line = [&](const std::string& text) { out += text + "\n"; };
+        const DebugFunction& first = *functions.front();
+        const DebugFunction& last = *functions.back();
+        std::filesystem::path main(files.front());
+
+        line("    .section .debug_abbrev,\"dr\"");
+        line(".Lfractal_abbrev:");
+        line("    .uleb128 1, 0x11              # 1: DW_TAG_compile_unit");
+        line("    .byte 1                       # with children");
+        line("    .uleb128 0x25, 0x08           # DW_AT_producer, string");
+        line("    .uleb128 0x13, 0x05           # DW_AT_language, data2");
+        line("    .uleb128 0x03, 0x08           # DW_AT_name, string");
+        line("    .uleb128 0x1b, 0x08           # DW_AT_comp_dir, string");
+        line("    .uleb128 0x10, 0x17           # DW_AT_stmt_list, sec_offset");
+        line("    .uleb128 0x11, 0x01           # DW_AT_low_pc, addr");
+        line("    .uleb128 0x12, 0x01           # DW_AT_high_pc, addr");
+        line("    .byte 0, 0");
+        line("    .uleb128 2, 0x2e              # 2: DW_TAG_subprogram");
+        line("    .byte 0                       # no children");
+        line("    .uleb128 0x03, 0x08           # DW_AT_name, string");
+        line("    .uleb128 0x11, 0x01           # DW_AT_low_pc, addr");
+        line("    .uleb128 0x12, 0x01           # DW_AT_high_pc, addr");
+        line("    .uleb128 0x3f, 0x19           # DW_AT_external, flag_present");
+        line("    .byte 0, 0");
+        line("    .byte 0");
+
+        line("    .section .debug_info,\"dr\"");
+        line("    .long .Lfractal_info_end - .Lfractal_info_start");
+        line(".Lfractal_info_start:");
+        line("    .short 4                      # DWARF 4");
+        line("    .secrel32 .Lfractal_abbrev");
+        line("    .byte 8                       # address size");
+        line("    .uleb128 1");
+        line("    .asciz \"Fractal\"");
+        line("    .short 0x8001                 # DW_LANG_Mips_Assembler");
+        line("    .asciz " + gasString(main.filename().string()));
+        line("    .asciz " + gasString(main.parent_path().string()));
+        line("    .secrel32 .Lfractal_line");
+        line("    .quad " + gasString(first.rows.front().offset));
+        line("    .quad " + gasString(last.end));
+        // A subprogram per function, named after its symbol as LLDB names
+        // frames, so the debugger finds it in the debug map either way.
+        for (const auto* f : functions) {
+            line("    .uleb128 2");
+            line("    .asciz " + gasString(f->symbol));
+            line("    .quad " + gasString(f->rows.front().offset));
+            line("    .quad " + gasString(f->end));
+        }
+        line("    .byte 0");
+        line(".Lfractal_info_end:");
+
+        line("    .section .debug_line,\"dr\"");
+        line(".Lfractal_line:");
+        line("    .long .Lfractal_line_end - .Lfractal_line_version");
+        line(".Lfractal_line_version:");
+        line("    .short 4");
+        line("    .long .Lfractal_line_program - .Lfractal_line_header");
+        line(".Lfractal_line_header:");
+        line("    .byte 1, 1, 1                 # min_inst_length, max_ops, default_is_stmt");
+        line("    .byte 0xfb, 14, 13            # line_base -5, line_range, opcode_base");
+        line("    .byte 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1");
+        for (const auto& dir : dirs) line("    .asciz " + gasString(dir));
+        line("    .byte 0");
+        for (size_t i = 0; i < files.size(); i++) {
+            line("    .asciz " + gasString(std::filesystem::path(files[i]).filename().string()));
+            line("    .uleb128 " + std::to_string(fileDirs[i]) + ", 0, 0");
+        }
+        line("    .byte 0");
+        line(".Lfractal_line_program:");
+        for (const auto* f : functions) {
+            size_t file = 1;
+            int64_t current = 1;
+            for (const auto& row : f->rows) {
+                line("    .byte 0, 9, 2                 # DW_LNE_set_address");
+                line("    .quad " + gasString(row.offset));
+                size_t index = fileIndex(row.file);
+                if (index != file) {
+                    line("    .byte 4                       # DW_LNS_set_file");
+                    line("    .uleb128 " + std::to_string(index));
+                    file = index;
+                }
+                if ((int64_t)row.line != current) {
+                    line("    .byte 3                       # DW_LNS_advance_line");
+                    line("    .sleb128 " + std::to_string((int64_t)row.line - current));
+                    current = row.line;
+                }
+                line("    .byte 1                       # DW_LNS_copy");
+            }
+            line("    .byte 0, 9, 2");
+            line("    .quad " + gasString(f->end));
+            line("    .byte 0, 1, 1                 # DW_LNE_end_sequence");
+        }
+        line(".Lfractal_line_end:");
+    }
+
     // The compile unit, its abbreviation and the line table (DWARF 4). One
     // line-table sequence per function, from its first row to its end.
     void IntelCodeEmission::writeDwarf() {
@@ -339,6 +512,10 @@ namespace Fractal {
         for (const auto* f : functions)
             for (const auto& row : f->rows) fileIndex(row.file);
         auto string = [&](const std::string& s) { return nasmDbLiteral(s + std::string(1, '\0')); };
+        if (m_platform == Platform::Win) {
+            writeGasDwarf(functions, dirs, files, fileDirs, fileIndex);
+            return;
+        }
 
         writeLine("section __DWARF,__debug_abbrev debug");
         writeLine("    db 1, 0x11, 0           ; 1: DW_TAG_compile_unit, no children");

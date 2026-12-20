@@ -31,6 +31,10 @@ namespace Fractal {
 		}
 		// The file on disk a line marker's name means (see setDebugLines).
 		std::filesystem::path debugPath(const std::string& file) const;
+		// Windows with debug info: the DWARF, as GNU assembler source to
+		// assemble and link with the program (`gcc x.o x.debug.s`); empty
+		// otherwise. See writeGasDwarf.
+		const std::string& debugAssembly() const;
 	private:
 		// -- FROM INSTRUCTION LIST --
 		void emitInstruction(const Instruction* instruction);
@@ -108,6 +112,14 @@ namespace Fractal {
 		std::vector<DebugFunction> m_debugFunctions;
 		uint64_t m_debugLabel{ 0 };
 		bool ownDwarf() const;
+		std::string debugAddressLabel();
+		void writeUnwindInfo();
+		// Windows: the DWARF as GNU assembler source (see debugAssembly).
+		std::string m_debugAssembly;
+		template <typename FileIndex>
+		void writeGasDwarf(const std::vector<const DebugFunction*>& functions,
+		                   const std::vector<std::string>& dirs, const std::vector<std::string>& files,
+		                   const std::vector<size_t>& fileDirs, FileIndex& fileIndex);
 		void writeDwarf();
 	};
 }
