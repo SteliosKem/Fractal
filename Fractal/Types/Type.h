@@ -342,6 +342,16 @@ namespace Fractal {
 		return type && type->typeInfo() == TypeInfo::Enum;
 	}
 
+	// f32 / f64.
+	inline bool isFloatType(TypePtr type) {
+		return isFundamental(type, BasicType::F32) || isFundamental(type, BasicType::F64);
+	}
+
+	// An integer or a float.
+	inline bool isArithmeticType(TypePtr type) {
+		return (bool)isNumType(type) || isFloatType(type);
+	}
+
 	inline bool isBoolType(TypePtr type) {
 		return isFundamental(type, BasicType::Bool);
 	}

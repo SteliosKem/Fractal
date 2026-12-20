@@ -410,3 +410,9 @@ TEST_CASE("e2e: bytes, characters and string bytes") {
     CHECK_EQ(compileAndRun("bytes"), 42);
     CHECK_EQ(compileAndRun("bytes", false), 42);
 }
+
+TEST_CASE("e2e: floats") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("floats"), 42);
+    CHECK_EQ(compileAndRun("floats", false), 42);
+}

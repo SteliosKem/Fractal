@@ -27,6 +27,19 @@ fn printlnInt(n: i64) {
     printf("%lld\n", n);
 }
 
+fn printFloat(x: f64) {
+    printf("%g", x);
+}
+
+fn printlnFloat(x: f64) {
+    printf("%g\n", x);
+}
+
+// The number at the start of `text` (0.0 if there is none).
+fn parseFloat(text: str): f64 {
+    return strtod(text, &null);
+}
+
 fn printBool(b: bool) {
     if b => printf("true");
     else printf("false");

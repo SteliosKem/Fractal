@@ -164,6 +164,14 @@ namespace Fractal {
                        + getOperandStr(bitwise->other));
             return;
         }
+        case InstructionType::Text: {
+            auto* text = static_cast<const TextInstruction*>(instruction);
+            std::string line = text->mnemonic;
+            for (size_t i = 0; i < text->operands.size(); i++)
+                line += (i ? ", " : " ") + getOperandStr(text->operands[i]);
+            writeILine(line);
+            return;
+        }
         case InstructionType::Shift: {
             auto* shift = static_cast<const ShiftInstruction*>(instruction);
             writeILine(shift->mnemonic + " " + getOperandStr(shift->destination) + ", "
@@ -235,6 +243,23 @@ namespace Fractal {
     void IntelCodeEmission::emitMove(const Instruction* instruction) {
         auto* moveInstruction = static_cast<const MoveInstruction*>(instruction);
 
+        // Into or out of an SSE register: movq (8 bytes) / movd (4 bytes).
+        auto isXmm = [](const OperandPtr& o) {
+            return o && o->getType() == OperandType::Register
+                && static_cast<const RegisterOperand*>(o.get())->reg >= Register::XMM0;
+        };
+        if (isXmm(moveInstruction->destination) || isXmm(moveInstruction->source)) {
+            Size size = moveInstruction->destSize;
+            // With memory: movsd / movss; with a general register: movq / movd.
+            bool memory = !(moveInstruction->destination->getType() == OperandType::Register
+                            && moveInstruction->source->getType() == OperandType::Register);
+            const char* mnemonic = memory ? (size == Size::QWord ? "movsd " : "movss ")
+                                          : (size == Size::QWord ? "movq " : "movd ");
+            writeILine(std::string(mnemonic)
+                       + getOperandStr(moveInstruction->destination, size) + ", "
+                       + getOperandStr(moveInstruction->source, size));
+            return;
+        }
         if (moveInstruction->zeroExtend && moveInstruction->destSize > moveInstruction->srcSize) {
             // A 32-bit move clears the register's top half; movzx covers 8 and 16 bits.
             if (moveInstruction->srcSize == Size::DWord) {
@@ -358,6 +383,9 @@ namespace Fractal {
     std::string IntelCodeEmission::getRegister(OperandPtr operand, Size externalSize) {
         auto* reg = static_cast<const RegisterOperand*>(operand.get());
         Size s = ((bool)externalSize ? externalSize : reg->size);
+
+        if (reg->reg >= Register::XMM0)
+            return "xmm" + std::to_string((int)reg->reg - (int)Register::XMM0);
 
         // r8-r11: size is a suffix (r8b, r8w, r8d, r8).
         if ((uint8_t)reg->reg >= 8) {

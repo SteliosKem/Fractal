@@ -2,6 +2,7 @@
 // Unit tests for Fractal::SemanticAnalyzer. Each test lexes + parses a small
 // source and runs semantic analysis, then asserts on the error/warning state.
 
+#include <cstring>
 #include <map>
 #include "test_framework.h"
 
@@ -1356,4 +1357,50 @@ TEST_CASE("analyzer: C functions don't take objects whose size isn't a multiple 
     auto r = analyze("<define>\nclass B { public a: u8; }\n<!define>\n<external>\nfn f(b: B);\n<!external>\nreturn 0;",
                      "c_odd_object");
     CHECK(firstError(*r).find("aren't supported yet") != std::string::npos);
+}
+
+// -- Floats -------------------------------------------------------------------
+
+TEST_CASE("analyzer: float types and arithmetic") {
+    CHECK(typeOf("1.5", "float_literal") == "f64");
+    CHECK(typeOf("1.5 * a", "float_times_int") == "f64");
+    CHECK(typeOf("f32(1.5) + 1", "f32_plus_int") == "f32");
+    CHECK(typeOf("f32(1.5) + 1.0", "f32_plus_f64") == "f64");
+    CHECK(typeOf("1.5 < 2", "float_compare") == "bool");
+    CHECK(typeOf("-1.5", "float_negate") == "f64");
+    CHECK(typeOf("i64(2.7)", "float_to_int") == "i64");
+    CHECK(analyze("let x: f64 = 1; let y: f32 = 2.5; let z: f64 = y; x += 0.5; x /= 2; let i = i32(x); return i;",
+                  "float_ok")->analyzeOk);
+}
+
+TEST_CASE("analyzer: what floats can't do") {
+    CHECK(firstError(*analyze("let x = 1.5; let i: i32 = x; return 0;", "float_to_int_implicit"))
+          == "Cannot initialize 'i' of type 'i32' with a value of type 'f64'");
+    CHECK(firstError(*analyze("let x = 1.5; return x % 2;", "float_mod")) == "Cannot use '%' between 'f64' and 'i32'");
+    CHECK(firstError(*analyze("let x = 1.5; return x & 1;", "float_and")) == "Cannot use '&' between 'f64' and 'i32'");
+    CHECK(firstError(*analyze("let x = 1.5; if x => return 1; return 0;", "float_condition"))
+          .find("got 'f64'") != std::string::npos);
+    CHECK(firstError(*analyze("let n: i32 = 1; n += 0.5; return n;", "float_compound_int"))
+          == "Cannot use '+=' on 'i32': the result is 'f64'");
+    CHECK(firstError(*analyze("let x = 1.5; return ~x;", "float_not")) == "Cannot apply '~' to type 'f64'");
+}
+
+TEST_CASE("analyzer: float constants fold") {
+    auto r = analyze("<define>\nconst A: f64 = 1.5 * 2.0 + 1;\nconst B: f32 = f32(0.5);\nconst C: i32 = i32(-7.9);\n"
+                     "const D: bool = 1.5 < 2.0;\n<!define>\nreturn 0;", "float_fold");
+    REQUIRE(r->analyzeOk);
+    std::map<std::string, int64_t> values;
+    for (const auto &definition : r->program.definitions)
+        if (auto *v = dynamic_cast<Fractal::VariableDefinition *>(definition.get()))
+            values[v->nameToken.value] = v->constantValue;
+    double a;
+    int64_t bits = values["A"];
+    std::memcpy(&a, &bits, 8);
+    CHECK(a == 4.0);
+    uint32_t halfBits = (uint32_t)values["B"];
+    float half;
+    std::memcpy(&half, &halfBits, 4);
+    CHECK(half == 0.5f);
+    CHECK_EQ(values["C"], (int64_t)-7);
+    CHECK_EQ(values["D"], (int64_t)1);
 }

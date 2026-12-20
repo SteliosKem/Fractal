@@ -5,6 +5,7 @@
 // static_pointer_cast) and reports errors through m_ok rather than returning
 // bool down a deep call chain.
 
+#include <bit>
 #include <map>
 #include <set>
 #include "SemanticAnalyzer.h"
@@ -68,7 +69,60 @@ static Position exprPosition(Expression* e) {
 // Folds the constant expressions allowed as global initializers: integer
 // and bool literals, `&null`, unary and binary operators on constants (no
 // division by zero), and analyzer-inserted casts.
+static bool evalConstant(Expression* e, int64_t& out);
+
+// Folds a constant float expression (literals, integers converted to
+// floats, unary minus, + - * /).
+static bool evalFloat(Expression* e, double& out) {
+    if (auto* n = dynamic_cast<FloatLiteral*>(e)) { out = n->value; return true; }
+    if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (isFloatType(n->expr->expressionType)) {
+            if (!evalFloat(n->expr.get(), out)) return false;
+        } else {
+            int64_t value = 0;
+            if (!evalConstant(n->expr.get(), value)) return false;
+            out = isUnsignedType(n->expr->expressionType) ? (double)(uint64_t)value : (double)value;
+        }
+        if (isFundamental(n->target, BasicType::F32)) out = (float)out;
+        return true;
+    }
+    if (auto* n = dynamic_cast<UnaryOperation*>(e); n && n->operatorToken.type == MINUS) {
+        if (!evalFloat(n->expression.get(), out)) return false;
+        out = -out;
+        return true;
+    }
+    if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
+        double a = 0, b = 0;
+        if (!evalFloat(n->left.get(), a) || !evalFloat(n->right.get(), b)) return false;
+        switch (n->operatorToken.type) {
+        case PLUS: out = a + b; break;
+        case MINUS: out = a - b; break;
+        case STAR: out = a * b; break;
+        case SLASH: out = a / b; break;
+        default: return false;
+        }
+        if (isFundamental(n->expressionType, BasicType::F32)) out = (float)out;
+        return true;
+    }
+    int64_t value = 0;
+    if (evalConstant(e, value)) { out = (double)value; return true; }
+    return false;
+}
+
+// A float's bits as an integer constant (how floats are stored and moved).
+static int64_t floatBits(double value, const TypePtr& type) {
+    if (isFundamental(type, BasicType::F32)) return (int64_t)std::bit_cast<uint32_t>((float)value);
+    return std::bit_cast<int64_t>(value);
+}
+
 static bool evalConstant(Expression* e, int64_t& out) {
+    // A float constant is folded as a number, then kept as its bits.
+    if (e && e->expressionType && isFloatType(e->expressionType)) {
+        double value = 0;
+        if (!evalFloat(e, value)) return false;
+        out = floatBits(value, e->expressionType);
+        return true;
+    }
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) { out = n->value; return true; }
     if (auto* n = dynamic_cast<CharacterLiteral*>(e)) {
         out = n->value.empty() ? 0 : (uint8_t)n->value[0];
@@ -76,6 +130,12 @@ static bool evalConstant(Expression* e, int64_t& out) {
     }
     if (dynamic_cast<NullPointer*>(e)) { out = 0; return true; }
     if (auto* n = dynamic_cast<CastExpression*>(e)) {
+        if (n->expr->expressionType && isFloatType(n->expr->expressionType)) { // toward zero
+            double value = 0;
+            if (!evalFloat(n->expr.get(), value)) return false;
+            out = fitConstant((int64_t)value, n->target);
+            return true;
+        }
         if (!evalConstant(n->expr.get(), out)) return false;
         out = fitConstant(out, n->target);
         return true;
@@ -90,6 +150,19 @@ static bool evalConstant(Expression* e, int64_t& out) {
     if (auto* n = dynamic_cast<BinaryOperation*>(e)) {
         int64_t a = 0, b = 0;
         if (n->leftScale != 1 || n->rightScale != 1 || n->resultDivisor != 1) return false; // pointers
+        if (n->left->expressionType && isFloatType(n->left->expressionType)) { // a float comparison
+            double x = 0, y = 0;
+            if (!evalFloat(n->left.get(), x) || !evalFloat(n->right.get(), y)) return false;
+            switch (n->operatorToken.type) {
+            case LESS: out = x < y; return true;
+            case LESS_EQUAL: out = x <= y; return true;
+            case GREATER: out = x > y; return true;
+            case GREATER_EQUAL: out = x >= y; return true;
+            case EQUAL_EQUAL: out = x == y; return true;
+            case BANG_EQUAL: out = x != y; return true;
+            default: return false;
+            }
+        }
         if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
         bool wide = typeSize(n->expressionType) == Size::QWord;
         int bits = wide ? 64 : 32;
@@ -810,8 +883,9 @@ void SemanticAnalyzer::visit(IntegerLiteral& node) {
     node.expressionType = fundamental(fits32 ? BasicType::I32 : BasicType::I64);
 }
 
+// `1.5`: an f64 (`f32(1.5)` for an f32).
 void SemanticAnalyzer::visit(FloatLiteral& node) {
-    node.expressionType = fundamental(BasicType::F32);
+    node.expressionType = fundamental(BasicType::F64);
 }
 
 void SemanticAnalyzer::visit(StringLiteral& node) {
@@ -963,6 +1037,19 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
         return;
     }
 
+    // Floats: `+ - * /` and comparisons, with an integer side converted to
+    // the float type (and f32 to f64 when the other side is f64).
+    if (isFloatType(lt) || isFloatType(rt)) {
+        bool arithmetic = op == PLUS || op == MINUS || op == STAR || op == SLASH;
+        if ((!arithmetic && !isComparison(op)) || !isArithmeticType(lt) || !isArithmeticType(rt)) return fail();
+        TypePtr type = isFundamental(lt, BasicType::F64) || isFundamental(rt, BasicType::F64)
+                           ? fundamental(BasicType::F64) : fundamental(BasicType::F32);
+        if (!sameType(lt, type)) cast(&node.left, type);
+        if (!sameType(node.right->expressionType, type)) cast(&node.right, type);
+        node.expressionType = isComparison(op) ? fundamental(BasicType::Bool) : type;
+        return;
+    }
+
     // Everything else operates on numbers only.
     if (!(bool)isNumType(lt) || !(bool)isNumType(rt)) return fail();
 
@@ -1044,6 +1131,9 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
             node.expressionType = fundamental(BasicType::Bool);
             return;
         }
+    } else if (node.operatorToken.type == MINUS && isFloatType(t)) {
+        node.expressionType = t;
+        return;
     } else if ((bool)isNumType(t)) {
         // `-x` and `~x` keep the operand's type.
         node.expressionType = t;
@@ -1122,7 +1212,9 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
             } else if (isArrayType(type) && std::static_pointer_cast<const ArrayType>(type)->size > 0) {
                 // An array passes its first element's address, as in C.
                 cast(&extra, std::make_shared<PointerType>(std::static_pointer_cast<const ArrayType>(type)->arrayType));
-            } else if (!(bool)isNumType(type) && !isPointerType(type)
+            } else if (isFundamental(type, BasicType::F32)) {
+                cast(&extra, fundamental(BasicType::F64)); // C's promotion
+            } else if (!isArithmeticType(type) && !isPointerType(type)
                        && !isFundamental(type, BasicType::String)) {
                 m_errorHandler->reportError(
                     {"Argument " + std::to_string(i + 1 - hidden) + " of '" + callee + "' is a '"
@@ -1642,6 +1734,8 @@ void SemanticAnalyzer::visit(CastExpression& node) {
     auto integer = [](const TypePtr& t) { return (bool)isNumType(t); };
     bool allowed = sameType(from, to)
         || (integer(from) && integer(to))
+        || (isArithmeticType(from) && isFloatType(to))  // to a float
+        || (isFloatType(from) && integer(to))           // a float toward zero
         || (isBoolType(to) && (integer(from) || isPointerType(from)))
         || (isBoolType(from) && integer(to))
         || (isPointerType(from) && typeSize(to) == Size::QWord && integer(to))
@@ -2694,6 +2788,13 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // Integers and floats convert to floats implicitly; floats to integers
+    // only with a cast (`i64(x)`), since that drops the fraction.
+    if (isFloatType(target) && isArithmeticType((*original)->expressionType)) {
+        cast(original, target);
+        return true;
+    }
+    if (isFloatType((*original)->expressionType)) return false;
     // An enum value converts to an integer (its number), not the reverse.
     if (isEnumType((*original)->expressionType) && (bool)isNumType(target)) {
         cast(original, target);

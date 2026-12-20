@@ -2015,3 +2015,68 @@ projects and `-f` builds are unchanged unless they opt in):
 - **End to end:** `Tests/programs/bytes.frc`, with and without register
   allocation.
 - **Standard library:** the new string functions are added to its test.
+
+---
+
+# Floating point
+
+`f32` and `f64` now compile (they used to fail in code generation).
+
+- **Literals:** `1.5`, `1e-3` are `f64`; `f32(1.5)` is an `f32`.
+- **Operators:** `+ - * /`, comparisons and unary `-`. Comparisons follow
+  IEEE: NaN is unequal to everything (`nan != nan` is true; every other
+  comparison with NaN is false). `%`, bitwise operators, `~` and using a
+  float as a condition are errors.
+- **Conversions:** integers convert to floats implicitly (`let x: f64 = 1;`,
+  `x * 2`), and `f32` with `f64` gives `f64`. A float converts to an integer
+  only with a cast, rounding toward zero (`i64(-7.9)` is -7); assigning one
+  to an integer is an error, and so is `n += 0.5` on an integer.
+- **Constants** fold: `const A: f64 = 1.5 * 2.0 + 1;`, `f32(0.5)`,
+  `i32(-7.9)`, `1.5 < 2.0`.
+- **C functions:** float arguments go in SSE registers and float results
+  come back in `xmm0`, by each platform's rules.
+  - System V: `xmm0`-`xmm7`, then the stack; `al` holds the count for
+    variadic calls.
+  - Windows: `xmm<position>`, and the general register too.
+
+  So `printf("%f", x)`, `sqrt(x)` and `pow(x, y)` work, and `f32`
+  arguments to `...` become `f64`, as in C. C objects with float fields are
+  still rejected.
+
+## How
+
+- **Storage:** a float is stored as its bits: in general registers, stack
+  slots, fields, arrays and constants, like an integer of its size. So
+  copies, loads, stores, objects and calls between Fractal functions needed
+  no change, and neither did the register allocator.
+- **New IR operations:** `FAdd`, `FSub`, `FMul`, `FDiv`, `FCompare`,
+  `FNegate`, `IntToFloat`, `FloatToInt`, `FloatConvert`.
+  - Arithmetic loads its operands into `xmm0` / `xmm1` (`movq`, or `movsd`
+    / `movss` from memory), computes with the scalar SSE instruction
+    (`addsd`, `addss`, ...) and moves the result back.
+  - `FCompare` uses `ucomisd` with `seta` / `setae` (operands swapped for
+    `<` / `<=`), and `sete & setnp` / `setne | setp` for `==` / `!=`.
+  - `FNegate` flips the sign bit.
+  - Conversions use `cvtsi2sd`, `cvttsd2si`, `cvtsd2ss` and their `ss`
+    forms. Unsigned integers are zero-extended to 64 bits first, and small
+    ones widened to 32.
+- **Code generator:** `xmm0`-`xmm7` are registers in the code generator
+  (never allocated). A `TextInstruction` emits SSE instructions as written.
+- **C calls:** `Instruction::argFloat` / `floatResult` mark a C call's
+  float arguments and result; `lowerCall` places them by the platform's
+  rules.
+- **Standard library:** `std/c.frc` declares `math.h` (`sqrt`, `pow`,
+  `sin`, `floor`, `fmod`, `strtod`, ...); `std.frc` adds `printFloat`,
+  `printlnFloat` and `parseFloat`.
+
+## Tests: 383 → 389
+
+- **Analyzer (3):** float types and mixing; the six things floats can't
+  do; constant folding.
+- **IR (2):** float operations; float flags on C calls (including `...`).
+- **End to end:** `Tests/programs/floats.frc`, with and without register
+  allocation. It covers NaN, conversions, `f32`, fields with float initial
+  values, `[f64]` parameters, a Fractal function with 10 float parameters,
+  C's math functions, and `snprintf` with 10 floats (8 in registers, 2 on
+  the stack).
+- **Standard library:** its test covers the float functions.

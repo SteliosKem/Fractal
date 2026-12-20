@@ -94,6 +94,9 @@ printf("%lld %lld %lld %lld %d %d\n", gcd(-48, 18), lcm(4, 6), isqrt(99), isqrt(
 printf("%d %d %d %d %d\n", streq("a", "a"), startsWith("hello", "he"), endsWith("hello", "llo"), endsWith("lo", "hello"), contains("hello", "ell"));
 printf("%s %s %s %lld %s\n", concat("foo", "bar"), repeat("ab", 3), intToStr(-42), parseInt("123abc"), prefix("hello", 3));
 printf("[%s] [%s] [%s] %lld %lld\n", toUpper("Hello 1"), toLower("WoRLD"), trim("  \t pad me \n"), indexOfChar("hello", 'l'), indexOfChar("hello", 'z'));
+printlnFloat(sqrt(2.0));
+printFloat(parseFloat("2.5e3"));
+newline();
 let parts = split("a,bb,,ccc", ",");
 printf("%lld [%s]\n", parts.size(), parts.join("|"));
 parts.release();
@@ -133,7 +136,7 @@ return 0;
     std::string output;
     std::string longLine(300, 'x');
     CHECK_EQ(run(build.binary, "first\n" + longLine + "\nlast", output), 0);
-    CHECK(output == "ab\n-5\n3 9 10 -1 1594323\n6 12 9 10 1 0\n1 1 1 0 1\nfoobar ababab -42 123 hel\n[HELLO 1] [world] [pad me] 2 -1\n"
+    CHECK(output == "ab\n-5\n3 9 10 -1 1594323\n6 12 9 10 1 0\n1 1 1 0 1\nfoobar ababab -42 123 hel\n[HELLO 1] [world] [pad me] 2 -1\n1.41421\n2500\n"
                     "4 [a|bb||ccc]\nx=42! 5\n20 0 10 98 18\n10 0 1\n1 3 5 9 18\n"
                     "line: first\nline: " + longLine + "\nline: last\n3 lines\n");
 }

@@ -731,3 +731,36 @@ TEST_CASE("ir: indexing a string loads one byte") {
     CHECK(byteLoad);
     CHECK_EQ(countOps(*f, Op::Mul), size_t{0}); // 1-byte elements: no scaling
 }
+
+// -- Floats -------------------------------------------------------------------
+
+TEST_CASE("ir: float arithmetic, comparisons and conversions have their own operations") {
+    auto program = buildIR("fn f(a: f64, n: i32): i64 { let b = a * 2.0 + n; if b > 1.0 => return i64(-b); return 0; }",
+                           "ir_floats");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    CHECK_EQ(countOps(*f, Op::FMul), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FAdd), size_t{1});
+    CHECK_EQ(countOps(*f, Op::IntToFloat), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FCompare), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FNegate), size_t{1});
+    CHECK_EQ(countOps(*f, Op::FloatToInt), size_t{1});
+    CHECK_EQ(countOps(*f, Op::Compare), size_t{0});
+}
+
+TEST_CASE("ir: C calls mark float arguments and results") {
+    auto program = buildIR("@external fn pow(x: f64, y: f64): f64; @external fn printf(f: str, ...): i32; "
+                           "fn f(a: f64): f64 { printf(\"%f %d\", a, 1); return pow(a, 2.0); }", "ir_float_calls");
+    const auto *f = findFunction(program, "f");
+    REQUIRE(f != nullptr);
+    for (const auto &in : f->body) {
+        if (in.op != Op::Call) continue;
+        if (in.label == "pow") {
+            CHECK(in.argFloat == (std::vector<bool>{true, true}));
+            CHECK(in.floatResult);
+        } else if (in.label == "printf") {
+            CHECK(in.argFloat == (std::vector<bool>{false, true, false}));
+            CHECK(!in.floatResult);
+        }
+    }
+}

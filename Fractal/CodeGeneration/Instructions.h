@@ -25,6 +25,7 @@ namespace Fractal {
 		Divide,
 		Remainder,
 		Bitwise,    // and / or / xor
+		Text,       // any other instruction, written as given (SSE: addsd, ucomisd, ...)
 		Shift,      // shl / sar
 		Cdq,
 		Compare,
@@ -67,6 +68,9 @@ namespace Fractal {
 		R13 = 13,
 		R14 = 14,
 		R15 = 15,
+		// SSE registers: float arithmetic (xmm0, xmm1 as scratch) and float
+		// arguments / results of C calls. Never allocated.
+		XMM0 = 16, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
 	};
 
 	enum class ComparisonType {
@@ -347,6 +351,22 @@ namespace Fractal {
 		}
 	public:
 		OperandPtr destination;
+	};
+
+	// `<mnemonic> op1, op2, ...` for instructions with no special handling,
+	// built only in forms x86 accepts (the legalization passes skip it).
+	class TextInstruction : public Instruction {
+	public:
+		TextInstruction(const std::string& mnemonic, std::vector<OperandPtr> operands)
+			: mnemonic{ mnemonic }, operands{ std::move(operands) } {}
+		INSTR_TYPE(Text)
+			virtual void print() const override {
+			std::cout << mnemonic;
+			for (auto& operand : operands) { std::cout << ' '; operand->print(); }
+		}
+	public:
+		std::string mnemonic;
+		std::vector<OperandPtr> operands;
 	};
 
 	// `and|or|xor destination, other`

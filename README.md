@@ -347,7 +347,7 @@ let n: i32 = square(7);     // 49
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
 | `u32` / `u64` | unsigned integers                | full in memory and widening (zeros); arithmetic is signed |
-| `f32` / `f64` | floating-point                   | parsed         |
+| `f32` / `f64` | floating-point                   | full: arithmetic, comparisons, conversions, C calls (`sqrt`, `printf("%f")`) |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
 | `null`        | no value (function without a return type) | full  |
@@ -626,8 +626,16 @@ expr;
 | Calls          | `name(arg, arg, ...)`                       | full, any number of arguments |
 | Literals       | `42`  `"string"`  `true`  `false`           | full; integers beyond 32 bits are `i64` |
 | Literals       | `'c'`  `'\n'`                               | full; one byte, a `u8` |
-| Literals       | `3.14`                                      | parsed |
+| Literals       | `3.14`  `1e-3`                              | full; an `f64` (`f32(1.5)` for an `f32`) |
 | Arrays         | `[1, 2, 3]`  `[[1, 2], [3, 4]]`             | full, as array variable initializers |
+
+**Floats:** `f64` and `f32` support `+ - * /`, comparisons (NaN is unequal
+to everything, itself included) and unary `-`; not `%`, bitwise operators or
+use as a condition. An integer converts to a float implicitly (`let x: f64 =
+1;`, `x * 2`), and `f32` mixes with `f64` as `f64`; a float converts to an
+integer only explicitly, rounding toward zero (`i64(x)`). Floats are passed
+to and returned from C functions in SSE registers (`printf("%f", x)`,
+`sqrt(x)`); `f32` arguments to `...` become `f64`, as in C.
 
 **Small integers:** `i8`, `u8`, `i16` and `u16` take 1 and 2 bytes in
 memory (arrays, fields, globals), but like C they become `i32` in arithmetic
@@ -831,15 +839,16 @@ two files are compiled with the program:
   (`malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memset`, ...), strings
   (`strlen`, `strcmp`, `strcpy`, `strcat`, `strdup`, `strstr`, ...),
   conversions (`atoi`, `atoll`, `strtoll`), `abs` / `llabs`, `rand` /
-  `srand`, `exit`, `getenv`, `system`, `time` and `ctype.h`.
+  `srand`, `exit`, `getenv`, `system`, `time`, `ctype.h` and `math.h`
+  (`sqrt`, `pow`, `sin`, `floor`, `fmod`, ...).
 - **[`std/std.frc`](std/std.frc)**: Fractal code built on them.
 
 | Area | What `std.frc` has |
 |---|---|
-| Printing | `print`, `println`, `printInt`, `printlnInt`, `printBool`, `printlnBool`, `newline` |
+| Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `newline` |
 | Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
 | Integer math | `min`, `max`, `clamp`, `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime` |
-| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `prefix`, `split` (new strings: `free()` them) |
+| Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `parseFloat`, `prefix`, `split`, `toUpper`, `toLower`, `trim`, `indexOfChar` (new strings: `free()` them) |
 | `StringBuilder` | `append`, `appendInt`, `appendChar`, `length`, `toStr`, `clear`, `release` |
 | `I64List` | a growable list of integers: `push`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` |
 | `StrList` | a growable list of strings: `push`, `get`, `size`, `indexOf`, `join`, `release` |

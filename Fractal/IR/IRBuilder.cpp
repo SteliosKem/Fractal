@@ -2,6 +2,7 @@
 // AST -> three-address IR. See IRBuilder.h for the invariants.
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
+#include <bit>
 #include <set>
 #include <functional>
 #include "IRBuilder.h"
@@ -63,6 +64,11 @@ static Instruction make(Op op, Value dst = {}, Value a = {}, Value b = {}) {
     in.a = std::move(a);
     in.b = std::move(b);
     return in;
+}
+
+static bool comparisonOperator(TokenType t) {
+    return t == LESS || t == LESS_EQUAL || t == GREATER || t == GREATER_EQUAL
+        || t == EQUAL_EQUAL || t == BANG_EQUAL;
 }
 
 static Instruction jump(Op op, const std::string& label, Value a = {}) {
@@ -487,7 +493,9 @@ void IRBuilder::visit(IntegerLiteral& node) {
 }
 
 void IRBuilder::visit(FloatLiteral& node) {
-    notImplemented("FloatLiteral", node.position);
+    // Floats are kept as their bits; the literal is an f64 (the analyzer's
+    // casts turn it into an f32 where needed).
+    m_result = Value::makeConstant(std::bit_cast<int64_t>(node.value), Size::QWord);
 }
 
 void IRBuilder::visit(StringLiteral& node) {
@@ -547,7 +555,7 @@ void IRBuilder::visit(UnaryOperation& node) {
         return;
     case MINUS:
         m_result = newTemp(sizeOf(node));
-        emit(make(Op::Negate, m_result, inner));
+        emit(make(isFloatType(node.expressionType) ? Op::FNegate : Op::Negate, m_result, inner));
         return;
     case TILDE:
         m_result = newTemp(sizeOf(node));
@@ -599,6 +607,20 @@ void IRBuilder::visit(BinaryOperation& node) {
     Value left = generateBefore(node.left.get(), node.right.get());
     Value right = generate(node.right.get());
     if (!left || !right) return;
+
+    if (isFloatType(node.left->expressionType)) { // the analyzer made both sides the same float
+        if (comparisonOperator(op)) {
+            Instruction in = make(Op::FCompare, newTemp(Size::DWord), left, right);
+            in.cond = comparison(op);
+            m_result = in.dst;
+            emit(std::move(in));
+            return;
+        }
+        Op irOp = op == PLUS ? Op::FAdd : op == MINUS ? Op::FSub : op == STAR ? Op::FMul : Op::FDiv;
+        m_result = newTemp(sizeOf(node));
+        emit(make(irOp, m_result, left, right));
+        return;
+    }
 
     switch (op) {
     case LESS: case LESS_EQUAL: case GREATER: case GREATER_EQUAL:
@@ -740,6 +762,12 @@ void IRBuilder::visit(Call& node) {
 
     Instruction in = make(Op::Call);
     in.label = node.funcToken.value;
+    // C functions take and return floats in xmm registers.
+    const bool external = node.calleeExternal;
+    auto pushArg = [&](const Value& value, bool isFloat) {
+        in.args.push_back(value);
+        in.argFloat.push_back(external && isFloat);
+    };
 
     // A call returning an object passes where to build it first: the
     // target set by the caller of generate(), or a temporary.
@@ -747,8 +775,7 @@ void IRBuilder::visit(Call& node) {
     if (node.calleeType && isStructType(node.calleeType->returnType)) {
         result = m_resultTarget ? m_resultTarget
                                 : newStackObject(typeByteSize(node.calleeType->returnType));
-        in.args.push_back(result.kind == IR::ValueKind::StackObject ? placeAddress({result, {}})
-                                                                    : result);
+        pushArg(result.kind == IR::ValueKind::StackObject ? placeAddress({result, {}}) : result, false);
     }
     m_resultTarget = {}; // not for calls in the arguments
 
@@ -759,7 +786,7 @@ void IRBuilder::visit(Call& node) {
             Value arg = objectArgument(node.argumentList[i]->expression.get(),
                                        node.calleeType->parameterTypes[i]);
             if (!arg) return;
-            in.args.push_back(arg);
+            pushArg(arg, false);
             continue;
         }
         // An array argument is passed as (address of first element, count).
@@ -770,8 +797,8 @@ void IRBuilder::visit(Call& node) {
             Value pointer = address(array);
             Value size = arraySize(array);
             if (!pointer || !size) return;
-            in.args.push_back(pointer);
-            in.args.push_back(size);
+            pushArg(pointer, false);
+            pushArg(size, false);
             continue;
         }
 
@@ -782,13 +809,14 @@ void IRBuilder::visit(Call& node) {
                 later = node.argumentList[j]->expression.get();
         Value arg = generateBefore(node.argumentList[i]->expression.get(), later);
         if (!arg) return;
-        in.args.push_back(arg);
+        pushArg(arg, isFloatType(node.argumentList[i]->expression->expressionType));
     }
     if (result) {
         emit(std::move(in));
         m_result = result;
         return;
     }
+    in.floatResult = external && isFloatType(node.expressionType);
     in.dst = newTemp(sizeOf(node));
     m_result = in.dst;
     emit(std::move(in));
@@ -919,6 +947,13 @@ void IRBuilder::visit(CastExpression& node) {
 
     Value inner = generate(node.expr.get());
     if (!inner) return;
+    const TypePtr& from = node.expr->expressionType;
+
+    // To or from a float.
+    if (isFloatType(node.target) || isFloatType(from)) {
+        m_result = convertFloat(inner, from, node.target);
+        return;
+    }
 
     // To bool: true when not zero (a bool is always 0 or 1).
     if (isBoolType(node.target) && !isBoolType(node.expr->expressionType)) {
@@ -1431,9 +1466,10 @@ void IRBuilder::externalCall(Call& node) {
 
     Instruction in = make(Op::Call);
     in.label = node.funcToken.value;
-    auto pass = [&](Value v, bool onStack) {
+    auto pass = [&](Value v, bool onStack, bool isFloat = false) {
         in.args.push_back(v);
         in.argOnStack.push_back(onStack);
+        in.argFloat.push_back(isFloat);
     };
 
     int64_t resultBytes = isStructType(type.returnType) ? typeByteSize(type.returnType) : 0;
@@ -1468,8 +1504,9 @@ void IRBuilder::externalCall(Call& node) {
                     later = node.argumentList[j]->expression.get();
             Value value = generateBefore(argument, later);
             if (!value) return;
-            pass(value, false);
-            usedRegisters++;
+            bool isFloat = isFloatType(argument->expressionType);
+            pass(value, false, isFloat);
+            if (!isFloat) usedRegisters++; // System V: floats use xmm registers
             continue;
         }
         int64_t bytes = typeByteSize(parameter);
@@ -1495,6 +1532,7 @@ void IRBuilder::externalCall(Call& node) {
         if (resultBytes > 8) in.dst2 = newTemp(pieceSize(resultBytes - 8));
     } else if (!resultBytes) {
         in.dst = newTemp(sizeOf(node));
+        in.floatResult = isFloatType(type.returnType);
     }
     Value first = in.dst, second = in.dst2;
     emit(std::move(in));
@@ -1656,6 +1694,58 @@ void IRBuilder::pruneUnused() {
     m_program.externals = std::move(externals);
     for (auto it = m_program.strings.begin(); it != m_program.strings.end();)
         it = used.count(it->second) ? std::next(it) : m_program.strings.erase(it);
+}
+
+// -- Floats ---------------------------------------------------------------------
+
+// `value` (of type `from`) as type `to`, where at least one is a float.
+// Constants are converted here; otherwise integers go through i32 / i64
+// (unsigned ones widened with zeros first), and floats to integers round
+// toward zero.
+Value IRBuilder::convertFloat(Value value, const TypePtr& from, const TypePtr& to) {
+    Size target = typeSize(to);
+    if (value.isConstant()) {
+        double number;
+        if (isFloatType(from))
+            number = isFundamental(from, BasicType::F32)
+                ? (double)std::bit_cast<float>((uint32_t)value.constant)
+                : std::bit_cast<double>(value.constant);
+        else
+            number = isUnsignedType(from) ? (double)(uint64_t)value.constant : (double)value.constant;
+        int64_t bits;
+        if (isFundamental(to, BasicType::F32)) bits = (int64_t)std::bit_cast<uint32_t>((float)number);
+        else if (isFloatType(to)) bits = std::bit_cast<int64_t>(number);
+        else bits = fitConstant((int64_t)number, to);
+        return Value::makeConstant(bits, target);
+    }
+    if (isFloatType(from) && isFloatType(to)) {
+        if (value.size == target) return value;
+        Value result = newTemp(target);
+        emit(make(Op::FloatConvert, result, value));
+        return result;
+    }
+    if (isFloatType(to)) { // an integer: as a signed i32 / i64 first
+        if (isUnsignedType(from) && value.size != Size::QWord) {
+            Value wide = newTemp(Size::QWord);
+            emit(make(Op::ZeroExtend, wide, value));
+            value = wide;
+        } else if ((int)value.size < (int)Size::DWord) {
+            Value wide = newTemp(Size::DWord);
+            emit(make(Op::SignExtend, wide, value));
+            value = wide;
+        }
+        Value result = newTemp(target);
+        emit(make(Op::IntToFloat, result, value));
+        return result;
+    }
+    // A float to an integer: to i32 / i64, then narrower if needed.
+    Size through = (int)target < (int)Size::DWord ? Size::DWord : target;
+    Value integer = newTemp(through);
+    emit(make(Op::FloatToInt, integer, value));
+    if (through == target) return integer;
+    Value narrow = newTemp(target);
+    emit(make(Op::Truncate, narrow, integer));
+    return narrow;
 }
 
 } // namespace Fractal
