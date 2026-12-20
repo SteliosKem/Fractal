@@ -632,6 +632,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
                 continue;
             }
             ensureLayout(inner->name);
+            if (destroyedByValue(type, "Field '" + name + "' of class '" + cls.className + "'", pos)) continue;
         }
 
         int64_t fieldAlignment = typeAlignment(type);
@@ -716,6 +717,19 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     }
 
     if (!validateType(f->returnType, f->nameToken.position)) { m_ok = false; return; }
+    // Constructors and destructors: `init(...)` and `destroy()` return nothing.
+    if (!f->methodOf.empty() && (f->methodName == "init" || f->methodName == "destroy")) {
+        std::string problem;
+        if (!isFundamental(f->returnType, BasicType::Null))
+            problem = f->methodName + "() can't return a value";
+        else if (f->methodName == "destroy" && f->parameterList.size() > 1)
+            problem = "destroy() takes no parameters";
+        if (!problem.empty()) {
+            m_errorHandler->reportError({problem + " (in class '" + f->methodOf + "')", f->nameToken.position});
+            m_ok = false;
+            return;
+        }
+    }
     if (isArrayType(f->returnType)) {
         m_errorHandler->reportError({"Functions cannot return arrays; return a pointer instead",
                                      f->nameToken.position});
@@ -743,6 +757,10 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
     parameterTypes.reserve(f->parameterList.size());
     for (auto& param : f->parameterList) {
         if (!validateType(param->type, param->nameToken.position)) { m_ok = false; return; }
+        if (param->nameToken.value != "this"
+            && destroyedByValue(param->type, "Parameter '" + param->nameToken.value + "'",
+                                param->nameToken.position))
+            return;
         if (m_declaringExternal && structLayout(param->type) && structLayout(param->type)->enumInfo) {
             m_errorHandler->reportError({"Parameter '" + param->nameToken.value + "' of external function '"
                                              + f->nameToken.value + "' cannot take an enum with values; C has no such type",
@@ -1324,6 +1342,32 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
 }
 
 void SemanticAnalyzer::visit(Call& node) {
+    // `P(args)`: a new object of class P (its init() runs). For a generic
+    // class, `Box::<i64>(4)`, or `Box(4)` where a `Box<i64>` is expected.
+    if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
+        if (auto g = m_genericTypes.find(node.funcToken.value);
+            g != m_genericTypes.end() && !m_enums.count(node.funcToken.value)) {
+            std::string expected = m_expectedType ? m_expectedType->typeName() : "";
+            if (!node.typeArgs.empty()) {
+                Definition* instance = instantiate(*g->second, node.typeArgs, node.funcToken.position);
+                if (!instance) { m_ok = false; return; }
+                node.funcToken.value = instance->getName();
+                node.typeArgs.clear();
+            } else if (expected.rfind(node.funcToken.value + "<", 0) == 0 && m_userDefinedTypes.count(expected)) {
+                node.funcToken.value = expected;
+            } else {
+                m_errorHandler->reportError({"'" + node.funcToken.value + "' is generic: write "
+                                                 + node.funcToken.value + "::<" + parameterList(*g->second) + ">(...)",
+                                             node.funcToken.position});
+                m_ok = false;
+                return;
+            }
+        }
+        if (auto cls = m_userDefinedTypes.find(node.funcToken.value); cls != m_userDefinedTypes.end()) {
+            constructObject(node, *cls->second);
+            return;
+        }
+    }
     // `Color(1)`: a conversion to an enum, which parses like a call.
     if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
         if (auto e = m_enums.find(node.funcToken.value); e != m_enums.end()) {
@@ -1404,6 +1448,7 @@ void SemanticAnalyzer::visit(Call& node) {
 
     node.calleeType = funcType;
     node.calleeExternal = m_externalFunctions.count(node.funcToken.value) > 0;
+    checkNotTemporary(&node, funcType->returnType, node.funcToken.position);
     if (!compareArgsToParams(funcType->parameterTypes, node)) {
         m_ok = false;
     }
@@ -1435,6 +1480,15 @@ void SemanticAnalyzer::visit(Assignment& node) {
     if (dynamic_cast<IntegerLiteral*>(node.left.get())) { // `Color.Red = ...`
         m_errorHandler->reportError(
             {"Cannot assign to an enum value", exprPosition(node.left.get())});
+        m_ok = false;
+        return;
+    }
+    // Replacing an object with destroy() would skip destroying the old one.
+    if (hasDestroy(node.left->expressionType)) {
+        m_errorHandler->reportError(
+            {"'" + node.left->expressionType->typeName() + "' has destroy(), so it can't be assigned; "
+             "make a new variable, or change its fields",
+             exprPosition(node.left.get())});
         m_ok = false;
         return;
     }
@@ -1516,9 +1570,109 @@ void SemanticAnalyzer::visit(Assignment& node) {
 // `obj.f(args)` / `ptr->f(args)`: a call of the method's function with the
 // object's address as the hidden first argument. `node.left` is already
 // analyzed; the MemberAccess is replaced by the Call (see analyze()).
+// A generic class's method is checked (and compiled) once something calls it.
+void SemanticAnalyzer::useMethod(const std::string& symbol) {
+    if (auto lazy = m_lazyMethods.find(symbol); lazy != m_lazyMethods.end()) {
+        m_pendingBodies.push_back(lazy->second);
+        m_lazyMethods.erase(lazy);
+    }
+}
+
+// -- Constructors and destructors ---------------------------------------------
+
+bool SemanticAnalyzer::hasDestroy(const TypePtr& type) const {
+    const StructLayout* layout = structLayout(type);
+    return layout && !layout->enumInfo && layout->findMethod("destroy");
+}
+
+bool SemanticAnalyzer::destroyedByValue(const TypePtr& type, const std::string& what, const Position& at) {
+    TypePtr leaf = leafElementType(type);
+    if (!hasDestroy(leaf)) return false;
+    m_errorHandler->reportError({what + " cannot hold a '" + leaf->typeName()
+                                     + "' by value: it has destroy(), which must run exactly once"
+                                     + "; use a pointer '(" + leaf->typeName() + ")'",
+                                 at});
+    m_ok = false;
+    return true;
+}
+
+// A new object with destroy() must belong to something (a variable, or the
+// caller through `return`): a temporary would never be destroyed.
+void SemanticAnalyzer::checkNotTemporary(const Expression* made, const TypePtr& type, const Position& at) {
+    if (!m_ok || !hasDestroy(type) || made == m_ownedTarget) return;
+    m_errorHandler->reportError({"A new '" + type->typeName() + "' must be stored in a variable "
+                                     "(let x = ...) so its destroy() runs",
+                                 at});
+    m_ok = false;
+}
+
+// `P(a, b)`: an object of class P with its fields at their initial values,
+// then `P.init(&object, a, b)`. Without init(), only `P()` (no arguments).
+void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls) {
+    const StructLayout& layout = cls.layout;
+    const std::string& name = layout.name;
+    if (SymbolIndex* symbols = index()) symbols->refer(node.funcToken.position, symbols->find("c:" + name));
+    const bool owned = &node == m_ownedTarget;
+    auto literal = std::make_unique<ObjectLiteral>(node.funcToken, std::vector<ObjectLiteralField>{});
+    const StructMethod* init = layout.findMethod("init");
+    if (!init) {
+        if (!node.argumentList.empty()) {
+            m_errorHandler->reportError({"Class '" + name + "' has no init(), so '" + name
+                                             + "(...)' takes no arguments; give fields with " + name
+                                             + " { field: value }",
+                                         node.funcToken.position});
+            m_ok = false;
+            return;
+        }
+    } else {
+        if (init->isPrivate && m_currentClass != &layout) {
+            m_errorHandler->reportError({"init() of class '" + name + "' is private; only its methods can make one",
+                                         node.funcToken.position});
+            m_ok = false;
+            return;
+        }
+        auto symbol = m_globalTable.find(init->symbol);
+        if (symbol == m_globalTable.end()) { // its declaration failed (already reported)
+            m_ok = false;
+            return;
+        }
+        useMethod(init->symbol);
+        auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
+        std::vector<TypePtr> params(funcType->parameterTypes.begin() + 1, funcType->parameterTypes.end());
+        auto call = std::make_unique<Call>(node.funcToken, std::move(node.argumentList));
+        for (auto& arg : call->argumentList) {
+            analyze(arg->expression);
+            if (!m_ok) return;
+        }
+        if (!compareArgsToParams(params, *call, 0, name)) {
+            m_ok = false;
+            return;
+        }
+        call->funcToken.value = init->symbol;
+        call->calleeType = std::make_shared<FunctionType>(funcType->returnType, params);
+        call->expressionType = funcType->returnType;
+        literal->initCall = std::move(call);
+    }
+    if (const StructMethod* destroy = layout.findMethod("destroy")) useMethod(destroy->symbol); // runs later
+    ExpressionPtr made = std::move(literal);
+    analyze(made);
+    if (!m_ok) return;
+    if (owned) m_ownedTarget = made.get();
+    checkNotTemporary(made.get(), made->expressionType, node.funcToken.position);
+    if (m_ok) m_replacement = std::move(made);
+}
+
 void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout& layout) {
     auto* call = static_cast<Call*>(node.right.get());
     const std::string name = call->funcToken.value;
+    if ((name == "init" || name == "destroy") && !layout.enumInfo && layout.findMethod(name)) {
+        m_errorHandler->reportError({name == "init"
+                                         ? "init() runs when an object is made (" + layout.name + "(...)); it isn't called directly"
+                                         : "destroy() runs when the object goes out of scope; it isn't called directly",
+                                     call->funcToken.position});
+        m_ok = false;
+        return;
+    }
     const StructMethod* method = layout.findMethod(name);
     if (!method) {
         std::string message = layout.find(name)
@@ -1540,11 +1694,7 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
         m_ok = false;
         return;
     }
-    // A generic class's method is checked once something calls it.
-    if (auto lazy = m_lazyMethods.find(method->symbol); lazy != m_lazyMethods.end()) {
-        m_pendingBodies.push_back(lazy->second);
-        m_lazyMethods.erase(lazy);
-    }
+    useMethod(method->symbol);
     auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
     referTo(call->funcToken.position, symbol->second.symbolId);
     typeAt(call->funcToken.position, funcType->returnType);
@@ -1570,6 +1720,7 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     call->funcToken.value = method->symbol;
     call->calleeType = funcType;
     call->expressionType = funcType->returnType;
+    checkNotTemporary(&node, funcType->returnType, call->funcToken.position);
     if (!compareArgsToParams(funcType->parameterTypes, *call, 1, layout.name + "." + name)) {
         m_ok = false;
         return;
@@ -2152,11 +2303,30 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
 
     {
         TypePtr saved = m_expectedType;
+        const Expression* savedOwned = m_ownedTarget;
         m_expectedType = m_currentFunction->returnType; // `return Option.None;`
+        m_ownedTarget = node.expression.get();          // a new object goes to the caller
         analyze(node.expression);
         m_expectedType = saved;
+        m_ownedTarget = savedOwned;
     }
     if (!m_ok) return;
+    // An object with destroy(): a new one, or a local that moves to the caller.
+    if (hasDestroy(node.expression->expressionType)
+        && !dynamic_cast<ObjectLiteral*>(node.expression.get())
+        && !dynamic_cast<Call*>(node.expression.get())) {
+        // A name here is a local: globals and parameters can't hold such objects.
+        if (auto* local = dynamic_cast<Identifier*>(node.expression.get())) {
+            node.movedLocal = local->idToken.value; // its unique name (see visit(Identifier))
+        } else {
+            m_errorHandler->reportError(
+                {"'" + node.expression->expressionType->typeName() + "' has destroy(), so it can't be copied; "
+                 "return a local variable (it moves to the caller) or a new one",
+                 exprPosition(node.expression.get())});
+            m_ok = false;
+            return;
+        }
+    }
 
     Position valuePos = exprPosition(node.expression.get());
     if (returnsNothing) {
@@ -2299,6 +2469,36 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         return;
     }
 
+    // Objects with init() / destroy(): globals and arrays of them aren't
+    // supported; `let p: P;` runs P's init() with no arguments.
+    if (!isFundamental(node.variableType, BasicType::None)) {
+        if ((node.isGlobal || isArrayType(node.variableType))
+            && destroyedByValue(node.variableType, (node.isGlobal ? "Global variable '" : "Array '")
+                                                       + node.nameToken.value + "'",
+                                node.nameToken.position))
+            return;
+        const StructLayout* layout = structLayout(node.variableType);
+        bool hasInit = layout && !layout->enumInfo && layout->findMethod("init");
+        if (hasInit && node.isGlobal) {
+            m_errorHandler->reportError({"Global variable '" + node.nameToken.value + "' cannot be a '"
+                                             + layout->name + "': its init() would have to run before the program",
+                                         node.nameToken.position});
+            m_ok = false;
+            return;
+        }
+        if (hasInit && !node.initializer && !node.isGlobal)
+            node.initializer = std::make_unique<Call>(
+                Token{IDENTIFIER, layout->name, node.nameToken.position}, ArgumentList{});
+    }
+    // A new object with destroy() may be made here (it belongs to the variable).
+    const Expression* savedOwned = m_ownedTarget;
+    m_ownedTarget = node.initializer.get();
+    struct RestoreOwned {
+        const Expression*& target;
+        const Expression* saved;
+        ~RestoreOwned() { target = saved; }
+    } restoreOwned{m_ownedTarget, savedOwned};
+
     auto* literal = dynamic_cast<ArrayList*>(node.initializer.get());
 
     if (isArrayType(node.variableType) && !literal) {
@@ -2343,6 +2543,18 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         analyze(node.initializer);
         m_expectedType = saved;
         if (!m_ok) return;
+
+        // An object with destroy() isn't copied: each one is destroyed once.
+        if (hasDestroy(node.initializer->expressionType)
+            && !dynamic_cast<ObjectLiteral*>(node.initializer.get())
+            && !dynamic_cast<Call*>(node.initializer.get())) {
+            m_errorHandler->reportError(
+                {"'" + node.initializer->expressionType->typeName() + "' has destroy(), so it can't be copied; "
+                 "use a pointer '(" + node.initializer->expressionType->typeName() + ")' to share it",
+                 exprPosition(node.initializer.get())});
+            m_ok = false;
+            return;
+        }
 
         // `let b = a;` copies the array; its size must be known here.
         if (isArrayType(node.initializer->expressionType) && !isPointerType(node.variableType)

@@ -147,6 +147,19 @@ namespace Fractal {
         // Copies the class layouts into the index once they are known.
         void recordLayouts();
 
+        // Constructors and destructors: `P(args)` runs P's init(); a class
+        // with destroy() has it run when its local objects go out of scope.
+        void constructObject(Call& node, ClassDefinition& cls);
+        void useMethod(const std::string& symbol);
+        bool hasDestroy(const TypePtr& type) const;
+        // Reports `what` holding a class with destroy() by value (fields,
+        // arrays, globals, parameters); true if it did.
+        bool destroyedByValue(const TypePtr& type, const std::string& what, const Position& at);
+        // The expression allowed to make a new object with destroy() (a
+        // `let` initializer or a returned value); any other is a temporary.
+        const Expression* m_ownedTarget{ nullptr };
+        void checkNotTemporary(const Expression* made, const TypePtr& type, const Position& at);
+
         void pushScope();
         void popScope();
         SymbolTable& topScope();

@@ -174,6 +174,8 @@ private:
     void visitStatement(Statement* statement);
     std::string displayPath(const std::filesystem::path& path) const;
     IR::Value newTemp(Size size, const std::string& name = "");
+    // The arguments of `node`, appended to a call instruction.
+    bool callArguments(Call& node, IR::Instruction& in);
     // Source type and line of a variable's temp, for debuggers (-g).
     void describeTemp(const IR::Value& temp, const std::string& type, uint32_t line, bool indirect = false);
     std::string newLabel(const std::string& prefix);
@@ -186,7 +188,22 @@ private:
     struct LoopLabels {
         std::string continueLabel;
         std::string breakLabel;
+        // How many destroy scopes were open at the loop (break / continue
+        // destroy the objects of the scopes inside it).
+        size_t destroyDepth{ 0 };
     };
+
+    // Local objects whose class has destroy(), per open block: destroyed in
+    // reverse order when the block ends, and by return / break / continue.
+    struct Destructible {
+        Place place;
+        std::string destroy; // "Class.destroy"
+    };
+    std::vector<std::vector<Destructible>> m_destroyScopes;
+    // Destroy the objects of scopes [depth, end), innermost first, except
+    // the one at `keep` (moved out by `return`).
+    void destroyScopes(size_t depth, const IR::Value& keep = {});
+    void callDestroy(const Destructible& object);
 
     IR::Program m_program;
     IR::Function* m_function{ nullptr };

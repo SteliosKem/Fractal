@@ -1483,3 +1483,45 @@ TEST_CASE("analyzer: a generic class's methods are checked only when called") {
     auto used = analyze(generics + "let b: Box<P>; let t = b.twice(); return 0;", "lazy_used");
     CHECK(firstError(*used) == "Cannot use '+' between 'P' and 'P'");
 }
+
+// -- Constructors and destructors --------------------------------------------
+
+TEST_CASE("analyzer: init() and destroy() rules") {
+    const std::string R =
+        "<define>\nclass R { public id: i32; public init(id: i32) { this->id = id; } public destroy() { } }\n"
+        "class P { public x: i32; }\nclass Z { public init() { } }\n";
+    auto ok = [&](const std::string &defs, const std::string &body) {
+        return analyze(R + defs + "<!define>\n" + body + "\nreturn 0;\n")->analyzeOk;
+    };
+    auto error = [&](const std::string &defs, const std::string &body) {
+        return firstError(*analyze(R + defs + "<!define>\n" + body + "\nreturn 0;\n"));
+    };
+    auto has = [](const std::string &message, const std::string &part) {
+        return message.find(part) != std::string::npos;
+    };
+    CHECK(ok("", "let r = R(1); let p = P(); let z: Z; let w = Z();"));
+    CHECK(has(error("", "let r = R();"), "expects 1 argument"));
+    CHECK(has(error("", "let r: R;"), "expects 1 argument"));            // no arguments given
+    CHECK(has(error("", "let p = P(1);"), "has no init()"));
+    CHECK(has(error("", "let r = R(1); let s = r;"), "can't be copied"));
+    CHECK(has(error("", "let r = R(1); r = R(2);"), "can't be assigned"));
+    CHECK(has(error("", "let r = R(1); r.destroy();"), "isn't called directly"));
+    CHECK(has(error("", "let r = R(1); r.init(2);"), "isn't called directly"));
+    CHECK(has(error("", "R(1);"), "must be stored in a variable"));
+    CHECK(has(error("", "let i = R(1).id;"), "must be stored in a variable"));
+    CHECK(has(error("fn f(r: R) { }\n", ""), "Parameter 'r' cannot hold a 'R' by value"));
+    CHECK(ok("fn f(r: (R)) { }\n", "let r = R(1); f(&r);"));
+    CHECK(has(error("class Q { public r: R; }\n", ""), "Field 'r' of class 'Q' cannot hold"));
+    CHECK(has(error("let g: R;\n", ""), "Global variable 'g' cannot hold"));
+    CHECK(has(error("", "let rs: [R, 2];"), "Array 'rs' cannot hold"));
+    CHECK(ok("fn make(): R { let r = R(1); return r; }\nfn fresh(): R { return R(2); }\n", "let a = make(); let b = fresh();"));
+    CHECK(has(error("class S { public r: (R); public init() { } public destroy(): i32 { return 0; } }\n", ""),
+              "destroy() can't return a value"));
+    CHECK(has(error("class S { public destroy(x: i32) { } }\n", ""), "destroy() takes no parameters"));
+    CHECK(has(error("class S { private init() { } }\n", "let s = S();"), "is private"));
+    // Generic classes: the type is given, or expected.
+    const std::string box = "class B<T> { public v: T; public init(v: T) { this->v = v; } public destroy() { } }\n";
+    CHECK(ok(box, "let a = B::<i64>(1); let b: B<f64> = B(2.5); let c: B<i32>;") == false); // c needs an argument
+    CHECK(ok(box, "let a = B::<i64>(1); let b: B<f64> = B(2.5);"));
+    CHECK(has(error(box, "let a = B(1);"), "is generic: write B::<T>(...)"));
+}

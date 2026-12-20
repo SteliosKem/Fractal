@@ -2198,3 +2198,37 @@ For debuggers (Fractal Editor drives LLDB with it):
   path (and none without `-g`); the variable map (scalars, a local array,
   object and array parameters with `indirect`, an object local, a global);
   the `-g` program runs with the same result.
+
+---
+
+# Constructors and destructors: `init()` and `destroy()`
+
+- **`Class(args)`** makes an object: its fields at their initial values,
+  then `Class.init(&object, args)`. `let p: Class;` runs an `init()` without
+  parameters. Without `init()`, `Class()` (no arguments) is the default
+  object. Generic classes: `Box::<i64>(4)`, or `Box(4)` where `Box<i64>` is
+  expected.
+- **`destroy()`** runs when a local object goes out of scope — end of its
+  block, `return`, `break`, `continue` — newest first. `return p;` of a
+  local moves it to the caller.
+- **Rules** (each an error naming the alternative): no direct `init()` /
+  `destroy()` calls; both return nothing and `destroy()` takes no
+  parameters; objects with `destroy()` aren't copied, assigned, passed by
+  value or held in fields, arrays or globals (use a pointer); a new one must
+  be stored in a variable or returned; no globals of classes with `init()`;
+  a private `init()` only from the class's methods.
+- **How:** the analyzer turns `Class(args)` into an object literal with an
+  `initCall` (a call to `Class.init` without `this`; `constructObject`).
+  `m_ownedTarget` marks the one expression allowed to make a new object with
+  `destroy()` (a `let` initializer or a returned value). `ReturnStatement::
+  movedLocal` names a local that moves to the caller. The IRBuilder builds
+  the object, then calls `init` with its address (`callArguments` is shared
+  with ordinary calls); `m_destroyScopes` holds each block's objects with
+  `destroy()`, called at the block's end and by `return` (after the value is
+  taken), `break` and `continue` (down to the loop's depth). Generic
+  instances' `init` / `destroy` are compiled when used (`useMethod`).
+- **Tests: 404 → 406:** `Tests/programs/constructors.frc` (the order of
+  init / destroy through blocks, a loop with `continue` and `break`, an early
+  return, a returned local, a no-argument init, `Class()`, a generic class;
+  with and without register allocation) and the analyzer's rules (19 checks,
+  generic forms included).

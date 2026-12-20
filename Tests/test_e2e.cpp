@@ -298,6 +298,12 @@ TEST_CASE("e2e: arrays passed as (pointer, size) parameters") {
     CHECK_EQ(compileAndRun("array_parameters", false), 135);
 }
 
+TEST_CASE("e2e: constructors and destructors run in order") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("constructors"), 0);
+    CHECK_EQ(compileAndRun("constructors", false), 0);
+}
+
 // -- Runtime bounds checks (exit code 101 on an out-of-bounds index) ------
 
 TEST_CASE("e2e: out-of-bounds read stops the program") {

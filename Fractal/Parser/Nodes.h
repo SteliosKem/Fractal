@@ -181,6 +181,11 @@ namespace Fractal {
 		std::vector<ObjectLiteralField> fields;
 		// `List::<i64> { }`: the generic class's type arguments.
 		std::vector<TypePtr> typeArgs;
+		// `P(args)` for a class with `init(...)`: the analyzer makes it this
+		// literal (fields at their initial values) plus the call `P.init`
+		// (a Call without the `this` argument; the IRBuilder passes the
+		// object's address first).
+		ExpressionPtr initCall;
 	};
 
 	// `Node.Value2("text")` / `Node.Empty` for an enum whose variants carry
@@ -617,6 +622,10 @@ namespace Fractal {
 	public:
 		ExpressionPtr expression; // nullptr for `return;`
 		Token token;
+		// `return p;` of a local object with destroy(): it moves to the
+		// caller, so it isn't destroyed here (its unique name). Set by the
+		// SemanticAnalyzer.
+		std::string movedLocal;
 	};
 
 

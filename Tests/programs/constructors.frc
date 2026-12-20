@@ -1,0 +1,83 @@
+// Constructors and destructors: P(args) runs init(), and destroy() runs when
+// a local object goes out of scope (end of block, return, break, continue),
+// newest first; a returned local moves to the caller. Exits with 0 when the
+// recorded order is right, otherwise 1 + the first wrong position.
+<define>
+let order: [i32, 32];
+let count: i32 = 0;
+fn note(v: i32) {
+    order[count] = v;
+    count += 1;
+}
+
+class R {
+    public id: i32;
+    public init(id: i32) {
+        this->id = id;
+        note(id);
+    }
+    public destroy() { note(-id); }
+}
+
+class Plain { public x: i32 = 7; }
+
+class Box<T> {
+    public value: T;
+    public init(v: T) {
+        value = v;
+        note(100);
+    }
+    public destroy() { note(-100); }
+}
+
+class Zero {
+    public ready: bool;
+    public init() { ready = true; }
+}
+
+fn make(id: i32): R {
+    let r = R(id);
+    return r;
+}
+
+fn early(flag: bool): i32 {
+    let a = R(20);
+    if flag => {
+        let b = R(21);
+        return b.id + a.id;
+    }
+    return 0;
+}
+
+fn run(): i32 {
+    {
+        let x = R(1);
+        { let y = R(2); }
+        let i: i32 = 0;
+        while i < 4 => {
+            let z = R(10 + i);
+            i += 1;
+            if i == 1 => continue;
+            if i == 3 => break;
+        }
+        let m = make(5);
+        if early(true) != 41 => return 100;
+        let p = Plain();
+        if p.x != 7 => return 101;
+        let zero: Zero;
+        if !zero.ready => return 102;
+        let box = Box::<f64>(2.5);
+        if box.value != 2.5 => return 104;
+    }
+    let expected: [i32, 18] = [1, 2, -2, 10, -10, 11, -11, 12, -12, 5, 20, 21, -21, -20, 100, -100, -5, -1];
+    if count != 18 => return 103;
+    let k: i32 = 0;
+    while k < 18 => {
+        if order[k] != expected[k] => return k + 1;
+        k += 1;
+    }
+    return 0;
+}
+<!define>
+
+return run();

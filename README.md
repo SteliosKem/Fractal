@@ -597,6 +597,41 @@ p->add(1);                    // through a pointer
   same name as a function or another class's method.
 - Methods can take and return objects like functions: `public add(o: Vec): Vec`.
 
+#### Constructors and destructors: `init()` and `destroy()`
+
+```frc
+class File {
+    public handle: (null);
+    public init(path: str) { handle = fopen(path, "r"); }
+    public destroy() { if handle => fclose(handle); }
+}
+
+let f = File("notes.txt");   // a new File: its fields, then init("notes.txt")
+let g: Counter;              // a class whose init() takes no arguments: runs it
+// … f is destroyed when its block ends (or at return / break / continue)
+```
+
+- **`init(params)`** runs when an object is made with `Class(args)`, after
+  its fields get their initial values. `let p: Class;` runs an `init()` that
+  takes no arguments (one that needs arguments makes it an error). A class
+  without `init()` can still be made with `Class()`, or with an object
+  literal. For a generic class: `Box::<i64>(4)`, or `Box(4)` where a
+  `Box<i64>` is expected.
+- **`destroy()`** runs when a local object goes out of scope: at the end of
+  its block, and on `return`, `break` and `continue` out of it, newest
+  first. `return p;` of a local moves it to the caller (it isn't destroyed
+  there; the caller's variable is).
+- Neither is called directly (`p.init()` / `p.destroy()` are errors). Both
+  return nothing; `destroy()` takes no parameters. A private `init()` lets
+  only the class's own methods make objects.
+- **An object with `destroy()` is never copied**, so it's destroyed exactly
+  once: `let q = p;`, `q = p;`, passing it by value, and holding it in a
+  field, an array or a global are errors (use a pointer `(Class)`). A new
+  one must go into a variable or be returned (`File("x").handle` is an
+  error).
+- Globals of a class with `init()` aren't supported (it would have to run
+  before the program).
+
 #### How objects are passed
 
 Between Fractal functions: an object argument is copied by the caller into

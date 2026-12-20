@@ -47,6 +47,7 @@ static bool mayWrite(Expression* e) {
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return mayWrite(n->expr.get()) || mayWrite(n->index.get());
     if (auto* n = dynamic_cast<MemberAccess*>(e)) return mayWrite(n->left.get()); // right: a field name
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
+        if (n->initCall) return true; // runs init()
         for (auto& field : n->fields)
             if (mayWrite(field.value.get())) return true;
         return false;
@@ -216,6 +217,7 @@ void IRBuilder::visit(FunctionDefinition& node) {
     m_arrayParameters.clear();
     m_objectParameters.clear();
     m_loops.clear();
+    m_destroyScopes.clear();
     m_returnSlot = {};
 
     // A function returning an object builds it where its caller says.
@@ -335,6 +337,12 @@ void IRBuilder::visit(VariableDefinition& node) {
         }
         // Declared after its initializer: `let p = p;` can't see itself.
         m_locals[node.nameToken.value] = object;
+        // Destroyed when its block ends (or on return / break / continue).
+        if (const StructLayout* layout = structLayout(node.variableType);
+            layout && !layout->enumInfo && !m_destroyScopes.empty()) {
+            if (const StructMethod* destroy = layout->findMethod("destroy"))
+                m_destroyScopes.back().push_back({{object, {}}, destroy->symbol});
+        }
         return;
     }
 
@@ -384,8 +392,12 @@ void IRBuilder::visit(DecoratedDefinition& node) {
 void IRBuilder::visit(NullStatement& node) { (void)node; }
 
 void IRBuilder::visit(CompoundStatement& node) {
+    m_destroyScopes.emplace_back();
     for (auto& s : node.statements)
         visitStatement(s.get());
+    // The block's objects with destroy(), newest first.
+    destroyScopes(m_destroyScopes.size() - 1);
+    m_destroyScopes.pop_back();
 }
 
 void IRBuilder::visit(ExpressionStatement& node) {
@@ -395,7 +407,15 @@ void IRBuilder::visit(ExpressionStatement& node) {
 void IRBuilder::visit(ReturnStatement& node) {
     // `return;` in `main` (no return type) exits with 0, like falling off
     // the end; elsewhere it returns nothing.
+    // Objects with destroy() are destroyed after the value is computed
+    // (a returned local moves to the caller instead).
+    Value moved;
+    if (!node.movedLocal.empty()) {
+        auto it = m_locals.find(node.movedLocal);
+        if (it != m_locals.end()) moved = it->second;
+    }
     if (!node.expression && m_function->name == "main") {
+        destroyScopes(0);
         emit(make(Op::Return, {}, Value::makeConstant(0, Size::DWord)));
         return;
     }
@@ -413,10 +433,21 @@ void IRBuilder::visit(ReturnStatement& node) {
             copyObject({{}, m_returnSlot}, placeOf(node.expression.get()),
                        typeByteSize(node.expression->expressionType));
         }
+        destroyScopes(0, moved);
         emit(make(Op::Return));
         return;
     }
-    emit(make(Op::Return, {}, generate(node.expression.get())));
+    Value value = generate(node.expression.get());
+    bool destroys = false;
+    for (const auto& scope : m_destroyScopes) destroys |= !scope.empty();
+    // The value is taken before destroy() runs (which may change what it was read from).
+    if (value && destroys && !value.isConstant()) {
+        Value copy = newTemp(value.size);
+        emit(make(Op::Copy, copy, value));
+        value = copy;
+    }
+    destroyScopes(0, moved);
+    emit(make(Op::Return, {}, value));
 }
 
 void IRBuilder::visit(IfStatement& node) {
@@ -474,7 +505,7 @@ void IRBuilder::visit(MatchStatement& node) {
 void IRBuilder::visit(LoopStatement& node) {
     std::string start = newLabel("Loop");
     std::string exit = newLabel("EndLoop");
-    m_loops.push_back({start, exit});
+    m_loops.push_back({start, exit, m_destroyScopes.size()});
 
     emit(jump(Op::Label, start));
     visitStatement(node.loopBody.get());
@@ -487,7 +518,7 @@ void IRBuilder::visit(LoopStatement& node) {
 void IRBuilder::visit(WhileStatement& node) {
     std::string start = newLabel("While");
     std::string exit = newLabel("EndWhile");
-    m_loops.push_back({start, exit});
+    m_loops.push_back({start, exit, m_destroyScopes.size()});
 
     emit(jump(Op::Label, start));
     emit(jump(Op::JumpIfZero, exit, generate(node.condition.get())));
@@ -500,12 +531,16 @@ void IRBuilder::visit(WhileStatement& node) {
 
 void IRBuilder::visit(BreakStatement& node) {
     (void)node;
-    if (!m_loops.empty()) emit(jump(Op::Jump, m_loops.back().breakLabel));
+    if (m_loops.empty()) return;
+    destroyScopes(m_loops.back().destroyDepth);
+    emit(jump(Op::Jump, m_loops.back().breakLabel));
 }
 
 void IRBuilder::visit(ContinueStatement& node) {
     (void)node;
-    if (!m_loops.empty()) emit(jump(Op::Jump, m_loops.back().continueLabel));
+    if (m_loops.empty()) return;
+    destroyScopes(m_loops.back().destroyDepth);
+    emit(jump(Op::Jump, m_loops.back().continueLabel));
 }
 
 // -- Expressions: leaves ------------------------------------------------------
@@ -771,6 +806,49 @@ void IRBuilder::visit(Assignment& node) {
     m_result = variable;
 }
 
+// The arguments of `node`, appended to `in` (objects as the address of a
+// copy, arrays as (address, count)). False if one couldn't be generated.
+bool IRBuilder::callArguments(Call& node, Instruction& in) {
+    const bool external = node.calleeExternal;
+    auto pushArg = [&](const Value& value, bool isFloat) {
+        in.args.push_back(value);
+        in.argFloat.push_back(external && isFloat);
+    };
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        // An object argument is passed as the address of a copy.
+        if (node.calleeType && i < node.calleeType->parameterTypes.size()
+            && isStructType(node.calleeType->parameterTypes[i])) {
+            Value arg = objectArgument(node.argumentList[i]->expression.get(),
+                                       node.calleeType->parameterTypes[i]);
+            if (!arg) return false;
+            pushArg(arg, false);
+            continue;
+        }
+        // An array argument is passed as (address of first element, count).
+        bool arrayParameter = node.calleeType && i < node.calleeType->parameterTypes.size()
+                              && isArrayType(node.calleeType->parameterTypes[i]);
+        if (arrayParameter) {
+            Expression* array = node.argumentList[i]->expression.get();
+            Value pointer = address(array);
+            Value size = arraySize(array);
+            if (!pointer || !size) return false;
+            pushArg(pointer, false);
+            pushArg(size, false);
+            continue;
+        }
+
+        // An argument must not observe a variable changed by a later one.
+        Expression* later = nullptr;
+        for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
+            if (mayWrite(node.argumentList[j]->expression.get()))
+                later = node.argumentList[j]->expression.get();
+        Value arg = generateBefore(node.argumentList[i]->expression.get(), later);
+        if (!arg) return false;
+        pushArg(arg, isFloatType(node.argumentList[i]->expression->expressionType));
+    }
+    return true;
+}
+
 void IRBuilder::visit(Call& node) {
     // C functions taking or returning objects follow the platform's rules.
     if (node.calleeExternal && node.calleeType) {
@@ -801,38 +879,7 @@ void IRBuilder::visit(Call& node) {
     }
     m_resultTarget = {}; // not for calls in the arguments
 
-    for (size_t i = 0; i < node.argumentList.size(); i++) {
-        // An object argument is passed as the address of a copy.
-        if (node.calleeType && i < node.calleeType->parameterTypes.size()
-            && isStructType(node.calleeType->parameterTypes[i])) {
-            Value arg = objectArgument(node.argumentList[i]->expression.get(),
-                                       node.calleeType->parameterTypes[i]);
-            if (!arg) return;
-            pushArg(arg, false);
-            continue;
-        }
-        // An array argument is passed as (address of first element, count).
-        bool arrayParameter = node.calleeType && i < node.calleeType->parameterTypes.size()
-                              && isArrayType(node.calleeType->parameterTypes[i]);
-        if (arrayParameter) {
-            Expression* array = node.argumentList[i]->expression.get();
-            Value pointer = address(array);
-            Value size = arraySize(array);
-            if (!pointer || !size) return;
-            pushArg(pointer, false);
-            pushArg(size, false);
-            continue;
-        }
-
-        // An argument must not observe a variable changed by a later one.
-        Expression* later = nullptr;
-        for (size_t j = i + 1; j < node.argumentList.size() && !later; j++)
-            if (mayWrite(node.argumentList[j]->expression.get()))
-                later = node.argumentList[j]->expression.get();
-        Value arg = generateBefore(node.argumentList[i]->expression.get(), later);
-        if (!arg) return;
-        pushArg(arg, isFloatType(node.argumentList[i]->expression->expressionType));
-    }
+    if (!callArguments(node, in)) return;
     if (result) {
         emit(std::move(in));
         m_result = result;
@@ -1423,6 +1470,35 @@ void IRBuilder::buildObject(const Place& place, ObjectLiteral& literal) {
     // Given fields, in the order they are written.
     for (auto& field : literal.fields)
         storeValue(shifted(place, field.offset), field.value.get(), field.type);
+
+    // `P(args)`: then P's init(&object, args).
+    if (literal.initCall) {
+        auto& init = static_cast<Call&>(*literal.initCall);
+        Instruction in = make(Op::Call);
+        in.label = init.funcToken.value;
+        in.args.push_back(placeAddress(place));
+        in.argFloat.push_back(false);
+        if (!callArguments(init, in)) return;
+        emit(std::move(in));
+    }
+}
+
+void IRBuilder::callDestroy(const Destructible& object) {
+    Instruction in = make(Op::Call);
+    in.label = object.destroy;
+    in.args.push_back(placeAddress(object.place));
+    in.argFloat.push_back(false);
+    emit(std::move(in));
+}
+
+void IRBuilder::destroyScopes(size_t depth, const Value& keep) {
+    for (size_t s = m_destroyScopes.size(); s-- > depth;) {
+        const auto& scope = m_destroyScopes[s];
+        for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
+            if (keep && it->place.stack.kind == keep.kind && it->place.stack.id == keep.id) continue;
+            callDestroy(*it);
+        }
+    }
 }
 
 void IRBuilder::compareObjects(const Place& a, const Place& b, TypePtr type,
