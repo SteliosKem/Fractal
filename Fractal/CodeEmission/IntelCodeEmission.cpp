@@ -47,6 +47,10 @@ namespace Fractal {
     // Single source of truth for platform-specific name mangling. Mach-O (Mac)
     // expects leading underscores on every C symbol; PE/ELF (Win/Linux) does not.
     std::string IntelCodeEmission::mangle(const std::string& name) const {
+        return assemblySymbol(name, m_platform);
+    }
+
+    std::string assemblySymbol(const std::string& name, Platform platform) {
         // Generic instances have names like `List<(i64)>.push`: characters
         // NASM symbols can't hold become `$` and their hex code (source names
         // never contain `$`, so this can't clash).
@@ -61,7 +65,7 @@ namespace Fractal {
                 symbol += hex[c & 15];
             }
         }
-        return m_platform == Platform::Mac ? "_" + symbol : symbol;
+        return platform == Platform::Mac ? "_" + symbol : symbol;
     }
 
     const std::string& IntelCodeEmission::emit(const InstructionList* instructions,

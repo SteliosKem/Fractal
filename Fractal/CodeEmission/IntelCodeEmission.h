@@ -9,6 +9,10 @@
 
 namespace Fractal {
 
+	// The assembly symbol for a function or global: escaped for NASM (generic
+	// instances like `List<i64>.push`), with `_` in front on macOS.
+	std::string assemblySymbol(const std::string& name, Platform platform);
+
 	class IntelCodeEmission : public CodeEmitter {
 	public:
 		IntelCodeEmission() = default;

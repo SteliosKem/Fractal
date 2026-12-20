@@ -130,7 +130,7 @@ println("Hello from Fractal!");
 // since the assembly carries no DWARF variable information.
 static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::filesystem::path& root,
                                 Platform platform) {
-    auto symbol = [&](const std::string& name) { return platform == Platform::Mac ? "_" + name : name; };
+    auto symbol = [&](const std::string& name) { return assemblySymbol(name, platform); };
     json functions = json::array();
     for (const DebugFunction& f : codeGenerator.debugFunctions()) {
         json variables = json::array();
