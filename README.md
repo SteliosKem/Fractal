@@ -502,9 +502,9 @@ let p = Box::<f64> { value: 2.5 };
   works even though `List.sort` compares with `<`, as long as `sort` isn't
   called on it. Errors inside a template's code name the instance: "In
   'largest<P>', made here".
-- **Limitations:** methods can't have their own type parameters, generic
-  definitions can't be `@external`, and `>>` closing two lists
-  (`Box<Box<i32>>`) is fine.
+- Nesting works (`Box<Box<i32>>`: the `>>` closes both lists).
+- **Limitations:** methods can't have their own type parameters, and
+  generic definitions can't be `@external`.
 
 ### Classes
 
