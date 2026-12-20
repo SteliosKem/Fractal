@@ -166,12 +166,15 @@ namespace Fractal {
 	class UserDefinedType : public Type {
 	public:
 		UserDefinedType(const std::string& name, const StructLayout* layout = nullptr,
-		                const Position& position = {})
-			: name{ name }, layout{ layout }, position{ position } {}
+		                const Position& position = {}, std::vector<std::shared_ptr<const Type>> typeArgs = {})
+			: name{ name }, layout{ layout }, position{ position }, typeArgs{ std::move(typeArgs) } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::UserDefined; }
 		std::string typeName() const override {
-			return name;
+			if (typeArgs.empty()) return name;
+			std::string text = name + "<";
+			for (size_t i = 0; i < typeArgs.size(); i++) text += (i ? ", " : "") + typeArgs[i]->typeName();
+			return text + ">";
 		}
 	public:
 		std::string name;
@@ -181,6 +184,9 @@ namespace Fractal {
 		// Where the class name is written (types from the parser); empty for
 		// types the compiler makes itself.
 		Position position;
+		// `List<i64>` as written, before the analyzer makes the instance (whose
+		// type then has the name "List<i64>" and no arguments).
+		std::vector<std::shared_ptr<const Type>> typeArgs;
 	};
 
 	// The values of an enum, in order. Owned by the EnumDefinition node and

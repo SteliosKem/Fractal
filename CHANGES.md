@@ -2080,3 +2080,96 @@ projects and `-f` builds are unchanged unless they opt in):
   C's math functions, and `snprintf` with 10 floats (8 in registers, 2 on
   the stack).
 - **Standard library:** its test covers the float functions.
+
+---
+
+# Generics
+
+Classes, enums and functions take type parameters:
+
+```frc
+class Box<T> { public value: T; }
+enum Option<T> { Some(T), None }
+fn largest<T>(a: T, b: T): T { if a > b => return a; return b; }
+
+let b: Box<i64>;
+let o = Option.Some(5);                  // Option<i32>
+let none: Option<i64> = Option.None;
+let m = largest(3, 9);                   // largest<i32>
+let n = largest::<i64>(3, 9);
+let p = Box::<f64> { value: 2.5 };
+```
+
+## Rules
+
+- **Types:** `Name<Type, ...>`, nesting included (`Box<Box<i32>>`: the `>>`
+  is split).
+- **In expressions:** explicit type arguments are written `Name::<Type>`,
+  then a call, an object literal or `.Variant`. `max<i64>(...)` would read
+  as comparisons.
+- **Inference:**
+  - A generic function's type arguments come from its arguments; numbers
+    combine like arithmetic (the wider integer, a float over an integer).
+  - A generic enum's come from the value it carries (`Option.Some(5)`), or
+    from the type the value is going to: a declared variable, an
+    assignment's target, or the function's return type
+    (`let x: Option<i64> = Option.None;`).
+  - When nothing decides them, an error suggests the explicit form.
+- **`T(x)`** inside a template converts to `T`'s type.
+- **Lazy methods:** a generic class's methods are checked and compiled only
+  if something calls them, so `List<Point>` works even though `List.sort`
+  uses `<`.
+- **Errors in a template's code** carry a note naming the instance and
+  where it was made: "In 'largest<P>', made here".
+- **Other errors:** a missing or wrong number of type arguments, type
+  arguments on a non-generic type, conflicting inferred types, and type
+  parameters on methods.
+
+## How
+
+- **Templates:** the parser turns a definition with `<T, ...>` after its
+  name into a `GenericDefinition`. That node holds its parameters, its own
+  tokens, and a parse of the template with the parameters as plain names,
+  which is used to infer types from function parameters and enum payloads.
+- **Instances:** the analyzer makes an instance per distinct list of type
+  arguments (`instantiate`). It parses the template's tokens again with
+  each parameter replaced by its type (`Parser::instantiate`; `parseType`
+  substitutes) and renames the definition to `Box<i64>`. It then declares
+  the instance like any definition: its types, layout and signatures
+  immediately, its body after the program's own code. Instances join the
+  program's definitions, so the rest of the compiler needs nothing new.
+  - Instances are cached by name.
+  - Instances that keep making deeper ones stop at depth 32, with an error.
+  - Instances made from library templates count as library code, and are
+    left out when unused.
+- **Lazy methods:** a generic class's methods are marked `lazy`. A method
+  call queues its body for checking; the IR builder skips methods that
+  were never checked.
+- **Symbols:** instance names like `Box<i64>.get` are kept in the IR. In the
+  assembly, characters NASM symbols can't hold become `$` plus their hex
+  code. Source names never contain `$`, so this can't clash.
+- **`ErrorHandler::addNoteToErrorsFrom`** adds the instance note to the
+  errors found while checking an instance.
+
+## Standard library
+
+- **`min`, `max` and `clamp` are generic:** they work on any number type.
+  `min(3, 9)` is now an `i32`; it was an `i64` before.
+- **New `sizeOf::<T>()`:** the size of a `T`, taken from pointer arithmetic.
+- **New generic `List<T>`:** `push`, `pop`, `get`, `set`, `at` (an
+  element's address), `size`, `isEmpty`, `indexOf`, `contains`, `sum`,
+  `reverse`, `sort`, `clear` and `release`. `I64List` and `StrList` stay.
+
+## Tests: 389 → 401
+
+- **Parser (3):** templates, type arguments in types and expressions (with
+  `>>`), methods with type parameters.
+- **Analyzer (5):** one instance per type; inferred, widened, given and
+  expected type arguments; six errors; the instance note; lazy methods.
+- **IR (1):** instance names; an unused method left out.
+- **End to end:** `Tests/programs/generics.frc`, with and without register
+  allocation.
+- **Projects (1):** a generic defined in one file and used in two others.
+- **Standard library (1):** `List<T>` with `i32`, `str`, `Point` (changed
+  through `at`) and `f64`, plus the generic `min`, `max` and `clamp`, and
+  `sizeOf`.

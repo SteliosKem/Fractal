@@ -459,6 +459,53 @@ match a {
   pointer, as in `Cons((Cell))`); `==` doesn't apply (use `match`); C
   functions can't take one.
 
+### Generics
+
+Classes, enums and functions can take type parameters:
+
+```frc
+class Box<T> {
+    public value: T;
+    public get(): T { return value; }
+}
+
+enum Option<T> { Some(T), None }
+
+fn largest<T>(a: T, b: T): T {
+    if a > b => return a;
+    return b;
+}
+
+let b: Box<i64>;                         // types: Name<Type, ...>
+let o = Option.Some(5);                  // Option<i32>, from the value
+let none: Option<i64> = Option.None;     // from the declared type
+let e = Option::<str>.None;              // or given: Name::<Type>
+let m = largest(3, 9);                   // largest<i32>, from the arguments
+let n = largest::<i64>(3, 9);
+let p = Box::<f64> { value: 2.5 };
+```
+
+- **Instances:** each combination of types used (`Box<i64>`, `Box<f64>`,
+  `largest<i32>`) is a separate instance, made from the template as if it
+  had been written out with the types in place. Instances behave like
+  ordinary classes, enums and functions: layouts, methods, copies,
+  `match`, C calls.
+- **Type arguments of a function call** come from the arguments' types.
+  When they disagree, numbers combine as arithmetic does: `largest(3, w)`
+  with an `i64` `w` is `largest<i64>`, and `largest(2, 1.5)` is
+  `largest<f64>`. When they can't be inferred (`zero<T>(): T`, or
+  `Option.None` without a declared type), write them: `zero::<i64>()`,
+  `Option::<i64>.None`.
+- **`T(x)`** inside a template converts to the type `T` stands for (`T(0)`
+  is a zero of any number type).
+- **Methods of a generic class are checked only when called:** `List<Point>`
+  works even though `List.sort` compares with `<`, as long as `sort` isn't
+  called on it. Errors inside a template's code name the instance: "In
+  'largest<P>', made here".
+- **Limitations:** methods can't have their own type parameters, generic
+  definitions can't be `@external`, and `>>` closing two lists
+  (`Box<Box<i32>>`) is fine.
+
 ### Classes
 
 A class lays out its fields in memory like a C struct: in order, each
@@ -847,9 +894,10 @@ two files are compiled with the program:
 |---|---|
 | Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `newline` |
 | Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
-| Integer math | `min`, `max`, `clamp`, `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime` |
+| Math | `min`, `max`, `clamp` (generic: any number type), `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime`; `sizeOf::<T>()` |
 | Strings | `streq`, `startsWith`, `endsWith`, `contains`, `concat`, `repeat`, `intToStr`, `parseInt`, `parseFloat`, `prefix`, `split`, `toUpper`, `toLower`, `trim`, `indexOfChar` (new strings: `free()` them) |
 | `StringBuilder` | `append`, `appendInt`, `appendChar`, `length`, `toStr`, `clear`, `release` |
+| `List<T>` | a growable list of any type: `push`, `pop`, `get`, `set`, `at` (an element's address), `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` (`indexOf`, `sum`, `sort` need `==`, `+`, `<` on T) |
 | `I64List` | a growable list of integers: `push`, `pop`, `get`, `set`, `size`, `isEmpty`, `indexOf`, `contains`, `sum`, `reverse`, `sort`, `clear`, `release` |
 | `StrList` | a growable list of strings: `push`, `get`, `size`, `indexOf`, `join`, `release` |
 | Input | `readLine(): Line`, where `enum Line { Text(str), End }` |

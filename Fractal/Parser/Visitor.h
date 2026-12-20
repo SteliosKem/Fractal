@@ -62,6 +62,7 @@ class FunctionDefinition;
 class VariableDefinition;
 class ClassDefinition;
 class EnumDefinition;
+class GenericDefinition;
 class DecoratedDefinition;
 
 class ExpressionVisitor {
@@ -111,6 +112,7 @@ public:
     virtual void visit(VariableDefinition &) = 0;
     virtual void visit(ClassDefinition &) = 0;
     virtual void visit(EnumDefinition &) = 0;
+    virtual void visit(GenericDefinition &) = 0;
     virtual void visit(DecoratedDefinition &) = 0;
 };
 

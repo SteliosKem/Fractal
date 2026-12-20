@@ -332,6 +332,10 @@ void IRBuilder::visit(VariableDefinition& node) {
     }
 }
 
+void IRBuilder::visit(GenericDefinition& node) {
+    (void)node; // a template: the analyzer added its instances to the program
+}
+
 void IRBuilder::visit(EnumDefinition& node) {
     (void)node; // enum values are constants in the code that uses them
 }
@@ -339,8 +343,11 @@ void IRBuilder::visit(EnumDefinition& node) {
 void IRBuilder::visit(ClassDefinition& node) {
     // Methods are functions named "Class.method" (see the SemanticAnalyzer);
     // fields need no code.
+    // A generic class's methods that nothing calls weren't checked: skip them.
     for (auto& [definition, access] : node.definitions)
-        if (dynamic_cast<FunctionDefinition*>(definition.get())) definition->accept(*this);
+        if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+            method && (!method->lazy || method->analyzed))
+            definition->accept(*this);
 }
 
 void IRBuilder::visit(DecoratedDefinition& node) {

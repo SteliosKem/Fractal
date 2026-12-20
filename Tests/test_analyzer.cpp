@@ -1404,3 +1404,82 @@ TEST_CASE("analyzer: float constants fold") {
     CHECK_EQ(values["C"], (int64_t)-7);
     CHECK_EQ(values["D"], (int64_t)1);
 }
+
+// -- Generics -----------------------------------------------------------------
+
+namespace {
+const std::string generics =
+    "<define>\n"
+    "class Box<T> { public value: T; public twice(): T { return value + value; } }\n"
+    "enum Option<T> { Some(T), None }\n"
+    "fn max<T>(a: T, b: T): T { if a > b => return a; return b; }\n"
+    "fn zero<T>(): T { return T(0); }\n"
+    "class P { public x: i32; }\n"
+    "<!define>\n";
+} // namespace
+
+TEST_CASE("analyzer: generic instances are made once per type") {
+    auto r = analyze(generics + "let a: Box<i32>; let b: Box<i32>; let c: Box<f64>; a.value = 1; return a.value;",
+                     "generic_instances");
+    REQUIRE(r->analyzeOk);
+    size_t boxes = 0;
+    for (const auto &definition : r->program.definitions)
+        if (auto *cls = dynamic_cast<Fractal::ClassDefinition *>(definition.get()))
+            if (cls->className.rfind("Box<", 0) == 0) boxes++;
+    CHECK_EQ(boxes, size_t{2}); // Box<i32> and Box<f64>
+}
+
+// The type of `let x = <expr>;` after the generic definitions above.
+std::string genericTypeOf(const std::string &expr, const std::string &name) {
+    auto r = analyze(generics + "let w: i64 = 2; let x = " + expr + "; return 0;", name);
+    if (!r->analyzeOk) return "error: " + firstError(*r);
+    for (const auto &definition : r->program.definitions)
+        if (auto *main = dynamic_cast<Fractal::FunctionDefinition *>(definition.get());
+            main && main->nameToken.value == "main")
+            if (auto *body = dynamic_cast<Fractal::CompoundStatement *>(main->functionBody.get()))
+                for (auto &statement : body->statements)
+                    if (auto *let = dynamic_cast<Fractal::VariableDefinition *>(statement.get());
+                        let && let->nameToken.value.rfind("x", 0) == 0)
+                        return let->variableType->typeName();
+    return "?";
+}
+
+TEST_CASE("analyzer: type arguments are inferred, given or expected") {
+    CHECK(genericTypeOf("max(3, 9)", "infer_i32") == "i32");
+    CHECK(genericTypeOf("max(3, w)", "infer_widen") == "i64");
+    CHECK(genericTypeOf("max(2, 1.5)", "infer_float") == "f64");
+    CHECK(genericTypeOf("max::<i64>(3, 9)", "explicit_call") == "i64");
+    CHECK(genericTypeOf("Box::<str> { value: \"s\" }", "explicit_object") == "Box<str>");
+    CHECK(analyze(generics + "let o = Option.Some(5); let n: Option<i64> = Option.None; let e = Option::<str>.None;"
+                             " let z = zero::<f64>(); return 0;", "generic_enum_values")->analyzeOk);
+}
+
+TEST_CASE("analyzer: generic errors") {
+    CHECK(firstError(*analyze(generics + "let b: Box; return 0;", "generic_missing")) == "'Box' is generic: write Box<T>");
+    CHECK(firstError(*analyze(generics + "let b: Box<i32, i64>; return 0;", "generic_count"))
+          == "'Box' takes 1 type argument (T), got 2");
+    CHECK(firstError(*analyze(generics + "let b: P<i32>; return 0;", "not_generic"))
+          == "'P' is not generic: it takes no type arguments");
+    CHECK(firstError(*analyze(generics + "let o = Option.None; return 0;", "generic_enum_unknown"))
+          .find("Can't tell what 'T' is here; write Option::<T>.None") == 0);
+    CHECK(firstError(*analyze(generics + "let z = zero(); return 0;", "generic_call_unknown"))
+          .find("Can't tell what 'T' is in this call of 'zero'") == 0);
+    CHECK(firstError(*analyze(generics + "let m = max(1, \"s\"); return 0;", "generic_conflict"))
+          == "'T' of 'max' can't be both 'i32' and 'str'; write max::<...> with the types");
+}
+
+TEST_CASE("analyzer: errors inside an instance say which instance") {
+    auto r = analyze(generics + "let p: P; let q: P; let m = max(p, q); return 0;", "generic_body_error");
+    CHECK(!r->analyzeOk);
+    REQUIRE(!r->eh.errors().empty());
+    const auto &error = r->eh.errors()[0];
+    CHECK(error.message == "Cannot use '>' between 'P' and 'P'");
+    REQUIRE(error.notes.size() == 1);
+    CHECK(error.notes[0].message == "In 'max<P>', made here");
+}
+
+TEST_CASE("analyzer: a generic class's methods are checked only when called") {
+    CHECK(analyze(generics + "let b: Box<P>; b.value.x = 1; return b.value.x;", "lazy_unused")->analyzeOk);
+    auto used = analyze(generics + "let b: Box<P>; let t = b.twice(); return 0;", "lazy_used");
+    CHECK(firstError(*used) == "Cannot use '+' between 'P' and 'P'");
+}

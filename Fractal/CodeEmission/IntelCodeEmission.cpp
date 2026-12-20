@@ -2,6 +2,7 @@
 // Contains the IntelCodeEmmision method implementations
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
+#include <cctype>
 #include "IntelCodeEmission.h"
 
 namespace Fractal {
@@ -46,7 +47,21 @@ namespace Fractal {
     // Single source of truth for platform-specific name mangling. Mach-O (Mac)
     // expects leading underscores on every C symbol; PE/ELF (Win/Linux) does not.
     std::string IntelCodeEmission::mangle(const std::string& name) const {
-        return m_platform == Platform::Mac ? "_" + name : name;
+        // Generic instances have names like `List<(i64)>.push`: characters
+        // NASM symbols can't hold become `$` and their hex code (source names
+        // never contain `$`, so this can't clash).
+        std::string symbol;
+        for (unsigned char c : name) {
+            if (std::isalnum(c) || c == '_' || c == '.') {
+                symbol += (char)c;
+            } else {
+                static const char* hex = "0123456789abcdef";
+                symbol += '$';
+                symbol += hex[c >> 4];
+                symbol += hex[c & 15];
+            }
+        }
+        return m_platform == Platform::Mac ? "_" + symbol : symbol;
     }
 
     const std::string& IntelCodeEmission::emit(const InstructionList* instructions,

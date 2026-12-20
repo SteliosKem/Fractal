@@ -172,9 +172,15 @@ TypePtr Parser::parseType() {
         }
         default: {
             if (!isTypeToken(currentToken())) {
-                Token* typeToken = m_currentToken;
+                Token typeToken = currentToken();
                 advance();
-                return std::make_shared<UserDefinedType>(typeToken->value, nullptr, typeToken->position);
+                // A type parameter of the template being made into an instance.
+                if (auto it = m_substitution.find(typeToken.value); it != m_substitution.end())
+                    return it->second;
+                std::vector<TypePtr> arguments;
+                if (match(LESS)) arguments = typeArguments();
+                return std::make_shared<UserDefinedType>(typeToken.value, nullptr, typeToken.position,
+                                                         std::move(arguments));
             }
             BasicType type = getBasicType(currentToken());
             advance();
@@ -332,6 +338,29 @@ ExpressionPtr Parser::expressionCast(const Token& token, TypePtr target) {
 }
 
 ExpressionPtr Parser::expressionIdentifier(const Token& token) {
+    // `T(x)` in a template: a conversion to the type T stands for.
+    if (auto it = m_substitution.find(token.value); it != m_substitution.end() && match(LEFT_PARENTHESIS))
+        return expressionCast(token, it->second);
+    // `Name::<A, B>` then `(` (a generic function), `{` (a generic class's
+    // object) or `.` (a generic enum's value).
+    if (match(COLON) && peek().type == COLON && peek(2).type == LESS) {
+        advance();
+        advance();
+        std::vector<TypePtr> arguments = typeArguments();
+        if (match(LEFT_PARENTHESIS)) {
+            ExpressionPtr call = expressionCall(token);
+            if (auto* c = dynamic_cast<Call*>(call.get())) c->typeArgs = std::move(arguments);
+            return call;
+        }
+        if (match(LEFT_BRACE)) {
+            ExpressionPtr object = expressionObject(token);
+            if (auto* o = dynamic_cast<ObjectLiteral*>(object.get())) o->typeArgs = std::move(arguments);
+            return object;
+        }
+        auto id = std::make_unique<Identifier>(token);
+        id->typeArgs = std::move(arguments);
+        return id;
+    }
     if (match(LEFT_PARENTHESIS))
         return expressionCall(token);
     // `Name { }` or `Name { field: ...`: an object literal. (A `{` after a
@@ -674,6 +703,11 @@ DefinitionPtr Parser::markExternal(DefinitionPtr definition) {
                           + "' inside <define>",
                       previous().position });
         return nullptr;
+    } else if (auto* g = dynamic_cast<GenericDefinition*>(inner)) {
+        reportError({ "Generic definitions cannot be external; define '" + g->nameToken.value
+                          + "' inside <define>",
+                      g->nameToken.position });
+        return nullptr;
     } else if (auto* e = dynamic_cast<EnumDefinition*>(inner)) {
         reportError({ "Enums cannot be external; define enum '" + e->nameToken.value
                           + "' inside <define>",
@@ -713,9 +747,88 @@ std::unique_ptr<ExpectsClause> Parser::parseExpects() {
 
 DefinitionPtr Parser::parseDefinition() {
     const uint32_t line = currentToken().position.line;
+    const int32_t start = m_currentIndex;
+    // Only this definition's own `<T>` makes it generic (not a nested one).
+    auto savedParameters = std::move(m_genericParameters);
+    m_genericParameters.clear();
     DefinitionPtr definition = parseDefinitionAt();
     if (definition && definition->line == 0) definition->line = line;
+
+    if (definition && !m_genericParameters.empty()) {
+        // A template: keep its tokens to parse again for each instance.
+        std::vector<Token> tokens(m_tokenList.begin() + start, m_tokenList.begin() + m_currentIndex);
+        Token end{ SPECIAL_EOF, "EOF", previous().position };
+        tokens.push_back(end);
+        Token name = m_genericName;
+        auto kind = m_genericKind;
+        definition = std::make_unique<GenericDefinition>(kind, name, std::move(m_genericParameters),
+                                                         std::move(tokens), std::move(definition));
+        definition->line = line;
+    }
+    m_genericParameters = std::move(savedParameters);
     return definition;
+}
+
+// `<T, U>` after a definition's name. In a template, records the parameters
+// (parseDefinition() then makes it a GenericDefinition); when making an
+// instance, skips them and gives the definition the instance's name.
+void Parser::genericParameters(Token& name, GenericDefinition::Kind kind) {
+    if (m_renameNext) {
+        name.value = m_instanceName;
+        m_renameNext = false;
+    }
+    if (!match(LESS)) return;
+    advance();
+    std::vector<Token> parameters;
+    while (match(IDENTIFIER)) {
+        parameters.push_back(currentToken());
+        advance();
+        if (!match(COMMA)) break;
+        advance();
+    }
+    if (parameters.empty())
+        reportError({ "Expected a type parameter's name, found " + describe(currentToken()),
+                      currentToken().position });
+    consume(GREATER, "Expected '>' after the type parameters");
+    if (m_instantiating) return;
+    m_genericParameters = std::move(parameters);
+    m_genericName = name;
+    m_genericKind = kind;
+}
+
+// Parses `tokens` (a template's) as one definition named `instanceName`, with
+// each type parameter replaced by its type.
+DefinitionPtr Parser::instantiate(const std::vector<Token>& tokens,
+                                  const std::unordered_map<std::string, TypePtr>& substitution,
+                                  const std::string& instanceName) {
+    m_currentIndex = -1;
+    m_tokenList = tokens;
+    m_panicMode = false;
+    m_instantiating = true;
+    m_substitution = substitution;
+    m_instanceName = instanceName;
+    m_renameNext = true;
+    advance();
+    return parseDefinition();
+}
+
+// `<A, B>` of type arguments (the `<` is current). A `>>` closing two lists
+// at once is split.
+std::vector<TypePtr> Parser::typeArguments() {
+    std::vector<TypePtr> arguments;
+    advance(); // '<'
+    while (!match(SPECIAL_EOF)) {
+        arguments.push_back(parseType());
+        if (match(COMMA)) { advance(); continue; }
+        break;
+    }
+    if (match(GREATER_GREATER)) { // `List<List<i64>>`: this `>` closes ours
+        m_currentToken->type = GREATER;
+        m_currentToken->value = ">";
+        return arguments;
+    }
+    consume(GREATER, "Expected '>' after the type arguments");
+    return arguments;
 }
 
 DefinitionPtr Parser::parseDefinitionAt() {
@@ -767,7 +880,7 @@ DefinitionPtr Parser::classMember() {
                       currentToken().position });
         return nullptr;
     }
-    if (peek().type == LEFT_PARENTHESIS) return functionAfterKeyword();
+    if (peek().type == LEFT_PARENTHESIS || peek().type == LESS) return functionAfterKeyword(true);
 
     Token* nameToken = m_currentToken;
     advance();
@@ -785,14 +898,21 @@ DefinitionPtr Parser::classMember() {
 DefinitionPtr Parser::definitionFunction() {
     // Skip 'fn'
     advance();
-    return functionAfterKeyword();
+    return functionAfterKeyword(false);
 }
 
-DefinitionPtr Parser::functionAfterKeyword() {
+DefinitionPtr Parser::functionAfterKeyword(bool method) {
     TypePtr returnType = std::make_shared<FundamentalType>(BasicType::Null);
 
-    Token* nameToken = m_currentToken;
+    Token name = currentToken();
+    Token* nameToken = &name;
     consume(IDENTIFIER, "Expected a function name after 'fn'");
+    if (method && match(LESS)) {
+        reportError({ "Methods can't have their own type parameters; give them to the class",
+                      currentToken().position });
+        return nullptr;
+    }
+    if (!method) genericParameters(name, GenericDefinition::Kind::Function);
     ParameterList parameterList;
 
     bool variadic = false;
@@ -866,6 +986,7 @@ DefinitionPtr Parser::definitionEnum() {
     advance(); // 'enum'
     Token nameToken = currentToken();
     consume(IDENTIFIER, "Expected an enum name");
+    genericParameters(nameToken, GenericDefinition::Kind::Enum);
     consume(LEFT_BRACE, "Expected '{' after enum name");
     std::vector<EnumMember> members;
     // After an error, skip to the enum's `}` and keep what was read, so the
@@ -917,8 +1038,10 @@ DefinitionPtr Parser::definitionEnum() {
 
 DefinitionPtr Parser::definitionClass() {
     advance();
-    Token* nameToken = m_currentToken;
+    Token name = currentToken();
+    Token* nameToken = &name;
     consume(IDENTIFIER, "Expected class name");
+    genericParameters(name, GenericDefinition::Kind::Class);
     consume(LEFT_BRACE, "Expected '{' after class name");
 
     MemberList classMembers;

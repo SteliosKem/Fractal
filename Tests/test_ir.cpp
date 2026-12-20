@@ -764,3 +764,16 @@ TEST_CASE("ir: C calls mark float arguments and results") {
         }
     }
 }
+
+// -- Generics -----------------------------------------------------------------
+
+TEST_CASE("ir: instances are functions named after their types; unused methods are left out") {
+    auto program = buildIR("class Box<T> { public value: T; public get(): T { return value; } public twice(): T { return value + value; } }"
+                           " fn max<T>(a: T, b: T): T { if a > b => return a; return b; }"
+                           " fn f(): i64 { let b: Box<i64>; b.value = 3; return b.get() + max(1, 2) + max(i64(1), 2); }",
+                           "ir_generics");
+    CHECK(findFunction(program, "Box<i64>.get") != nullptr);
+    CHECK(findFunction(program, "Box<i64>.twice") == nullptr); // never called
+    CHECK(findFunction(program, "max<i32>") != nullptr);
+    CHECK(findFunction(program, "max<i64>") != nullptr);
+}

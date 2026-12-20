@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #pragma once
+#include <unordered_map>
 #include "Lexer/Token.h"
 #include "Nodes.h"
 #include "Error/Error.h"
@@ -16,6 +17,11 @@ namespace Fractal {
 		Parser(ErrorHandler* errorHandler) : m_errorHandler{ errorHandler } {}
 
 		bool parse(const TokenList& tokens);
+		// Parses a template's tokens as the instance `instanceName`, with each
+		// type parameter replaced as `substitution` says.
+		DefinitionPtr instantiate(const std::vector<Token>& tokens,
+		                          const std::unordered_map<std::string, TypePtr>& substitution,
+		                          const std::string& instanceName);
 		const StatementList& statements() const;
 		const DefinitionList& definitions() const;
 		ProgramFile& program();
@@ -94,7 +100,9 @@ namespace Fractal {
 		DefinitionPtr parseDefinitionAt();
 		DefinitionPtr parseDecoratedDefinition();
 		DefinitionPtr definitionFunction();
-		DefinitionPtr functionAfterKeyword();
+		DefinitionPtr functionAfterKeyword(bool method = false);
+		void genericParameters(Token& name, GenericDefinition::Kind kind);
+		std::vector<TypePtr> typeArguments();
 		DefinitionPtr definitionEnum();
 		StatementPtr statementMatch();
 		ExpressionPtr expressionObject(const Token& classToken);
@@ -113,6 +121,15 @@ namespace Fractal {
 		bool m_panicMode{ false };
 		// Set while parsing a match's subject: `x {` there is not an object literal.
 		bool m_noObjectLiteral{ false };
+		// Generics: the parameters of the definition being parsed (a
+		// template), and when making an instance, the types replacing them.
+		std::vector<Token> m_genericParameters{};
+		Token m_genericName{};
+		GenericDefinition::Kind m_genericKind{ GenericDefinition::Kind::Class };
+		bool m_instantiating{ false };
+		bool m_renameNext{ false };
+		std::string m_instanceName{};
+		std::unordered_map<std::string, TypePtr> m_substitution{};
 
 		ErrorHandler* m_errorHandler{ nullptr };
 	};

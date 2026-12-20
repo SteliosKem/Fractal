@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <map>
 #include <set>
 #include <unordered_map>
 #include "Error/Error.h"
@@ -121,7 +122,14 @@ namespace Fractal {
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
         std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) const;
-        void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition);
+        void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition, bool payloadAnalyzed = false);
+        void visit(GenericDefinition& node) override;
+        Definition* instantiate(GenericDefinition& g, std::vector<TypePtr> arguments, const Position& at);
+        bool unify(const GenericDefinition& g, const TypePtr& pattern, const TypePtr& actual,
+                   std::map<std::string, TypePtr>& bound, const Position& at);
+        void callGeneric(Call& node, GenericDefinition& g);
+        void analyzeGenericEnumValue(MemberAccess& node, GenericDefinition& g);
+        static std::string parameterList(const GenericDefinition& g);
         void analyzeExtract(MemberAccess& node, const EnumInfo& info);
         int64_t variantOf(Expression* e, const EnumInfo& info);
         void computeEnumLayout(EnumDefinition& node);
@@ -166,6 +174,25 @@ namespace Fractal {
         bool m_declaringExternal{ false };
         // Standard library files (named in "already defined" notes).
         std::set<std::filesystem::path> m_libraryFiles{};
+        // Generics: templates by name; instances (made by instantiate()) until
+        // analyze() adds them to the program; where each came from; bodies
+        // still to check; generic classes' methods not called yet.
+        struct InstanceOrigin {
+            GenericDefinition* generic{ nullptr };
+            std::vector<TypePtr> arguments;
+            Position position;
+        };
+        std::unordered_map<std::string, GenericDefinition*> m_genericTypes{};
+        std::unordered_map<std::string, GenericDefinition*> m_genericFunctions{};
+        std::vector<DefinitionPtr> m_instances{};
+        std::unordered_map<std::string, Definition*> m_instanceCache{};
+        std::map<std::string, InstanceOrigin> m_instanceOrigins{};
+        std::vector<Definition*> m_pendingBodies{};
+        std::unordered_map<std::string, FunctionDefinition*> m_lazyMethods{};
+        int m_instantiationDepth{ 0 };
+        // The type a value is about to be given (a declared variable, an
+        // assignment's target, the return type), for `Option.None`.
+        TypePtr m_expectedType{};
         // Enums by name.
         std::unordered_map<std::string, EnumDefinition*> m_enums{};
         // Functions declared @external / in <external> (C's calling rules).

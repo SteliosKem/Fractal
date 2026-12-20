@@ -89,7 +89,7 @@ TEST_CASE("std: the whole library compiles and its functions work") {
     const char *source = R"(
 print("a"); println("b");
 printInt(-5); newline();
-printf("%lld %lld %lld %lld %lld\n", min(3, 9), max(3, 9), clamp(15, 0, 10), sign(-7), power(3, 13));
+printf("%lld %lld %lld %lld %lld\n", min(i64(3), 9), max(i64(3), 9), clamp(i64(15), 0, 10), sign(-7), power(3, 13));
 printf("%lld %lld %lld %lld %d %d\n", gcd(-48, 18), lcm(4, 6), isqrt(99), isqrt(100), isPrime(97), isPrime(91));
 printf("%d %d %d %d %d\n", streq("a", "a"), startsWith("hello", "he"), endsWith("hello", "llo"), endsWith("lo", "hello"), contains("hello", "ell"));
 printf("%s %s %s %lld %s\n", concat("foo", "bar"), repeat("ab", 3), intToStr(-42), parseInt("123abc"), prefix("hello", 3));
@@ -277,4 +277,38 @@ return total;                         // 40 + 3 + 3
     CHECK_EQ(run(build.binary, "", output), 46);
     auto deref = buildWithStd("void_deref", "let p: (null) = &null;\nreturn @p;\n", false);
     CHECK(!deref.ok);
+}
+
+TEST_CASE("std: the generic List and min / max / clamp / sizeOf") {
+    if (!tools()) return;
+    const char *source = R"(
+<define>
+class Point { public x: i64; public y: i64; }
+<!define>
+let ints: List<i32>;
+ints.push(5);
+ints.push(1);
+ints.push(3);
+ints.sort();
+let names: List<str>;
+names.push("a");
+names.push("b");
+let points: List<Point>;
+points.push(Point { x: 1, y: 2 });
+points.push(Point { x: 3, y: 4 });
+points.at(1)->y = 40;
+let floats: List<f64>;
+floats.push(0.5);
+floats.push(1.25);
+printf("%d%d%d %d %lld %s%s %lld %lld %.2f %d %lld %.1f %d %lld %lld\n", ints.get(0), ints.get(1), ints.get(2),
+       ints.sum(), ints.indexOf(3), names.get(0), names.get(1), points.get(1).y, points.size(), floats.sum(),
+       min(3, 9), max(i64(2), 7), clamp(15.5, 0.0, 10.0), clamp(-3, 0, 10), sizeOf::<Point>(), sizeOf::<u8>());
+ints.release();
+return 0;
+)";
+    auto build = buildWithStd("generic_list", source);
+    REQUIRE(build.ok);
+    std::string output;
+    CHECK_EQ(run(build.binary, "", output), 0);
+    CHECK(output == "135 9 1 ab 40 2 1.75 3 7 10.0 0 16 1\n");
 }

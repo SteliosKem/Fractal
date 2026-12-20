@@ -71,19 +71,27 @@ fn assert(condition: bool, message: str) {
 
 // -- Integer math -------------------------------------------------------------
 
-fn min(a: i64, b: i64): i64 {
+// The smaller / larger of two numbers (of any one type: min(3, 9),
+// min(1.5, x), ...).
+fn min<T>(a: T, b: T): T {
     if a < b => return a;
     return b;
 }
 
-fn max(a: i64, b: i64): i64 {
+fn max<T>(a: T, b: T): T {
     if a > b => return a;
     return b;
 }
 
 // `x`, kept between `low` and `high`.
-fn clamp(x: i64, low: i64, high: i64): i64 {
+fn clamp<T>(x: T, low: T, high: T): T {
     return min(max(x, low), high);
+}
+
+// The size of a T in bytes (a (T) pointer moves by it).
+fn sizeOf<T>(): i64 {
+    let none: (T) = &null;
+    return i64(none + 1);
 }
 
 // -1, 0 or 1.
@@ -328,6 +336,119 @@ class StringBuilder {
         text = realloc(text, size);
         if capacity == 0 => memset(text, 0, 1);
         capacity = size;
+    }
+}
+
+// -- List<T>: a growable list of any type -------------------------------------
+// Methods are checked for T only when used: sort() needs `<` on T, sum()
+// needs `+` and T(0), indexOf() needs `==`.
+
+class List<T> {
+    private items: (T) = &null;
+    private count: i64 = 0;
+    private capacity: i64 = 0;
+
+    public push(value: T) {
+        if count == capacity => {
+            let size = max(capacity * 2, 8);
+            items = realloc(items, size * sizeOf::<T>());
+            capacity = size;
+        }
+        items[count] = value;
+        count += 1;
+    }
+
+    // Removes and returns the last value.
+    public pop(): T {
+        if count == 0 => panic("pop() on an empty List");
+        count -= 1;
+        return items[count];
+    }
+
+    public get(index: i64): T {
+        if index < 0 or index >= count => panic("List index out of range");
+        return items[index];
+    }
+
+    public set(index: i64, value: T) {
+        if index < 0 or index >= count => panic("List index out of range");
+        items[index] = value;
+    }
+
+    // The address of an element (to change an object in place).
+    public at(index: i64): (T) {
+        if index < 0 or index >= count => panic("List index out of range");
+        return items + index;
+    }
+
+    public size(): i64 {
+        return count;
+    }
+
+    public isEmpty(): bool {
+        return count == 0;
+    }
+
+    public indexOf(value: T): i64 {
+        let i: i64 = 0;
+        while i < count => {
+            if items[i] == value => return i;
+            i += 1;
+        }
+        return -1;
+    }
+
+    public contains(value: T): bool {
+        return indexOf(value) >= 0;
+    }
+
+    public sum(): T {
+        let total = T(0);
+        let i: i64 = 0;
+        while i < count => {
+            total += items[i];
+            i += 1;
+        }
+        return total;
+    }
+
+    public reverse() {
+        let i: i64 = 0;
+        let j = count - 1;
+        while i < j => {
+            let kept = items[i];
+            items[i] = items[j];
+            items[j] = kept;
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    // Smallest first (insertion sort).
+    public sort() {
+        let i: i64 = 1;
+        while i < count => {
+            let value = items[i];
+            let j = i - 1;
+            while j >= 0 and value < items[j] => {
+                items[j + 1] = items[j];
+                j -= 1;
+            }
+            items[j + 1] = value;
+            i += 1;
+        }
+    }
+
+    public clear() {
+        count = 0;
+    }
+
+    // Frees the memory; the list is empty afterwards (and can be reused).
+    public release() {
+        free(items);
+        items = &null;
+        count = 0;
+        capacity = 0;
     }
 }
 

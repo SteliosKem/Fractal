@@ -83,6 +83,10 @@ namespace Fractal {
 		size_t errorCount() const { return m_errorList.size(); }
 		size_t warningCount() const { return m_warningList.size(); }
 		const std::vector<Error>& errors() const { return m_errorList; }
+		// Adds `note` to every error reported since there were `count`.
+		void addNoteToErrorsFrom(size_t count, const Note& note) {
+			for (size_t i = count; i < m_errorList.size(); i++) m_errorList[i].notes.push_back(note);
+		}
 		const std::vector<Error>& warnings() const { return m_warningList; }
 		void clearErrors();
 

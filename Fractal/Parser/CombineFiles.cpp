@@ -45,6 +45,8 @@ static void markLibrary(Definition* definition) {
 		f->fromLibrary = true;
 	} else if (auto* c = dynamic_cast<ClassDefinition*>(definition)) {
 		for (auto& [member, access] : c->definitions) markLibrary(member.get());
+	} else if (auto* g = dynamic_cast<GenericDefinition*>(definition)) {
+		g->fromLibrary = true; // its instances are library code too
 	}
 }
 
