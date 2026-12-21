@@ -407,6 +407,23 @@ namespace Fractal {
 		root["output"] = output.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(output.string());
 		root["diagnostics"] = diagnostics;
 		if (m_symbols) root["symbols"] = symbolsJson(writer, *m_symbols);
+		if (m_hasTests) {
+			nlohmann::ordered_json tests = nlohmann::ordered_json::array();
+			for (const TestCase& test : m_tests) {
+				nlohmann::ordered_json j;
+				j["name"] = test.name;
+				writer.addRange(j, test.position);
+				j["status"] = test.status == TestCase::Status::Passed ? "passed"
+				            : test.status == TestCase::Status::Failed ? "failed" : "notRun";
+				if (test.status != TestCase::Status::NotRun) {
+					j["exitCode"] = test.exitCode;
+					j["milliseconds"] = test.milliseconds;
+					j["output"] = test.output;
+				}
+				tests.push_back(j);
+			}
+			root["tests"] = tests;
+		}
 		// Invalid UTF-8 (e.g. in a quoted source token) must not throw.
 		return root.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
 	}

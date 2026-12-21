@@ -168,6 +168,11 @@
           "match": "\\b(let|fn|class|enum|const)\\b"
         },
         {
+          "comment": "test \"name\" { ... }: test is a keyword only before a string",
+          "name": "storage.type.test.fractal",
+          "match": "\\btest(?=\\s*\")"
+        },
+        {
           "name": "storage.modifier.fractal",
           "match": "\\b(external|internal|global|private|public|virtual|override)\\b"
         },

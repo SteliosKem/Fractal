@@ -2,7 +2,11 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include "CombineFiles.h"
+#include "Lexer/Lexer.h"
+#include "Parser/Parser.h"
 #include "Types/Type.h"
+
+#include <map>
 
 namespace Fractal {
 
@@ -25,6 +29,49 @@ bool validFunctionName(const std::string& name) {
 
 std::string fileName(const ProgramFile& file) {
 	return file.sourcePath.filename().string();
+}
+
+bool defines(const ProgramFile& program, const std::string& name) {
+	for (const auto& definition : program.definitions)
+		if (auto* f = asFunction(definition.get()); f && f->nameToken.value == name) return true;
+	return false;
+}
+
+// `Fractal test`'s main: runs test number $FRACTAL_TEST. Written as Fractal
+// code and parsed, then added to `out` (with the C functions it calls, unless
+// the program declares them already).
+bool addTestMain(ProgramFile& out, ErrorHandler* errorHandler) {
+	std::string code;
+	if (!out.tests.empty()) {
+		std::string externals;
+		if (!defines(out, "getenv")) externals += "fn getenv(name: str): (null);\n";
+		if (!defines(out, "atoi")) externals += "fn atoi(text: str): i32;\n";
+		if (!externals.empty()) code += "<external>\n" + externals + "<!external>\n";
+		code += "let __which = atoi(getenv(\"FRACTAL_TEST\"));\n";
+		for (size_t i = 0; i < out.tests.size(); i++)
+			code += "if __which == " + std::to_string(i) + " => " + out.tests[i].function + "();\n";
+	}
+	code += "return 0;\n";
+
+	const std::filesystem::path path = "<tests>";
+	Lexer lexer(errorHandler);
+	if (!lexer.analyzeText(code, path)) return false;
+	Parser parser(errorHandler);
+	if (!parser.parse(lexer.getTokenList())) return false;
+	ProgramFile& runner = parser.program();
+	for (auto& definition : runner.definitions) out.definitions.push_back(std::move(definition));
+
+	Position at;
+	at.sourceFilePath = path;
+	at.line = 1;
+	Token nameToken{ IDENTIFIER, "main", at };
+	auto main = std::make_unique<FunctionDefinition>(
+		nameToken, ParameterList{}, fundamental(BasicType::I32),
+		std::make_unique<CompoundStatement>(std::move(runner.statements)));
+	main->topLevelOf = path;
+	main->line = 1;
+	out.definitions.push_back(std::move(main));
+	return true;
 }
 
 } // namespace
@@ -51,7 +98,7 @@ static void markLibrary(Definition* definition) {
 }
 
 bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile& out,
-                  ErrorHandler* errorHandler) {
+                  ErrorHandler* errorHandler, bool tests) {
 	bool ok = true;
 	out = ProgramFile{};
 	if (mainIndex < files.size()) out.sourcePath = files[mainIndex].sourcePath;
@@ -67,6 +114,31 @@ bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile
 		for (auto& definition : file.definitions)
 			if (auto* f = asFunction(definition.get()); f && f->nameToken.value == "main")
 				definedMain = f;
+	// Running tests, the program's own `fn main` is left out (unless called).
+	if (tests && definedMain) {
+		definedMain->nameToken.value = "__main";
+		definedMain->fromLibrary = true;
+		definedMain = nullptr;
+	}
+
+	// The tests, in the order of the files (the main file first).
+	std::map<std::string, Position> testNames;
+	for (size_t index : order) {
+		if (files[index].isLibrary) continue;
+		for (auto& definition : files[index].definitions) {
+			auto* f = asFunction(definition.get());
+			if (!f || f->testName.empty()) continue;
+			const Position at = f->nameToken.position;
+			if (auto [it, added] = testNames.emplace(f->testName, at); !added)
+				errorHandler->reportWarning(
+					{ "There is already a test named '" + f->testName + "'", at,
+					  { { "The other test '" + f->testName + "' is here", it->second } } });
+			f->nameToken.value = "__test_" + std::to_string(out.tests.size());
+			// Checked like any code, but only test builds keep it.
+			if (!tests) f->fromLibrary = true;
+			out.tests.push_back({ f->testName, at, f->nameToken.value });
+		}
+	}
 
 	// The library's definitions come first, so a program's definition with a
 	// name the library already uses is the one reported (with a note there).
@@ -101,7 +173,9 @@ bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile
 			ok = false;
 		}
 
-		if (hasCode && (!isMain || !file.statements.empty())) {
+		// Running tests, the main file's code doesn't run (or need checking).
+		if (hasCode && tests && isMain) file.statements.clear();
+		else if (hasCode && (!isMain || !file.statements.empty())) {
 			std::string name = isMain ? "main" : file.sourcePath.stem().string();
 			bool usable = true;
 			if (isMain && definedMain) {
@@ -146,6 +220,7 @@ bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile
 
 	// After every file's definitions, so they read in source order.
 	for (auto& function : fileFunctions) out.definitions.push_back(std::move(function));
+	if (tests && ok) ok = addTestMain(out, errorHandler);
 	return ok;
 }
 

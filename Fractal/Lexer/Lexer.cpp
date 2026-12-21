@@ -323,6 +323,10 @@ namespace Fractal {
 			return false;
 		}
 
+		return analyzeText(readFile(filepath), filepath);
+	}
+
+	bool Lexer::analyzeText(const std::string& source, const std::filesystem::path& filepath) {
 		// Reset every piece of per-file state so the lexer can be reused safely.
 		m_currentSourceIndex = -1;
 		m_currentCharacter = '\0';
@@ -331,7 +335,7 @@ namespace Fractal {
 		m_currentPosition.line = 1;
 		m_currentPosition.sourceFilePath = filepath;
 		m_filePath = filepath;
-		m_sourceCode = readFile(filepath);
+		m_sourceCode = source;
 		m_tokens.clear();
 
 		advance();

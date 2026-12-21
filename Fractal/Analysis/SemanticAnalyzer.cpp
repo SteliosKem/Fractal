@@ -1036,15 +1036,19 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
         // Methods were recorded with their class; add what is known now.
         int32_t id = f->methodOf.empty() ? -1 : symbols->find("g:" + f->nameToken.value);
         if (id < 0) {
-            SymbolDefinition symbol{f->topLevelOf.empty() ? "function" : "file", f->nameToken.value};
+            SymbolDefinition symbol{!f->testName.empty() ? "test"
+                                    : f->topLevelOf.empty() ? "function" : "file",
+                                    f->testName.empty() ? f->nameToken.value : f->testName};
             symbol.position = f->nameToken.position;
             symbol.external = m_declaringExternal;
             id = symbols->define("g:" + f->nameToken.value, symbol);
         }
         SymbolDefinition* symbol = symbols->get(id);
         symbol->type = f->returnType ? f->returnType->typeName() : "";
-        symbol->signature = signatureOf(f->methodOf.empty() ? f->nameToken.value : f->methodName,
-                                        f->parameterList, f->returnType);
+        symbol->signature = !f->testName.empty()
+            ? "test \"" + f->testName + "\""
+            : signatureOf(f->methodOf.empty() ? f->nameToken.value : f->methodName,
+                          f->parameterList, f->returnType);
         entry.symbolId = id;
     }
     m_globalTable[f->nameToken.value] = entry;
@@ -2684,7 +2688,8 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
     if (returnsNothing) {
         m_errorHandler->reportError(
             {m_currentFunctionLabel + " has no return type, so it cannot return a value; "
-             "write `return;` or give it a return type"
+             + std::string(m_inTest ? "write `return;` to end it early"
+                                    : "write `return;` or give it a return type")
              + std::string(m_inFileCode ? " (in its `expects(...): type`)" : ""),
              valuePos.sourceFilePath.empty() ? node.token.position : valuePos});
         m_ok = false;
@@ -2876,6 +2881,8 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
         std::static_pointer_cast<const FunctionType>(m_globalTable[node.nameToken.value].type);
     m_currentFunctionLabel = !node.methodOf.empty()
         ? "Method '" + node.methodName + "' of class '" + node.methodOf + "'"
+        : !node.testName.empty()
+        ? "Test '" + node.testName + "'"
         : node.topLevelOf.empty()
         ? "Function '" + node.nameToken.value + "'"
         : "The code of '" + node.topLevelOf.filename().string() + "'";
@@ -2887,6 +2894,7 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
         m_currentClass = &m_userDefinedTypes[node.methodOf]->layout;
     }
     m_inFileCode = !node.topLevelOf.empty();
+    m_inTest = !node.testName.empty();
     m_inTopLevelMain = m_inFileCode && node.nameToken.value == "main";
     m_allowedSuperInit = nullptr;
     if (m_currentClass && node.methodName == "init") chainInit(node);
@@ -2912,7 +2920,7 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
     node.analyzed = true;
     m_currentFunction = nullptr;
     m_currentClass = nullptr;
-    m_inTopLevelMain = m_inFileCode = false;
+    m_inTopLevelMain = m_inFileCode = m_inTest = false;
     popScope();
 }
 

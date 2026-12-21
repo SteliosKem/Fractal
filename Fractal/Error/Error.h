@@ -56,6 +56,17 @@ namespace Fractal {
 		Stage stage{ Stage::Build };
 	};
 
+	// A `test "name" { ... }`, and how it went when `Fractal test` ran it.
+	struct TestCase {
+		std::string name;
+		Position position;   // its `test "name"`
+		std::string function; // what it is compiled as (`__test_<n>`)
+		enum class Status { NotRun, Passed, Failed } status{ Status::NotRun };
+		int exitCode{ 0 };
+		std::string output;  // what it printed (stdout and stderr together)
+		double milliseconds{ 0 };
+	};
+
 	enum class ErrorType {
 		Error,
 		Warning
@@ -95,6 +106,10 @@ namespace Fractal {
 		// `output` is the produced executable, or empty if none was produced.
 		// With symbols enabled, it also has a "symbols" object.
 		std::string toJson(const std::filesystem::path& output = {}) const;
+
+		// The program's tests (`Fractal test`), listed in the JSON as "tests".
+		void setTests(std::vector<TestCase> tests) { m_tests = std::move(tests); m_hasTests = true; }
+		const std::vector<TestCase>& tests() const { return m_tests; }
 	private:
 		void print(const Error& error, ErrorType type) const;
 	private:
@@ -102,5 +117,7 @@ namespace Fractal {
 		std::vector<Error> m_warningList{};
 		Stage m_stage{ Stage::Build };
 		std::shared_ptr<SymbolIndex> m_symbols{};
+		std::vector<TestCase> m_tests{};
+		bool m_hasTests{ false };
 	};
 }

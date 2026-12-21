@@ -78,6 +78,8 @@ Fractal create <project_name>      Create a new Fractal project in the cwd
 Fractal build                      Build the project in the cwd
 Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
+Fractal test                       Build and run the tests of the project in the cwd
+Fractal test -f <file>             Build and run the tests of a single file
 
 Options:
   -v, --verbose          Print tokens, AST, IR, register assignment and asm
@@ -86,6 +88,8 @@ Options:
   --diagnostics-format <text|json>
                          How errors and warnings are reported (default text)
   --json                 Same as --diagnostics-format json
+  --report <file>        Also write the JSON document to <file>; the text
+                         output stays (an editor's terminal shows the run)
   --check                Only report errors and warnings: write no files,
                          don't assemble or link (for editors)
   -g                     Debug build: a DWARF line table (nasm -g), every
@@ -94,6 +98,8 @@ Options:
   --std / --no-std       Compile with / without the standard library
                          (default: the project's "Std"; off for -f)
   --std-path <dir>       Where the standard library is (also FRACTAL_STD_PATH)
+  --filter <text>        Fractal test: only the tests whose name contains <text>
+  --exact                With --filter: only the test named <text>
 ```
 
 ### Diagnostics
@@ -157,6 +163,7 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
 | `sourceLine` | The whole line `range.start` is on, without its line ending. |
 | `notes` | Related locations, each with `message`, `file`, `range`, `sourceLine`. |
 | `detail` | Present only when there is more to say than the message, e.g. the output of a failed `nasm`/`gcc` run, or the accepted values of a config key. |
+| `tests` | Every `test "name" { ... }` of the program (once the files are parsed), in the order they run: `name`, `file`, `range` (covering `test "name"`) and `status`: `"notRun"`, or after `Fractal test` ran it `"passed"` / `"failed"` with `exitCode`, `milliseconds` and `output` (what it printed, stdout and stderr together). |
 
 For editors using the Language Server Protocol, subtract 1 from `line` and
 `column` to get LSP's 0-based positions (exact for ASCII source).
@@ -186,7 +193,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -340,6 +347,49 @@ let n: i32 = square(7);     // 49
   function; to share state, use globals in `<define>`.
 
 `Fractal -f file.frc` compiles a single file; that file is the main file.
+
+### Tests
+
+A `test` in `<define>` is code that checks the program, run by
+`Fractal test` instead of the program itself:
+
+```frc
+<define>
+fn add(a: i64, b: i64): i64 {
+    return a + b;
+}
+
+test "adds negative numbers" {
+    assert(add(-2, -3) == -5, "-2 + -3 should be -5");
+}
+<!define>
+```
+
+```
+$ Fractal test -f math.frc --std
+test "adds negative numbers" ... ok
+
+1 passed, 0 failed
+```
+
+- A test passes if it finishes, and fails if it stops the program: `assert`
+  and `panic` from the standard library (exit code 1), an index out of
+  bounds (101), `exit(n)` with any other code than 0, or a crash. Its
+  output is shown when it fails.
+- Each test runs in a process of its own, so one that fails or crashes
+  doesn't stop the others, and globals start fresh in every test.
+- Tests take no parameters and return nothing (`return;` ends one early).
+  They can be in any file of a project and use everything in it; they run
+  in the order of the files, the main file first.
+- `test` is a keyword only before a name in quotes, so it is still a valid
+  name for variables and functions.
+- `Fractal test` builds the tests as a program of their own
+  (`<name>-tests`, beside the program), without the main file's code: its
+  `main` runs the test numbered by the `FRACTAL_TEST` environment variable.
+  Other builds check the tests but leave them out. `--filter <text>` runs
+  the tests whose name contains `<text>` (`--exact`: named `<text>`);
+  `--check` only checks them. The exit code is 1 if a test failed.
+- A test that never ends is never stopped: press Ctrl-C.
 
 ### Types
 

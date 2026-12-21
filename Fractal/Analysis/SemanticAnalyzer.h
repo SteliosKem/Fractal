@@ -249,6 +249,7 @@ namespace Fractal {
         bool m_inTopLevelMain{ false };
         // Any file's top-level code (its return type comes from `expects`).
         bool m_inFileCode{ false };
+        bool m_inTest{ false }; // a `test "name" { ... }`
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};

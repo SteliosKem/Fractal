@@ -58,6 +58,7 @@ void printUsage() {
         << "                                    no files, don't assemble or link\n"
         << "  -g                                Debug build: DWARF line table, every\n"
         << "                                    variable in memory, <name>.debug.json\n"
+        << "  --report <file>                   Also write the JSON document to <file>\n"
         << "  --symbols                         Add definitions, references and types\n"
         << "                                    to the JSON output (implies --json)\n"
         << "  --std / --no-std                  Compile with / without the standard library\n"
@@ -66,6 +67,11 @@ void printUsage() {
         << "  --std-files                       Print the standard library's files, one per line\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
+        << "  test [-f <file>]                  Build the tests (test \"name\" { ... }) of the\n"
+        << "                                    project in the cwd, or of a file, and run\n"
+        << "                                    each one; with --check, only list them\n"
+        << "  --filter <text>                   Only the tests whose name contains <text>\n"
+        << "  --exact                           With --filter: the test named <text>\n"
         << "  -f <file>                         Compile a single .frc file\n"
         << "  -f <file> -o <out_dir>            Compile to a custom output dir\n";
 }
@@ -93,6 +99,11 @@ int main(int argc, char **argv) {
     options.checkOnly = input.cmdOptionExists("--check");
     options.symbols = input.cmdOptionExists("--symbols");
     options.debugInfo = input.cmdOptionExists("-g");
+    // `Fractal test ...`: the first argument only (`-o test` is a folder).
+    options.runTests = std::string(argv[1]) == "test";
+    options.testFilter = input.getCmdOption("--filter");
+    options.exactTest = input.cmdOptionExists("--exact");
+    options.reportPath = input.getCmdOption("--report");
     if (input.cmdOptionExists("--std")) options.standardLibrary = true;
     if (input.cmdOptionExists("--no-std")) options.standardLibrary = false;
     if (input.cmdOptionExists("--std-path")) {
@@ -123,7 +134,7 @@ int main(int argc, char **argv) {
         return EXIT_SUCCESS;
     }
 
-    const std::string projectName = input.getCmdOption("create");
+    const std::string projectName = options.runTests ? "" : input.getCmdOption("create");
     if (!projectName.empty()) {
         Fractal::createProject(
             std::filesystem::current_path(),
@@ -138,7 +149,7 @@ int main(int argc, char **argv) {
             ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
-    if (input.cmdOptionExists("build")) {
+    if (options.runTests || input.cmdOptionExists("build")) {
         return Fractal::buildProject(std::filesystem::current_path(), options)
             ? EXIT_SUCCESS : EXIT_FAILURE;
     }

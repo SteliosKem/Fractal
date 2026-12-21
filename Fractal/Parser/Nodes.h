@@ -695,6 +695,9 @@ namespace Fractal {
 		bool analyzed{ false };
 		// Defined in a standard library file (unused ones are left out).
 		bool fromLibrary{ false };
+		// `test "name" { ... }`: a test, named `testName`. combineFiles names
+		// its function `__test_<n>`; only `Fractal test` runs (and keeps) it.
+		std::string testName{};
 		// `public virtual f()`: children may override it; calls through a
 		// pointer go through the object's vtable. `public override f()`:
 		// replaces the virtual method `overrides` ("Parent.f") inherits.
@@ -866,5 +869,7 @@ namespace Fractal {
 		// A standard library file: definitions only (no top-level code), and
 		// its functions are left out of programs that don't use them.
 		bool isLibrary{ false };
+		// After combineFiles: every `test` of the program, in source order.
+		std::vector<TestCase> tests{};
 	};
 }

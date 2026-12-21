@@ -13,6 +13,8 @@ namespace Fractal {
 
 		// Tokenize whole source code, return if there were any errors
 		bool analyze(const std::filesystem::path& file_path);
+		// Tokenize `source` as if it were the file at `file_path` (made-up code).
+		bool analyzeText(const std::string& source, const std::filesystem::path& file_path);
 
 		// Print the list of tokens to the console in a readable way
 		void print();

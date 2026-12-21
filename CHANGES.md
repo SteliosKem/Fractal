@@ -2478,3 +2478,51 @@ allocation; analyzer tests for the vtable layout, every overriding error,
 tests are skipped in this environment: both programs (and every existing
 e2e program) were linked with MSVC's `link.exe` and return what the tests
 expect, the new ones also with `-g`.
+
+# Tests: `test "name" { ... }` and `Fractal test`
+
+```frc
+<define>
+test "adds negative numbers" {
+    assert(add(-2, -3) == -5, "-2 + -3 should be -5");
+}
+<!define>
+```
+
+- **Running:** `Fractal test` (a project) or `Fractal test -f file.frc`
+  builds the tests as `<name>-tests` and runs each in its own process, so a
+  failed `assert`, a `panic`, a bounds error or a crash stops only that test.
+  Exit code 0 passes. Text output: `test "name" ... ok` / `FAILED (exit code
+  1)` with what it printed, then a count; the exit code is 1 if any failed.
+  `--filter <text>` (`--exact`) picks tests; with `--check` they're only
+  checked. `--report <file>` also writes the JSON document to a file (for
+  any build), so an editor can show the text run in a terminal and still
+  read the results.
+- **Other builds** check the tests too (errors say `Test 'name'`) but leave
+  them out of the program.
+- **JSON:** a `tests` list (name, file, range of `test "name"`, status, and
+  after a run the exit code, time and output). `--symbols` lists tests as
+  `kind: "test"`.
+- **How:** `test` is recognized only before a string inside `<define>`
+  (`Parser::definitionTest`), so it stays a valid name. A test is a
+  `FunctionDefinition` with `testName`; `combineFiles` names it
+  `__test_<n>`, warns about two tests with one name, and marks it
+  `fromLibrary` outside test builds so `pruneUnused` drops it. In a test
+  build, the main file's code is left out (a `fn main` is renamed), and
+  `addTestMain` parses a generated `main` (`Lexer::analyzeText`) that calls
+  the test numbered `atoi(getenv("FRACTAL_TEST"))`, declaring the two C functions unless
+  the program does. `runTests` (Sequence.cpp) runs the tests and fills
+  `ErrorHandler::setTests`.
+
+Also fixed: `<algorithm>` is included in Common.h (g++ didn't compile the
+analyzer, code generator and emitter without it), and `Fractal -f file.frc`
+for a file in the current folder no longer stops with "cannot create
+directories".
+
+**Tests: 424 → 434:** `Tests/test_tests.cpp`: parsing (`test` still a name,
+a missing body), naming and leaving tests out, the duplicate warning, the
+test build's `main`, the JSON list and an error inside a test; with nasm and
+gcc, a run (passing, an assert, a bounds error, `return;`, output captured,
+the main file's code not run, the program still built separately) and
+filters. Its toolchain check also works on Windows (`where`), where these
+tests ran with WinLibs gcc and nasm.

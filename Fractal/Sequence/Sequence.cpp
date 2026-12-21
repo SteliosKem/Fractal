@@ -13,6 +13,7 @@
 #include "Parser/Parser.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdlib>
@@ -30,27 +31,39 @@ static std::string quote(const std::filesystem::path &p) {
 // Runs `cmd`, capturing what it prints. On failure reports an error whose
 // detail is that output; on success the output (e.g. a linker warning) is
 // passed through to stderr in text mode and dropped in JSON mode.
-static bool runCommand(const std::string &cmd, const std::string &what,
-                       ErrorHandler &errorHandler, const BuildOptions &options) {
+// Runs `shellCommand` (stderr should be redirected to stdout) and returns its
+// exit code, with what it printed in `output`. `signal` is set (POSIX) if it
+// was killed by one. False if it couldn't be started.
+static bool capture(const std::string &shellCommand, std::string &output, int &rc,
+                    int *signal = nullptr) {
 #if defined(_WIN32) || defined(_WIN64)
-    FILE *pipe = _popen((cmd + " 2>&1").c_str(), "r");
+    FILE *pipe = _popen(shellCommand.c_str(), "r");
 #else
-    FILE *pipe = popen((cmd + " 2>&1").c_str(), "r");
+    FILE *pipe = popen(shellCommand.c_str(), "r");
 #endif
-    if (!pipe) {
-        errorHandler.reportError({"Could not run " + what + ": " + cmd, Position{}});
-        return false;
-    }
-    std::string output;
+    if (!pipe) return false;
     char buffer[4096];
     while (size_t n = std::fread(buffer, 1, sizeof buffer, pipe))
         output.append(buffer, n);
 #if defined(_WIN32) || defined(_WIN64)
-    int rc = _pclose(pipe);
+    rc = _pclose(pipe);
+    (void)signal;
 #else
     int status = pclose(pipe);
-    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (signal) *signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
 #endif
+    return true;
+}
+
+static bool runCommand(const std::string &cmd, const std::string &what,
+                       ErrorHandler &errorHandler, const BuildOptions &options) {
+    std::string output;
+    int rc = 0;
+    if (!capture(cmd + " 2>&1", output, rc)) {
+        errorHandler.reportError({"Could not run " + what + ": " + cmd, Position{}});
+        return false;
+    }
     if (rc != 0) {
         Error error{what + " failed (exit " + std::to_string(rc) + "): " + cmd, Position{}};
         error.detail = output;
@@ -59,6 +72,79 @@ static bool runCommand(const std::string &cmd, const std::string &what,
     }
     if (!options.jsonDiagnostics) std::cerr << output;
     return true;
+}
+
+static bool selected(const TestCase &test, const BuildOptions &options) {
+    if (options.testFilter.empty()) return true;
+    return options.exactTest ? test.name == options.testFilter
+                             : test.name.find(options.testFilter) != std::string::npos;
+}
+
+// Runs each selected test in a process of its own (FRACTAL_TEST says which),
+// so a test that panics, fails a bounds check or crashes stops only itself.
+// Passed: exit code 0. Prints the results unless the output is JSON.
+static void runTests(const std::filesystem::path &binary, std::vector<TestCase> &tests,
+                     const BuildOptions &options) {
+    const bool text = !options.jsonDiagnostics;
+    size_t passed = 0, failed = 0;
+    for (size_t i = 0; i < tests.size(); i++) {
+        TestCase &test = tests[i];
+        if (!selected(test, options)) continue;
+        const std::string number = std::to_string(i);
+#if defined(_WIN32) || defined(_WIN64)
+        _putenv_s("FRACTAL_TEST", number.c_str());
+        // cmd.exe drops the outer quotes and keeps the ones around the path.
+        const std::string command = "\"" + quote(binary) + " 2>&1\"";
+#else
+        setenv("FRACTAL_TEST", number.c_str(), 1);
+        const std::string command = quote(binary) + " 2>&1";
+#endif
+        if (text) std::cout << "test \"" << test.name << "\" ... " << std::flush;
+        auto start = std::chrono::steady_clock::now();
+        int rc = 0, signal = 0;
+        if (!capture(command, test.output, rc, &signal)) {
+            rc = -1;
+            test.output = "Could not run " + binary.string();
+        }
+        test.milliseconds = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        test.exitCode = signal ? 128 + signal : rc;
+        test.status = rc == 0 && !signal ? TestCase::Status::Passed : TestCase::Status::Failed;
+        if (test.status == TestCase::Status::Passed) {
+            passed++;
+            if (text) std::cout << "ok\n";
+            continue;
+        }
+        failed++;
+        if (!text) continue;
+        std::cout << "FAILED (";
+        if (signal) std::cout << "killed by signal " << signal;
+        else if ((unsigned)rc >= 0xC0000000u)
+            // A Windows exception, e.g. 0xC0000005 (access violation).
+            std::cout << "crashed, 0x" << std::hex << std::uppercase << (unsigned)rc << std::dec;
+        else std::cout << "exit code " << rc;
+        std::cout << ")\n";
+        // What it printed, indented.
+        std::string line;
+        for (char c : test.output) {
+            if (c == '\r') continue;
+            if (c != '\n') { line += c; continue; }
+            std::cout << "    " << line << "\n";
+            line.clear();
+        }
+        if (!line.empty()) std::cout << "    " << line << "\n";
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    _putenv_s("FRACTAL_TEST", "");
+#else
+    unsetenv("FRACTAL_TEST");
+#endif
+    if (!text) return;
+    if (passed + failed == 0) {
+        std::cout << (tests.empty() ? "No tests found.\n" : "No test matches the filter.\n");
+        return;
+    }
+    std::cout << "\n" << passed << " passed, " << failed << " failed\n";
 }
 
 // Position of byte `offset` in `text`, a file at `path`, for diagnostics
@@ -235,7 +321,9 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 
     errorHandler.setStage(Stage::Analyzer);
     ProgramFile program;
-    if (!combineFiles(files, 0, program, &errorHandler)) return false;
+    const bool combined = combineFiles(files, 0, program, &errorHandler, options.runTests);
+    errorHandler.setTests(program.tests);
+    if (!combined) return false;
     if (!hasMain(program)) {
         Position start;
         start.sourceFilePath = sourceFile;
@@ -281,7 +369,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 
     std::filesystem::create_directories(outDir);
 
-    std::string stem = sourceFile.stem().string();
+    // The tests are a program of their own, beside the real one.
+    std::string stem = sourceFile.stem().string() + (options.runTests ? "-tests" : "");
     std::filesystem::path asmPath = outDir / (stem + ".asm");
     std::filesystem::path objPath = outDir / (stem + ".o");
 
@@ -317,6 +406,11 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     }
 
     if (ok) produced = binPath;
+    if (ok && options.runTests) {
+        std::vector<TestCase> tests = program.tests;
+        runTests(binPath, tests, options);
+        errorHandler.setTests(std::move(tests));
+    }
     return ok;
 }
 
@@ -333,8 +427,13 @@ static bool runBuild(const BuildOptions &options, Build &&build) {
     std::streambuf *savedStdout = nullptr;
     if (options.jsonDiagnostics) savedStdout = std::cout.rdbuf(std::cerr.rdbuf());
     bool ok = build(errorHandler, produced) && !errorHandler.hasErrors();
+    const bool testsPassed = std::none_of(
+        errorHandler.tests().begin(), errorHandler.tests().end(),
+        [](const TestCase &t) { return t.status == TestCase::Status::Failed; });
     if (savedStdout) std::cout.rdbuf(savedStdout);
 
+    if (!options.reportPath.empty())
+        writeFile(errorHandler.toJson(ok ? produced : std::filesystem::path{}), options.reportPath);
     if (options.jsonDiagnostics) {
         std::cout << errorHandler.toJson(ok ? produced : std::filesystem::path{}) << std::flush;
     } else {
@@ -342,7 +441,7 @@ static bool runBuild(const BuildOptions &options, Build &&build) {
         errorHandler.outputErrors();
         errorHandler.outputSummary();
     }
-    return ok;
+    return ok && testsPassed;
 }
 
 bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &options) {
@@ -440,6 +539,8 @@ bool buildSingleFile(const std::filesystem::path &sourceFile,
         std::filesystem::path target = outDir.empty()
             ? sourceFile.parent_path()
             : outDir;
+        // A file in the current folder has no parent path.
+        if (target.empty()) target = ".";
 
         std::vector<std::filesystem::path> libraries;
         if (options.standardLibrary.value_or(false)) {

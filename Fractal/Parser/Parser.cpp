@@ -847,6 +847,11 @@ DefinitionPtr Parser::parseDefinitionAt() {
         case CONST:    return definitionVariable(true);
         case CLASS:    return definitionClass();
         case ENUM:     return definitionEnum();
+        // `test "name" { ... }` (`test` is a keyword only here).
+        case IDENTIFIER:
+            if (currentToken().value == "test" && peek().type == STRING_LITERAL)
+                return definitionTest();
+            return nullptr;
         default:       return nullptr;
     }
 }
@@ -901,6 +906,27 @@ DefinitionPtr Parser::classMember() {
     }
     CONSUME_SEMICOLON();
     return std::make_unique<VariableDefinition>(*nameToken, fieldType, std::move(initial), false, false);
+}
+
+// test "name" { ... }: a function without parameters, run by `Fractal test`.
+DefinitionPtr Parser::definitionTest() {
+    Token keyword = currentToken();
+    advance();
+    Token name = currentToken();
+    advance();
+    if (name.value.empty()) reportError({ "A test needs a name", name.position });
+    if (!match(LEFT_BRACE)) {
+        reportError({ "Expected '{' and the test's code after its name", currentToken().position });
+        return nullptr;
+    }
+    // Errors about the whole test point at `test "name"`.
+    Token nameToken{ IDENTIFIER, "test", keyword.position };
+    nameToken.position.endIndex = name.position.endIndex;
+    auto function = std::make_unique<FunctionDefinition>(
+        nameToken, ParameterList{}, std::make_shared<FundamentalType>(BasicType::Null),
+        parseStatement());
+    function->testName = name.value;
+    return function;
 }
 
 DefinitionPtr Parser::definitionFunction() {

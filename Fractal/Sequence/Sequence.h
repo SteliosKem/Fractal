@@ -40,6 +40,16 @@ namespace Fractal {
         // allocation), a DWARF line table (nasm -g), and <name>.debug.json
         // saying where each variable lives.
         bool debugInfo{ false };
+        // `Fractal test`: build the program's tests (not its code) and run
+        // each in its own process; with checkOnly, only check and list them.
+        bool runTests{ false };
+        // Run only the tests whose name contains this (is this, with exactTest).
+        std::string testFilter{};
+        bool exactTest{ false };
+        // Also write the JSON document to this file (text output stays as it
+        // is), e.g. for an editor showing test results while a terminal shows
+        // the run.
+        std::filesystem::path reportPath{};
         // Compile the standard library with the program: unset follows the
         // project's "Std" setting (off for single files).
         std::optional<bool> standardLibrary{};
