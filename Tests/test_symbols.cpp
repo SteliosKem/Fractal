@@ -284,3 +284,26 @@ TEST_CASE("symbols: enums with their layout, and variants with what they carry")
     CHECK(referenceAt(s, "app.frc", 8, 11) == "enumerator Num");   // a bare name in a match arm
     CHECK(referenceAt(s, "app.frc", 8, 35) == "enumerator Num");   // extract(Num)
 }
+
+TEST_CASE("symbols: a class's parent, and inherited members") {
+    bool ok = false;
+    const char *source =
+        "<define>\n"                                     // 1
+        "class P { public x: i64; }\n"                   // 2
+        "class C inherits P { }\n"                       // 3
+        "<!define>\n"                                    // 4
+        "let c: C;\n"                                    // 5
+        "return i32(c.x);\n";                            // 6
+    json doc = symbolsOf("inherits", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    const json *c = definition(s, "class", "C");
+    REQUIRE(c != nullptr);
+    CHECK((*c)["inherits"] == "P");
+    CHECK((*c)["layout"]["fields"][0]["name"] == "x");
+    const json *p = definition(s, "class", "P");
+    REQUIRE(p != nullptr);
+    CHECK(!p->contains("inherits"));
+    CHECK(referenceAt(s, "app.frc", 3, 18) == "class P");  // the parent's name
+    CHECK(referenceAt(s, "app.frc", 6, 14) == "field x");  // declared in P
+}

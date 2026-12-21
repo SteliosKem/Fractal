@@ -217,14 +217,16 @@ static bool evalConstantPieces(Expression* e, const TypePtr& type, int64_t base,
             if (given != object->fields.end()) {
                 if (!evalConstantPieces(given->value.get(), field.type, base + field.offset, out))
                     return false;
+            } else if (!field.initialSymbol.empty()) { // the vtable pointer
+                out.push_back({base + field.offset, Size::QWord, 0, field.initialSymbol});
             } else if (!field.initial.empty()) {
                 Size size = typeSize(leafElementType(field.type));
                 for (size_t k = 0; k < field.initial.size(); k++)
                     out.push_back({base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]});
             } else {
                 forEachInitialValue(field.type, base + field.offset,
-                                    [&](int64_t at, Size size, int64_t value) {
-                                        out.push_back({at, size, value});
+                                    [&](int64_t at, Size size, int64_t value, const std::string& symbol) {
+                                        out.push_back({at, size, value, symbol});
                                     });
             }
         }
@@ -442,6 +444,7 @@ void SemanticAnalyzer::recordLayouts() {
         d->hasLayout = true;
         d->size = cls->layout.size;
         d->alignment = cls->layout.alignment;
+        d->inherits = cls->layout.parent ? cls->layout.parent->name : "";
         d->fields.clear();
         for (const StructField& f : cls->layout.fields)
             d->fields.push_back({f.name, f.type->typeName(), f.offset, typeByteSize(f.type)});
@@ -572,6 +575,44 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 
     int64_t offset = 0;
     int64_t alignment = 1;
+    if (cls.parentType) inheritLayout(cls, offset, alignment);
+
+    // The first class in a chain with a virtual method holds the vtable
+    // pointer: a hidden field at the start of its own fields (after its
+    // parent's), so every class below it finds it at the same offset.
+    if (layout.vtableOffset < 0) {
+        bool hasVirtual = false;
+        for (auto& [definition, access] : cls.definitions)
+            if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get()))
+                hasVirtual |= method->isVirtual && !isSpecialMethod(method->methodName);
+        if (hasVirtual) {
+            offset = (offset + 7) / 8 * 8;
+            layout.vtableOffset = offset;
+            layout.fields.push_back({"$vtable", std::make_shared<PointerType>(fundamental(BasicType::Null)),
+                                     offset, true, {}, cls.className, {}});
+            offset += 8;
+            alignment = std::max<int64_t>(alignment, 8);
+        }
+    }
+
+    // A field with the name of an inherited member, or a method with the
+    // name of an inherited field: members can't be redefined.
+    auto inheritedClash = [&](const std::string& name, const Position& pos, const std::string& hint) {
+        std::string owner;
+        if (const StructField* f = layout.find(name)) owner = f->owner;
+        else if (const StructMethod* m = layout.findMethod(name)) owner = m->owner;
+        else return false;
+        std::vector<Note> notes;
+        Position where = memberPosition(owner, name);
+        if (!where.sourceFilePath.empty()) notes.push_back({"'" + name + "' is defined here", where});
+        m_errorHandler->reportError({"'" + name + "' is already a member of class '" + owner + "', which '"
+                                         + cls.className + "' inherits from; " + hint,
+                                     pos, notes});
+        m_ok = false;
+        return true;
+    };
+
+    std::string ownDestroy;
     std::vector<std::pair<std::string, Position>> seen;
     for (auto& [definition, access] : cls.definitions) {
         if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get())) {
@@ -587,8 +628,8 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
                 continue;
             }
             seen.emplace_back(name, method->nameToken.position);
-            layout.methods.push_back(
-                {name, method->nameToken.value, access == ClassDecoration::Private});
+            if (!addMethod(cls, *method, access == ClassDecoration::Private, inheritedClash)) continue;
+            if (name == "destroy") ownDestroy = method->nameToken.value;
             SymbolDefinition symbol{"method", name};
             symbol.container = cls.className;
             symbol.isPrivate = access == ClassDecoration::Private;
@@ -610,6 +651,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
             m_ok = false;
             continue;
         }
+        if (inheritedClash(name, pos, "members can't be redefined")) continue;
         seen.emplace_back(name, pos);
 
         if (!validateType(field->variableType, pos)) { m_ok = false; continue; }
@@ -640,7 +682,7 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 
         int64_t fieldAlignment = typeAlignment(type);
         offset = (offset + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
-        layout.fields.push_back({name, type, offset, access == ClassDecoration::Private, {}});
+        layout.fields.push_back({name, type, offset, access == ClassDecoration::Private, {}, cls.className});
         SymbolDefinition symbol{"field", name, type->typeName()};
         symbol.container = cls.className;
         symbol.isPrivate = access == ClassDecoration::Private;
@@ -652,7 +694,197 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
 
     layout.size = (offset + alignment - 1) / alignment * alignment;
     layout.alignment = alignment;
+
+    // Objects of this class point at its own vtable.
+    if (layout.vtableOffset >= 0) {
+        layout.vtableSymbol = cls.className + ".$vtable";
+        for (auto& field : layout.fields)
+            if (field.name == "$vtable") field.initialSymbol = layout.vtableSymbol;
+        for (const auto& function : layout.vtable) useMethod(function); // generic instances' methods
+    }
+    // Its own destroy() first, then its ancestors'.
+    if (!ownDestroy.empty()) layout.destroyChain.push_back(ownDestroy);
+    if (layout.parent)
+        layout.destroyChain.insert(layout.destroyChain.end(), layout.parent->destroyChain.begin(),
+                                   layout.parent->destroyChain.end());
     layout.state = StructLayout::State::Done;
+}
+
+bool SemanticAnalyzer::isSpecialMethod(const std::string& name) {
+    return name == "init" || name == "destroy";
+}
+
+// Adds `method` (declared by `cls`) to its layout: a new method (a new
+// vtable slot if virtual), an override of an inherited virtual method (it
+// takes over its slot), or a class's own init() / destroy() in place of the
+// inherited ones. False (after reporting) if it can't be added.
+bool SemanticAnalyzer::addMethod(ClassDefinition& cls, FunctionDefinition& method, bool isPrivate,
+                                 const InheritedClash& inheritedClash) {
+    StructLayout& layout = cls.layout;
+    const std::string& name = method.methodName;
+    const std::string& symbol = method.nameToken.value;
+    const Position& pos = method.nameToken.position;
+    if (isSpecialMethod(name) && (method.isVirtual || method.isOverride)) {
+        m_errorHandler->reportError({name + "() can't be '" + (method.isVirtual ? "virtual" : "override")
+                                         + "'; a parent's " + name + "() runs by itself"
+                                         + (name == "init" ? " (or through super.init(...))" : ""),
+                                     pos});
+        m_ok = false;
+        method.isVirtual = method.isOverride = false;
+    }
+
+    StructMethod* inherited = nullptr;
+    for (auto& m : layout.methods)
+        if (m.name == name) inherited = &m;
+    if (layout.find(name)) // an inherited field
+        return !inheritedClash(name, pos, "members can't be redefined");
+
+    if (inherited && isSpecialMethod(name)) {
+        // The child's own init() / destroy() (the parent's still run: see
+        // destroyChain and the init's super.init call).
+        *inherited = {name, symbol, isPrivate, cls.className, -1};
+        return true;
+    }
+    if (inherited && method.isOverride) {
+        std::vector<Note> notes;
+        Position where = memberPosition(inherited->owner, name);
+        if (!where.sourceFilePath.empty()) notes.push_back({"'" + inherited->symbol + "' is defined here", where});
+        if (inherited->slot < 0) {
+            m_errorHandler->reportError({"'" + inherited->symbol + "' isn't virtual, so '" + cls.className
+                                             + "' can't override it (mark it 'virtual' in '" + inherited->owner + "')",
+                                         pos, notes});
+            m_ok = false;
+            return false;
+        }
+        if (inherited->isPrivate != isPrivate) {
+            m_errorHandler->reportError({"'" + name + "' must be " + (inherited->isPrivate ? "private" : "public")
+                                             + ", like '" + inherited->symbol + "', which it overrides",
+                                         pos, notes});
+            m_ok = false;
+            return false;
+        }
+        method.overrides = inherited->symbol;
+        inherited->symbol = symbol;
+        inherited->owner = cls.className;
+        layout.vtable[(size_t)inherited->slot] = symbol;
+        return true;
+    }
+    if (inherited)
+        return !inheritedClash(name, pos, inherited->slot >= 0
+                                              ? "mark it 'override' to replace it"
+                                              : "members can't be redefined (only virtual methods can be overridden)");
+    if (method.isOverride) {
+        m_errorHandler->reportError({"'" + name + "' is marked 'override', but '" + cls.className
+                                         + "' inherits no method '" + name + "'",
+                                     pos});
+        m_ok = false;
+        method.isOverride = false; // still added, as an ordinary method
+    }
+
+    StructMethod added{name, symbol, isPrivate, cls.className, -1};
+    if (method.isVirtual) {
+        added.slot = (int)layout.vtable.size();
+        layout.vtable.push_back(symbol);
+    }
+    layout.methods.push_back(added);
+    return true;
+}
+
+// An override must take the same parameters and return the same type as
+// the method it replaces (a caller through the parent can't know which one
+// runs). Checked once every method's signature is declared.
+void SemanticAnalyzer::checkOverrides(ClassDefinition& cls) {
+    for (auto& [definition, access] : cls.definitions) {
+        auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+        if (!method || method->overrides.empty()) continue;
+        auto own = m_globalTable.find(method->nameToken.value);
+        auto base = m_globalTable.find(method->overrides);
+        if (own == m_globalTable.end() || base == m_globalTable.end()) continue; // reported
+        auto ownType = std::static_pointer_cast<const FunctionType>(own->second.type);
+        auto baseType = std::static_pointer_cast<const FunctionType>(base->second.type);
+        bool same = ownType->parameterTypes.size() == baseType->parameterTypes.size()
+                 && sameType(ownType->returnType, baseType->returnType);
+        for (size_t i = 1; same && i < ownType->parameterTypes.size(); i++) // [0] is `this`
+            same = sameType(ownType->parameterTypes[i], baseType->parameterTypes[i]);
+        if (same) continue;
+        std::vector<Note> notes;
+        size_t dot = method->overrides.rfind('.');
+        Position where = dot == std::string::npos ? Position{}
+            : memberPosition(method->overrides.substr(0, dot), method->overrides.substr(dot + 1));
+        if (!where.sourceFilePath.empty()) notes.push_back({"'" + method->overrides + "' is defined here", where});
+        m_errorHandler->reportError({"'" + method->methodName + "' must take the same parameters and return the same type as '"
+                                         + method->overrides + "', which it overrides",
+                                     method->nameToken.position, notes});
+        m_ok = false;
+    }
+}
+
+// `class Child inherits Parent`: the child's layout starts as a copy of the
+// parent's, so the parent's fields keep their offsets and a pointer to a
+// child is a valid pointer to its parent. The parent's methods are the
+// child's too (they keep the parent's symbol: `Parent.method`). `offset` and
+// `alignment` continue from the parent's whole size, padding included, so
+// writing through a `(Parent)` never touches the child's own fields.
+void SemanticAnalyzer::inheritLayout(ClassDefinition& cls, int64_t& offset, int64_t& alignment) {
+    TypePtr parentType = cls.parentType;
+    Position at = cls.nameToken.position;
+    if (isStructType(parentType)) {
+        const auto& user = std::static_pointer_cast<const UserDefinedType>(parentType);
+        if (!user->position.sourceFilePath.empty()) at = user->position;
+        if (user->name == cls.className && user->typeArgs.empty()) {
+            m_errorHandler->reportError({"Class '" + cls.className + "' cannot inherit from itself", at});
+            m_ok = false;
+            return;
+        }
+    }
+    if (!validateType(parentType, at)) { m_ok = false; return; }
+    const StructLayout* parent = structLayout(parentType);
+    if (!parent || parent->enumInfo) {
+        m_errorHandler->reportError({"'" + parentType->typeName() + "' is not a class; '" + cls.className
+                                         + "' can only inherit from a class",
+                                     at});
+        m_ok = false;
+        return;
+    }
+    if (parent == &cls.layout || parent->state == StructLayout::State::InProgress) {
+        m_errorHandler->reportError({"Class '" + cls.className + "' inherits from itself through '"
+                                         + parent->name + "'",
+                                     at});
+        m_ok = false;
+        return;
+    }
+    ensureLayout(parent->name);
+    cls.parentType = parentType;
+
+    // init() and destroy() come along too: a child without its own init()
+    // is made with its parent's, and its parent's destroy() runs after its
+    // own (destroyChain).
+    StructLayout& layout = cls.layout;
+    layout.parent = parent;
+    layout.fields = parent->fields;
+    layout.methods = parent->methods;
+    layout.vtableOffset = parent->vtableOffset;
+    layout.vtable = parent->vtable;
+    offset = parent->size;
+    alignment = parent->alignment;
+}
+
+// Where member `name` of class `owner` is declared, or an empty position.
+Position SemanticAnalyzer::memberPosition(const std::string& owner, const std::string& name) const {
+    auto cls = m_userDefinedTypes.find(owner);
+    if (cls == m_userDefinedTypes.end()) return {};
+    for (const auto& [definition, access] : cls->second->definitions) {
+        if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get())) {
+            if (method->methodName == name) return method->nameToken.position;
+        } else if (auto* field = dynamic_cast<VariableDefinition*>(definition.get())) {
+            if (field->nameToken.value == name) return field->nameToken.position;
+        }
+    }
+    return {};
+}
+
+bool SemanticAnalyzer::canUsePrivate(const std::string& owner) const {
+    return m_currentClass && m_currentClass->name == owner;
 }
 
 // Reports `what` 'name' sharing its name with a class. Types and values
@@ -855,6 +1087,9 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_pendingBodies.clear();
     m_lazyMethods.clear();
     m_instantiationDepth = 0;
+    m_functionsDeclared = false;
+    m_overrideChecks.clear();
+    m_allowedSuperInit = nullptr;
     m_localStack.clear();
     m_loopStack.clear();
     m_currentFunction = nullptr;
@@ -892,6 +1127,16 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
         declareFunctions(definition.get());
         failed |= !m_ok;
     }
+    // Every signature is known: check overrides against what they replace.
+    m_functionsDeclared = true;
+    for (auto& definition : m_program->definitions)
+        if (ClassDefinition* cls = asClass(definition.get())) m_overrideChecks.push_back(cls);
+    for (ClassDefinition* cls : m_overrideChecks) {
+        m_ok = true;
+        checkOverrides(*cls);
+        failed |= !m_ok;
+    }
+    m_overrideChecks.clear();
 
     // Pass 2: analyze bodies and globals in source order.
     for (auto& definition : m_program->definitions) {
@@ -1259,6 +1504,12 @@ void SemanticAnalyzer::replaceWithThisMember(ExpressionPtr member, const Positio
 }
 
 void SemanticAnalyzer::visit(Identifier& node) {
+    if (node.idToken.type == SUPER) {
+        m_errorHandler->reportError({"'super' only calls the parent's methods: super.method(...)",
+                                     node.idToken.position});
+        m_ok = false;
+        return;
+    }
     int32_t index = findNameLocal(node.idToken);
     if (index > -1) {
         const SymbolEntry& entry = m_localStack[index][node.idToken.value];
@@ -1705,8 +1956,9 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool ar
             return;
         }
     } else {
-        if (init->isPrivate && m_currentClass != &layout) {
-            m_errorHandler->reportError({"init() of class '" + name + "' is private; only its methods can make one",
+        if (init->isPrivate && !canUsePrivate(init->owner)) {
+            m_errorHandler->reportError({"init() of class '" + init->owner + "' is private; only its methods can make "
+                                             + (init->owner == name ? "one" : "a '" + name + "'"),
                                          node.funcToken.position});
             m_ok = false;
             return;
@@ -1734,7 +1986,7 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool ar
         call->expressionType = funcType->returnType;
         literal->initCall = std::move(call);
     }
-    if (const StructMethod* destroy = layout.findMethod("destroy")) useMethod(destroy->symbol); // runs later
+    for (const auto& destroy : layout.destroyChain) useMethod(destroy); // they run later
     ExpressionPtr made = std::move(literal);
     analyze(made);
     if (!m_ok) return;
@@ -1763,8 +2015,8 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
         m_ok = false;
         return;
     }
-    if (method->isPrivate && m_currentClass != &layout) {
-        m_errorHandler->reportError({"Method '" + name + "' of class '" + layout.name
+    if (method->isPrivate && !canUsePrivate(method->owner)) {
+        m_errorHandler->reportError({"Method '" + name + "' of class '" + method->owner
                                          + "' is private; only its methods can call it",
                                      call->funcToken.position});
         m_ok = false;
@@ -1783,6 +2035,21 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     for (auto& arg : call->argumentList) {
         analyzeArgument(arg->expression);
         if (!m_ok) return;
+    }
+
+    // A virtual method runs the version of the object's class, found in its
+    // vtable, when the object may be of a class inheriting this one: reached
+    // through a pointer (`p->f()`, `f()` inside a method), `@p` or `p[i]`.
+    // A variable, field, array element or new object is of exactly its type,
+    // so that call goes straight to the function.
+    if (method->slot >= 0 && layout.vtableOffset >= 0) {
+        Expression* object = node.left.get();
+        auto* index = dynamic_cast<IndexExpression*>(object);
+        if (node.operatorToken.type == ARROW || dynamic_cast<DereferenceExpression*>(object)
+            || (index && index->expr && isPointerType(index->expr->expressionType))) {
+            call->virtualSlot = method->slot;
+            call->vtableOffset = layout.vtableOffset;
+        }
     }
 
     // The receiver: the object's address, or the pointer itself.
@@ -1845,8 +2112,8 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
             m_ok = false;
             return;
         }
-        if (field->isPrivate && m_currentClass != &layout) {
-            m_errorHandler->reportError({"Field '" + name + "' of class '" + layout.name
+        if (field->isPrivate && !canUsePrivate(field->owner)) {
+            m_errorHandler->reportError({"Field '" + name + "' of class '" + field->owner
                                              + "' is private; only its methods can use it",
                                          given.name.position});
             m_ok = false;
@@ -1893,7 +2160,7 @@ void SemanticAnalyzer::visit(ObjectLiteral& node) {
         given.offset = field->offset;
         given.type = field->type;
         if (SymbolIndex* symbols = index())
-            symbols->refer(given.name.position, symbols->find("f:" + layout.name + "." + name));
+            symbols->refer(given.name.position, symbols->find("f:" + field->owner + "." + name));
     }
     node.expressionType = std::make_shared<UserDefinedType>(layout.name, &layout);
 }
@@ -1958,6 +2225,10 @@ void SemanticAnalyzer::visit(CompoundValue& node) {
 }
 
 void SemanticAnalyzer::visit(MemberAccess& node) {
+    if (auto* id = dynamic_cast<Identifier*>(node.left.get()); id && id->idToken.type == SUPER) {
+        analyzeSuperCall(node);
+        return;
+    }
     // `Color.Red`: an enum's value (unless a variable hides the enum's name).
     if (auto* id = dynamic_cast<Identifier*>(node.left.get());
         id && findNameLocal(id->idToken) < 0 && !findNameGlobal(id->idToken)) {
@@ -2048,8 +2319,8 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
         m_ok = false;
         return;
     }
-    if (field->isPrivate && m_currentClass != layout) {
-        m_errorHandler->reportError({"Field '" + field->name + "' of class '" + layout->name
+    if (field->isPrivate && !canUsePrivate(field->owner)) {
+        m_errorHandler->reportError({"Field '" + field->name + "' of class '" + field->owner
                                          + "' is private; only its methods can use it",
                                      member->idToken.position});
         m_ok = false;
@@ -2058,7 +2329,7 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
     node.expressionType = field->type;
     node.fieldOffset = field->offset;
     if (SymbolIndex* symbols = index()) {
-        symbols->refer(member->idToken.position, symbols->find("f:" + layout->name + "." + field->name));
+        symbols->refer(member->idToken.position, symbols->find("f:" + field->owner + "." + field->name));
         typeAt(member->idToken.position, field->type);
     }
 }
@@ -2466,6 +2737,119 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
     return true;
 }
 
+// A child's init() runs its parent's first: `super.init(args);` as its first
+// statement, or, when the parent's init() takes no arguments, a call added
+// in front. (A child without its own init() is made with its parent's.)
+void SemanticAnalyzer::chainInit(FunctionDefinition& init) {
+    const StructLayout* parent = m_currentClass->parent;
+    const StructMethod* parentInit = parent ? parent->findMethod("init") : nullptr;
+    if (!parentInit) return;
+
+    // The body as a block, so a statement can go first.
+    auto* body = dynamic_cast<CompoundStatement*>(init.functionBody.get());
+    if (!body) {
+        StatementList statements;
+        if (init.functionBody) statements.push_back(std::move(init.functionBody));
+        init.functionBody = std::make_unique<CompoundStatement>(std::move(statements));
+        body = static_cast<CompoundStatement*>(init.functionBody.get());
+    }
+    auto isSuperInit = [](Statement* s) -> MemberAccess* {
+        auto* statement = dynamic_cast<ExpressionStatement*>(s);
+        auto* access = statement ? dynamic_cast<MemberAccess*>(statement->expression.get()) : nullptr;
+        auto* left = access ? dynamic_cast<Identifier*>(access->left.get()) : nullptr;
+        auto* call = access ? dynamic_cast<Call*>(access->right.get()) : nullptr;
+        return left && left->idToken.type == SUPER && call && call->funcToken.value == "init" ? access : nullptr;
+    };
+    if (!body->statements.empty()) {
+        if (MemberAccess* first = isSuperInit(body->statements.front().get())) {
+            m_allowedSuperInit = first;
+            return;
+        }
+    }
+
+    auto parentType = m_globalTable.find(parentInit->symbol);
+    if (parentType == m_globalTable.end()) return; // its declaration failed (already reported)
+    auto type = std::static_pointer_cast<const FunctionType>(parentType->second.type);
+    if (type->parameterTypes.size() > 1) { // more than `this`
+        std::vector<Note> notes;
+        Position where = memberPosition(parentInit->owner, "init");
+        if (!where.sourceFilePath.empty()) notes.push_back({"'" + parentInit->symbol + "' is defined here", where});
+        m_errorHandler->reportError({"init() of class '" + m_currentClass->name + "' must start with super.init(...): '"
+                                         + parentInit->symbol + "' takes arguments",
+                                     init.nameToken.position, notes});
+        m_ok = false;
+        return;
+    }
+    // `super.init();` in front.
+    const Position& at = init.nameToken.position;
+    auto access = std::make_unique<MemberAccess>(
+        std::make_unique<Identifier>(Token{SUPER, "super", at}), Token{DOT, ".", at},
+        std::make_unique<Call>(Token{IDENTIFIER, "init", at}, ArgumentList{}));
+    m_allowedSuperInit = access.get();
+    body->statements.insert(body->statements.begin(),
+                            std::make_unique<ExpressionStatement>(std::move(access), at));
+}
+
+// `super.f(args)`: the parent's f (whatever version the parent has, its own
+// or inherited), called directly on `this`. Not virtual: `super.area()`
+// inside an override of `area` runs the parent's, not itself.
+void SemanticAnalyzer::analyzeSuperCall(MemberAccess& node) {
+    const Position& at = static_cast<Identifier*>(node.left.get())->idToken.position;
+    auto* call = dynamic_cast<Call*>(node.right.get());
+    auto fail = [&](const std::string& message, const Position& where) {
+        m_errorHandler->reportError({message, where});
+        m_ok = false;
+    };
+    if (node.operatorToken.type != DOT || !call)
+        return fail("'super' only calls the parent's methods: super.method(...)", at);
+    if (!m_currentClass || !m_currentClass->parent)
+        return fail("'super' can only be used in the methods of a class that inherits from another", at);
+    const StructLayout& parent = *m_currentClass->parent;
+    const std::string name = call->funcToken.value;
+    const Position& namePos = call->funcToken.position;
+    if (name == "destroy")
+        return fail("A parent's destroy() runs by itself after the child's; it isn't called with super", namePos);
+    const StructMethod* method = parent.findMethod(name);
+    if (name == "init") {
+        if (!method) return fail("Class '" + parent.name + "' has no init() to call", namePos);
+        if (&node != m_allowedSuperInit)
+            return fail("super.init(...) can only be the first statement of init()", namePos);
+    }
+    if (!method)
+        return fail(parent.find(name) ? "'" + name + "' is a field of class '" + parent.name + "', not a method"
+                                      : "Class '" + parent.name + "' has no method '" + name + "'",
+                    namePos);
+    if (method->isPrivate && !canUsePrivate(method->owner))
+        return fail("Method '" + name + "' of class '" + method->owner + "' is private; only its methods can call it",
+                    namePos);
+    auto symbol = m_globalTable.find(method->symbol);
+    if (symbol == m_globalTable.end()) { // its declaration failed (already reported)
+        m_ok = false;
+        return;
+    }
+    useMethod(method->symbol);
+    auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
+    referTo(namePos, symbol->second.symbolId);
+    typeAt(namePos, funcType->returnType);
+    for (auto& arg : call->argumentList) {
+        analyzeArgument(arg->expression);
+        if (!m_ok) return;
+    }
+    ExpressionPtr receiver = std::make_unique<Identifier>(Token{THIS, "this", at});
+    analyze(receiver);
+    if (!m_ok) return;
+    call->argumentList.insert(call->argumentList.begin(), std::make_unique<Argument>("", std::move(receiver)));
+    call->funcToken.value = method->symbol;
+    call->calleeType = funcType;
+    call->expressionType = funcType->returnType;
+    checkNotTemporary(&node, funcType->returnType, namePos);
+    if (!compareArgsToParams(funcType->parameterTypes, *call, 1, parent.name + "." + name)) {
+        m_ok = false;
+        return;
+    }
+    m_replacement = std::move(node.right);
+}
+
 void SemanticAnalyzer::visit(FunctionDefinition& node) {
     // The signature was registered by declareFunctions() in pass 1. If it is
     // missing, declaring it failed and the error was already reported.
@@ -2504,7 +2888,16 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
     }
     m_inFileCode = !node.topLevelOf.empty();
     m_inTopLevelMain = m_inFileCode && node.nameToken.value == "main";
+    m_allowedSuperInit = nullptr;
+    if (m_currentClass && node.methodName == "init") chainInit(node);
+    if (!m_ok) {
+        m_currentFunction = nullptr;
+        m_currentClass = nullptr;
+        popScope();
+        return;
+    }
     analyze(node.functionBody);
+    m_allowedSuperInit = nullptr;
 
     // A function with a return type must not fall off its end (the main
     // file's code may: it exits with 0).
@@ -3169,10 +3562,16 @@ Definition* SemanticAnalyzer::instantiate(GenericDefinition& g, std::vector<Type
         for (auto& [member, access] : cls->definitions)
             if (auto* method = dynamic_cast<FunctionDefinition*>(member.get()))
                 m_lazyMethods[method->nameToken.value] = method;
+        // The vtable names its functions: they're compiled whether called or not.
+        for (const auto& entry : cls->layout.vtable) useMethod(entry);
     } else if (auto* e = dynamic_cast<EnumDefinition*>(instance); e && e->info.hasPayloads) {
         computeEnumLayout(*e);
     }
     declareFunctions(instance);
+    if (cls) {
+        if (m_functionsDeclared) checkOverrides(*cls);
+        else m_overrideChecks.push_back(cls);
+    }
     if (!dynamic_cast<EnumDefinition*>(instance)) m_pendingBodies.push_back(instance);
     bool ok = m_ok;
     m_ok = saved && ok;
@@ -3356,18 +3755,36 @@ void SemanticAnalyzer::visit(EnumDefinition& node) {
     (void)node; // declared, with its values, in pass 1
 }
 
-void SemanticAnalyzer::visit(ClassDefinition& node) {
-    // The class and its layout were handled in pass 1; here its fields'
-    // initial values and its methods' bodies are checked.
+bool SemanticAnalyzer::analyzeFieldInitials(ClassDefinition& cls) {
+    if (cls.initialsChecked) return true; // done earlier, for a child (errors reported then)
+    cls.initialsChecked = true;
+
+    // Inherited fields take the parent's initial values, so the parent's
+    // must be known first (it may be defined later in the source).
+    if (const StructLayout* parent = cls.layout.parent) {
+        if (auto p = m_userDefinedTypes.find(parent->name); p != m_userDefinedTypes.end())
+            analyzeFieldInitials(*p->second);
+        for (size_t i = 0; i < parent->fields.size() && i < cls.layout.fields.size(); i++)
+            cls.layout.fields[i].initial = parent->fields[i].initial;
+    }
+
     bool failed = false;
-    for (auto& [definition, access] : node.definitions) {
+    for (auto& [definition, access] : cls.definitions) {
         auto* field = dynamic_cast<VariableDefinition*>(definition.get());
         if (!field || !field->initializer) continue;
         m_ok = true;
         m_localStack.clear();
-        analyzeFieldInitial(node, *field);
+        analyzeFieldInitial(cls, *field);
         failed |= !m_ok;
     }
+    m_ok = true;
+    return !failed;
+}
+
+void SemanticAnalyzer::visit(ClassDefinition& node) {
+    // The class and its layout were handled in pass 1; here its fields'
+    // initial values and its methods' bodies are checked.
+    bool failed = !analyzeFieldInitials(node);
     for (auto& [definition, access] : node.definitions) {
         auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
         if (!method || method->lazy) continue; // lazy: checked when called
@@ -3533,6 +3950,17 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
         || (voidPointer(from) && isFundamental(target, BasicType::String))) {
         cast(original, target);
         return true;
+    }
+
+    // A pointer to a class converts to a pointer to any class it inherits
+    // from: the object starts with its ancestors' fields.
+    if (isPointerType(from) && isPointerType(target)) {
+        const StructLayout* fromClass = structLayout(std::static_pointer_cast<const PointerType>(from)->pointingType);
+        const StructLayout* toClass = structLayout(std::static_pointer_cast<const PointerType>(target)->pointingType);
+        if (fromClass && toClass && fromClass != toClass && fromClass->isOrDerivesFrom(toClass)) {
+            cast(original, target);
+            return true;
+        }
     }
 
     // Pointers convert only to the same pointer type, or from `&null` to any

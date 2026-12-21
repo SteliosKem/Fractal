@@ -662,6 +662,12 @@ namespace Fractal {
         }
         size_t stackArgs = stackArgList.size();
 
+        // A call through an address (a virtual method from its vtable): the
+        // address goes to r11 first, before the argument registers are filled
+        // (it may live in one) and before rsp moves. Nothing below uses r11.
+        const bool indirectCall = in.label.empty() && in.a;
+        if (indirectCall) emit(move(operand(in.a), reg(Register::R11, Size::QWord)));
+
         // rsp is 16-byte aligned here (the prologue rounds the frame). Keep it
         // aligned at the `call` after pushing the stack arguments.
         int64_t alignPadding = (stackArgs % 2) ? 8 : 0;
@@ -693,7 +699,8 @@ namespace Fractal {
         if (m_platform == Platform::Mac)
             emit(move(intConst((int64_t)xmmArgs.size()), reg(Register::AX, Size::DWord)));
 
-        emit(call(in.label));
+        if (indirectCall) emit(text("call", {reg(Register::R11, Size::QWord)}));
+        else emit(call(in.label));
 
         int64_t cleanup = alignPadding + 8 * (int64_t)stackArgs + shadowSpace;
         if (cleanup)

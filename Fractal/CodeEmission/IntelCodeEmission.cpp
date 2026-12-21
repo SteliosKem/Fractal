@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include <cctype>
+#include <map>
 #include "IntelCodeEmission.h"
 
 namespace Fractal {
@@ -116,13 +117,38 @@ namespace Fractal {
                               + " db 0");
                     continue;
                 }
-                std::string line = mangle(global.name) + ": "
-                                 + (global.elementSize == Size::QWord ? "dq "
-                                    : global.elementSize == Size::DWord ? "dd "
-                                    : global.elementSize == Size::Word ? "dw " : "db ");
-                for (size_t i = 0; i < global.values.size(); i++)
-                    line += (i ? ", " : "") + std::to_string(global.values[i]);
-                writeLine(line);
+                const std::string directive = global.elementSize == Size::QWord ? "dq "
+                                            : global.elementSize == Size::DWord ? "dd "
+                                            : global.elementSize == Size::Word ? "dw " : "db ";
+                if (global.addresses.empty()) {
+                    std::string line = mangle(global.name) + ": " + directive;
+                    for (size_t i = 0; i < global.values.size(); i++)
+                        line += (i ? ", " : "") + std::to_string(global.values[i]);
+                    writeLine(line);
+                    continue;
+                }
+                // Symbol addresses (vtables, vtable pointers) in among the
+                // values: `dq symbol` there, the values in runs around them.
+                writeLine(mangle(global.name) + ":");
+                std::map<int64_t, std::string> addresses(global.addresses.begin(), global.addresses.end());
+                const int64_t unit = (int64_t)global.elementSize;
+                std::string run;
+                auto flush = [&]() {
+                    if (!run.empty()) writeILine(directive + run);
+                    run.clear();
+                };
+                for (size_t i = 0; i < global.values.size();) {
+                    auto address = addresses.find((int64_t)i * unit);
+                    if (address != addresses.end()) {
+                        flush();
+                        writeILine("dq " + mangle(address->second));
+                        i += (size_t)(8 / unit);
+                        continue;
+                    }
+                    run += (run.empty() ? "" : ", ") + std::to_string(global.values[i]);
+                    i++;
+                }
+                flush();
             }
         }
 

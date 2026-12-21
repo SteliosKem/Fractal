@@ -2376,3 +2376,105 @@ generic library functions, a 2D array, each call in a loop getting a fresh
 array (with and without register allocation and `-g`), and the errors. The
 analyzer test that said `f([1, 2])` is an error now checks it's allowed.
 
+---
+
+# Inheritance, first step: `class Child inherits Parent`
+
+- **What a child gets:** every field and method of its parent and the
+  parent's ancestors. One parent per class; the parent may be a generic
+  instance (`inherits List<i32>`), and a generic class may inherit
+  (`class Named<T> inherits Box<T>`, which the instance resolves).
+- **Layout:** a copy of the parent's layout (same offsets), then the
+  child's own fields from the parent's whole size, padding included, so a
+  write through a `(Parent)` never reaches the child's fields. Inherited
+  fields keep the parent's initial values. A `(Child)` pointer converts
+  implicitly to a pointer to any ancestor; nothing converts downwards, and
+  objects don't convert by value.
+- **Methods:** an inherited method keeps its symbol (`Shape.area`); the
+  child's object is a valid `this` for it. Calls are chosen from the static
+  type: no virtual dispatch yet.
+- **Private members** are usable only in the methods of the class that
+  declares them, not in a child's.
+- **Errors:** inheriting from itself (directly or in a cycle), from an
+  unknown type, an enum or a non-class type; redefining an inherited member
+  (no overriding yet), with a note at the inherited one; inheriting from a
+  class with `init()` or `destroy()` (a child wouldn't run them yet). A child
+  may have its own `init()` and `destroy()`.
+- **How:** `inherits` is a keyword; the parser reads the parent with
+  `parseType` into `ClassDefinition::parentType`. `SemanticAnalyzer::
+  inheritLayout` resolves it and copies its fields and methods;
+  `StructLayout::parent` links the layouts, and `StructField::owner` /
+  `StructMethod::owner` name the declaring class (privacy checks, error
+  messages, and `--symbols` references to inherited fields).
+  `analyzeFieldInitials` checks a parent's initial values before its child's,
+  in any definition order. `tryCast` accepts the upward pointer conversion
+  (a no-op: the parent is at offset 0). `--symbols` gives a class's
+  `inherits`. The VS Code grammar highlights `inherits Parent`.
+
+**Tests: 411 → 419:** `Tests/programs/inheritance.frc` (inherited fields,
+methods and initial values over two levels, upward pointer conversions,
+copies and comparisons of a child; with and without register allocation),
+the analyzer (layout, members, privacy, redefinition, every error, generic
+parents and children) and `--symbols` (`inherits`, references to inherited
+fields). gcc isn't installed here, so the e2e test is skipped in this
+environment; the program was linked with MSVC's `link.exe` and returns 42
+both ways.
+
+---
+
+# Virtual methods, `super`, and init / destroy chains
+
+- **Overriding:** `public virtual f()` in a class; `public override f()` in
+  a class inheriting it, with the same parameters, return type and access.
+  Errors: overriding a method that isn't virtual (naming where to add
+  `virtual`), `override` with nothing to replace, redefining a virtual
+  method without `override`, a different signature or access (with a note
+  at the original), and `virtual` / `override` on init(), destroy() or a
+  field.
+- **Dispatch:** a call through a pointer (`p->f()`, `f()` / `this->f()` in
+  a method), `@p` or `p[i]` loads the function from the object's vtable; a
+  call on a variable, field, array element or new object, whose class is
+  exact, stays direct.
+- **`super.f(args)`:** the parent's version of f (own or inherited), called
+  directly on `this`. Only method calls; not `super.destroy()`.
+- **init():** a child without one is made with its parent's. A child's own
+  must start with `super.init(args);` (the only place it's allowed), or gets
+  `super.init();` added when the parent's takes no arguments.
+- **destroy():** the class's own, then each ancestor's (`destroyChain`); a
+  class without its own runs its ancestors'.
+- **Objects:** the first class in a chain with a virtual method gets a hidden
+  `$vtable` field (8-aligned, after its parent's fields); classes below use
+  the same offset. Its "initial value" is the address of the class's vtable
+  (`StructField::initialSymbol`), so every way of making an object sets it:
+  locals and their arrays, object literals and `Class(args)`, fields, and
+  globals (an address in the data, `GlobalVariable::addresses`). A copy
+  (`let`, assignment, argument, return) resets the copy's pointer to its own
+  class, so a `Shape` copied from a `Rect` through a pointer is a `Shape`.
+  Virtual calls inside a parent's init() already reach the child's versions.
+- **How:** `virtual`, `override` and `super` are keywords. `StructMethod::
+  slot` and `StructLayout::vtable` / `vtableOffset` / `vtableSymbol`
+  (`SemanticAnalyzer::addMethod`); overrides are checked once all
+  signatures are declared (`checkOverrides`; generic instances made earlier
+  wait in `m_overrideChecks`). `Call::virtualSlot` / `vtableOffset` make the
+  IRBuilder load `[[this + offset] + 8 * slot]` and emit an IR `Call` with no
+  label and the address in `a`; the CodeGenerator moves it to r11 before the
+  arguments and emits `call r11`. Each class's vtable is a global of `dq`
+  addresses (`Class.$vtable`), and its functions are kept by `pruneUnused`
+  and compiled for generic instances (`useMethod`). `analyzeSuperCall`,
+  `chainInit` (inserts `super.init()`), `IRBuilder::callDestroy` (runs the
+  chain), `resetVtable` (after copies). The VS Code grammar highlights the
+  new keywords.
+
+**Tests: 419 → 424:** `Tests/programs/virtual_methods.frc` (overrides over
+three levels, dispatch through pointers, `this`, an array of pointers and
+`@p`, `super.name()`, `super.init(s, s)`, a copy through a pointer, the
+order of a three-level init / destroy chain) and `virtual_edges.frc` (a
+vtable added below a class without one, global objects and arrays of them,
+a 100-element array, objects in fields and returned by value, a private
+override, a virtual method returning an object, generic parents and
+children, an inherited destroy()), both with and without register
+allocation; analyzer tests for the vtable layout, every overriding error,
+`super`, and the init / destroy chains. gcc isn't installed here, so the e2e
+tests are skipped in this environment: both programs (and every existing
+e2e program) were linked with MSVC's `link.exe` and return what the tests
+expect, the new ones also with `-g`.

@@ -87,11 +87,22 @@
       ]
     },
     "class-definition": {
-      "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-      "captures": {
-        "1": { "name": "storage.type.class.fractal" },
-        "2": { "name": "entity.name.type.class.fractal" }
-      }
+      "patterns": [
+        {
+          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.class.fractal" },
+            "2": { "name": "entity.name.type.class.fractal" }
+          }
+        },
+        {
+          "match": "\\b(inherits)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.inherits.fractal" },
+            "2": { "name": "entity.other.inherited-class.fractal" }
+          }
+        }
+      ]
     },
     "enum-definition": {
       "match": "\\b(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
@@ -158,15 +169,15 @@
         },
         {
           "name": "storage.modifier.fractal",
-          "match": "\\b(external|internal|global|private|public)\\b"
+          "match": "\\b(external|internal|global|private|public|virtual|override)\\b"
         },
         {
           "name": "keyword.operator.logical.fractal",
           "match": "\\b(and|or)\\b"
         },
         {
-          "name": "variable.language.this.fractal",
-          "match": "\\b(this)\\b"
+          "name": "variable.language.fractal",
+          "match": "\\b(this|super)\\b"
         }
       ]
     },

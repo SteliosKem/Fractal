@@ -35,6 +35,8 @@ namespace Fractal {
         std::string signature;
         // The class of a field or method.
         std::string container;
+        // Classes: the class it inherits from, if any.
+        std::string inherits;
         Position position{};
         bool isPrivate{ false };
         bool external{ false };

@@ -88,7 +88,7 @@ static std::string instructionString(const Function& f, const Instruction& in) {
         std::string s = in.dst2 ? v(in.dst) + ":" + sizeName(in.dst.size) + ", " + v(in.dst2) + ":"
                                       + sizeName(in.dst2.size) + " = "
                       : in.dst ? dst() : std::string();
-        s += "call " + in.label + "(";
+        s += "call " + (in.label.empty() ? "*" + v(in.a) : in.label) + "(";
         for (size_t i = 0; i < in.args.size(); i++) {
             s += (i ? ", " : "") + v(in.args[i]);
             if (i < in.argOnStack.size() && in.argOnStack[i]) s += " (stack)";

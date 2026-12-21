@@ -102,6 +102,10 @@ enum TokenType {
   MATCH,
   CONST,
   EXPECTS,
+  INHERITS,
+  VIRTUAL,
+  OVERRIDE,
+  SUPER,
   KEY_I8,
   KEY_I16,
   KEY_I32,
@@ -184,6 +188,10 @@ const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
     {"str", KEY_STR},
     {"match", MATCH},
     {"expects", EXPECTS},
+    {"inherits", INHERITS},
+    {"virtual", VIRTUAL},
+    {"override", OVERRIDE},
+    {"super", SUPER},
     {"const", CONST},
 };
 

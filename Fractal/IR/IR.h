@@ -34,6 +34,9 @@ struct GlobalVariable {
     std::vector<int64_t> values;
     int64_t zeroBytes{ 0 };
     std::string type{};   // its source type, for debuggers (-g)
+    // 8-byte addresses of symbols at byte offsets (in place of the values
+    // there): vtables, and the vtable pointers of objects in the data.
+    std::vector<std::pair<int64_t, std::string>> addresses{};
 };
 
 namespace IR {
@@ -112,7 +115,8 @@ enum class Op {
     JumpIfZero,    // if a == 0 goto label
     JumpIfNotZero, // if a != 0 goto label
     Label,         // label:
-    Call,          // dst = label(args...) (dst may be None)
+    Call,          // dst = label(args...) (dst may be None); with no label,
+                   // dst = (*a)(args...): a call through the address in a
     Return,        // return a             (a may be None)
     AddressOf,     // dst = &a             (a: Temp, Global or StackObject)
     StringAddress, // dst = &label         (string literal in the data section)

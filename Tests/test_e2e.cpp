@@ -338,6 +338,20 @@ TEST_CASE("e2e: class objects, fields and pointers to them") {
     CHECK_EQ(compileAndRun("classes", false), 42);
 }
 
+TEST_CASE("e2e: inheritance: inherited fields and methods, pointers to ancestors") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("inheritance"), 42);
+    CHECK_EQ(compileAndRun("inheritance", false), 42);
+}
+
+TEST_CASE("e2e: virtual methods, super, and init / destroy chains") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("virtual_methods"), 42);
+    CHECK_EQ(compileAndRun("virtual_methods", false), 42);
+    CHECK_EQ(compileAndRun("virtual_edges"), 42);
+    CHECK_EQ(compileAndRun("virtual_edges", false), 42);
+}
+
 TEST_CASE("e2e: methods on objects, pointers, nested objects and array elements") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("methods"), 42);

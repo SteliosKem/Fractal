@@ -126,14 +126,27 @@ namespace Fractal {
 		// order (one for a scalar field, every element for an array field),
 		// each the size of the field's innermost element type.
 		std::vector<int64_t> initial;
+		// The class that declares the field: the layout's own class, or the
+		// ancestor it was inherited from. Only that class's methods can use a
+		// private field.
+		std::string owner;
+		// Set on the hidden `$vtable` field: its initial value is the address
+		// of this symbol (the class's vtable) instead of `initial`.
+		std::string initialSymbol;
 	};
 
 	// A method is compiled as the function `symbol` ("Class.method"), whose
-	// first parameter is the hidden `this` pointer.
+	// first parameter is the hidden `this` pointer. An inherited method keeps
+	// its ancestor's symbol: a child's object starts with its parent's fields,
+	// so a pointer to it is a valid `this` for the parent's methods.
 	struct StructMethod {
 		std::string name;
 		std::string symbol;
 		bool isPrivate = false;
+		std::string owner; // the class that declares it (see StructField::owner)
+		// A virtual method's entry in the vtable, or -1. An override keeps the
+		// slot of the method it replaces (and `symbol` becomes its own).
+		int slot = -1;
 	};
 
 	struct EnumInfo;
@@ -145,11 +158,24 @@ namespace Fractal {
 		// Set for an enum whose variants carry values: it is laid out as an
 		// object (a tag field, then room for the largest value).
 		const EnumInfo* enumInfo = nullptr;
+		// `class Child inherits Parent`: the parent's layout. The child's
+		// fields start with a copy of the parent's (same offsets), then its own.
+		const StructLayout* parent = nullptr;
 		std::vector<StructField> fields;
 		std::vector<StructMethod> methods;
 		int64_t size = 0;
 		int64_t alignment = 1;
 		State state = State::Pending;
+		// A class with virtual methods (its own or inherited): its objects
+		// hold the address of `vtableSymbol` at byte `vtableOffset` (the hidden
+		// `$vtable` field, placed by the first class in the chain that has
+		// virtual methods), and `vtable` lists the function of each slot.
+		int64_t vtableOffset = -1;
+		std::string vtableSymbol;
+		std::vector<std::string> vtable;
+		// The destroy() functions to run, in order, when an object goes away:
+		// its class's own, then its parent's, and so on. Empty: none.
+		std::vector<std::string> destroyChain;
 
 		const StructField* find(const std::string& fieldName) const {
 			for (const auto& field : fields)
@@ -160,6 +186,12 @@ namespace Fractal {
 			for (const auto& method : methods)
 				if (method.name == methodName) return &method;
 			return nullptr;
+		}
+		// This class, or one it inherits from (directly or not), is `other`.
+		bool isOrDerivesFrom(const StructLayout* other) const {
+			for (const StructLayout* l = this; l; l = l->parent)
+				if (l == other) return true;
+			return false;
 		}
 	};
 
@@ -468,12 +500,19 @@ namespace Fractal {
 		int64_t offset;
 		Size size;
 		int64_t value;
+		// Not empty: the piece is the address of this symbol (a vtable), not
+		// `value`.
+		std::string symbol{};
 	};
 
-	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value)>;
+	// `symbol` not empty: the scalar is that symbol's address (a vtable
+	// pointer, 8 bytes) and `value` is 0.
+	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value,
+	                                          const std::string& symbol)>;
 
 	// Calls `fn` for every scalar with an initial value inside an object (or
 	// array of objects) of `type` placed at byte `base`, in memory order.
+	// Objects of classes with virtual methods include their vtable pointer.
 	inline void forEachInitialValue(const TypePtr& type, int64_t base, const InitialValueFn& fn) {
 		if (isArrayType(type)) {
 			auto array = static_pointer_cast<const ArrayType>(type);
@@ -485,11 +524,14 @@ namespace Fractal {
 		}
 		const StructLayout* layout = structLayout(type);
 		if (!layout) return;
+		static const std::string none;
 		for (const auto& field : layout->fields) {
-			if (!field.initial.empty()) {
+			if (!field.initialSymbol.empty()) {
+				fn(base + field.offset, Size::QWord, 0, field.initialSymbol);
+			} else if (!field.initial.empty()) {
 				Size size = typeSize(leafElementType(field.type));
 				for (size_t k = 0; k < field.initial.size(); k++)
-					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k], none);
 			} else {
 				forEachInitialValue(field.type, base + field.offset, fn);
 			}

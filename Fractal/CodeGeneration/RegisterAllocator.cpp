@@ -55,6 +55,7 @@ std::vector<uint32_t> uses(const IR::Instruction& in) {
         // are never allocated anyway).
         break;
     case Op::Call:
+        add(in.a); // a call through a function's address
         for (const auto& arg : in.args) add(arg);
         break;
     default:

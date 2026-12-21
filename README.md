@@ -186,7 +186,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -633,6 +633,121 @@ let g: Counter;              // a class whose init() takes no arguments: runs it
   error).
 - Globals of a class with `init()` aren't supported (it would have to run
   before the program).
+
+#### Inheritance
+
+```frc
+class Shape {
+    public id: i32 = 7;
+    private area2: i64 = 0;
+    public setArea(a: i64) { area2 = a * 2; }
+    public area(): i64 { return area2 / 2; }
+}
+
+class Rect inherits Shape {
+    public w: i64 = 0;
+    public h: i64 = 0;
+    public fill() { setArea(w * h); }     // an inherited method, by name
+}
+
+fn areaOf(s: (Shape)): i64 { return s->area(); }
+
+let r = Rect { w: 3, h: 4 };              // id is 7: Shape's initial value
+r.fill();
+areaOf(&r);                               // 12: a (Rect) is a (Shape)
+```
+
+- `class Child inherits Parent` gives the child every field and method of
+  its parent, and of the parent's parent, and so on. Only one parent per
+  class. The parent can be a generic instance (`inherits List<i32>`), and a
+  generic class can inherit (`class Named<T> inherits Box<T>`).
+- **Layout:** a child's object starts with its parent's whole object (same
+  offsets, padding included), then its own fields. A `(Child)` pointer
+  converts implicitly to a pointer to any class it inherits from. Nothing
+  converts the other way, and objects don't convert by value (`let s: Shape
+  = r;` is an error).
+- **Methods:** an inherited method is the parent's own function
+  (`r.area()` is `Shape.area(&r)`), so it only sees the parent's part of the
+  object. A child can't redefine an inherited field, or an inherited method
+  that isn't virtual.
+- **Private members** are usable only inside the methods of the class that
+  declares them, not those of classes inheriting them (`Rect` reaches
+  `area2` only through `setArea` and `area`).
+
+#### Virtual methods and `super`
+
+```frc
+class Shape {
+    public virtual area(): i64 { return 0; }
+    public virtual name(): i32 { return 1; }
+    public describe(): i64 { return area() * 10 + i64(name()); }   // runs the object's area()
+}
+
+class Rect inherits Shape {
+    public w: i64 = 0;
+    public h: i64 = 0;
+    public override area(): i64 { return w * h; }
+    public override name(): i32 { return super.name() + 1; }       // Shape's name(), plus one
+}
+
+let r = Rect { w: 3, h: 4 };
+let s: (Shape) = &r;
+s->area();                                // 12: Rect's area, through a (Shape)
+r.describe();                             // 122
+```
+
+- `public virtual f()` can be replaced in a class that inherits it with
+  `public override f()`, which must take the same parameters, return the
+  same type and keep the same access (public or private). An override is
+  virtual too, so its own children can override it again. `override`
+  without an inherited virtual method to replace is an error, and so is
+  redefining a virtual method without `override`.
+- **Which version runs:** through a pointer (`s->area()`, and a member's
+  name alone inside a method, which is `this->area()`), through `@p` or
+  `p[i]`, the version of the object's own class, looked up when the call
+  runs. On a variable, field or array element (`r.area()`), whose class is
+  known exactly, the call goes straight to that class's version.
+- **`super.f(args)`**, inside a method of a class that inherits, calls the
+  parent's version of `f` (its own or the one it inherits) on the same
+  object, without looking it up: an override can build on what it
+  replaces. `super` reaches methods only.
+- **Objects:** a class with virtual methods (its own or inherited) has a
+  hidden 8-byte field, a pointer to its class's table of virtual methods
+  (the vtable). The first class in the chain to declare a virtual method
+  places it, aligned to 8, after its parent's fields, and every class below
+  it uses the same spot. Every new object gets its class's table; copying an
+  object sets the copy's table to the copy's class (`let plain: Shape = @s;`
+  of a `Rect` is a plain `Shape`). Such classes are no longer laid out like
+  the matching C struct.
+- While a parent's `init()` runs for a child's object, virtual calls already
+  run the child's versions (the object's class is set before any `init()`).
+
+#### Constructors and destructors of children
+
+```frc
+class Buffer {
+    public size: i64;
+    public init(size: i64) { this->size = size; }
+    public destroy() { }
+}
+class Named inherits Buffer {
+    public name: str;
+    public init(name: str, size: i64) { super.init(size); this->name = name; }
+    public destroy() { }              // runs first, then Buffer's
+}
+class Plain inherits Buffer { }       // Plain(16): Buffer's init()
+```
+
+- **`init()`:** a child without its own `init()` is made with its parent's
+  (`Plain(16)`). A child's own `init()` runs its parent's first: written as
+  `super.init(args);`, which must be its first statement, or added by itself
+  when the parent's `init()` takes no arguments (one that takes arguments
+  makes it an error to leave out). `super.init` can't appear anywhere else.
+- **`destroy()`:** a child's object runs its class's own `destroy()`, then
+  its parent's, and so on up to the first class; a class without its own
+  just runs its ancestors'. `super.destroy()` is an error.
+- `init()` and `destroy()` can't be `virtual` or `override`. A child of a
+  class with `destroy()` is never copied either (see above).
 
 #### How objects are passed
 

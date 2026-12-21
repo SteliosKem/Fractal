@@ -1,0 +1,83 @@
+// Virtual methods, edge cases: a vtable added below a class without one,
+// objects with vtables in the data section, in arrays, in fields and
+// returned by value; generic parents and children; a private override; an
+// inherited destroy(). Exits with 42.
+<define>
+// A parent without virtual methods; the child adds the vtable after its fields.
+class Plain { public a: i32 = 1; }
+class Animal inherits Plain {
+    public legs: i64 = 4;
+    public virtual sound(times: i64): i64 { return times; }
+    private virtual secret(): i64 { return 5; }
+    public reveal(): i64 { return secret(); }
+    public virtual clone(): Vec { return Vec { x: 1, y: 2 }; }   // returns an object
+}
+class Dog inherits Animal {
+    private override secret(): i64 { return 50; }
+    public override sound(times: i64): i64 { return times * 100 + legs; }
+    public override clone(): Vec { return Vec { x: 10, y: 20 }; }
+}
+class Vec { public x: i64; public y: i64; }
+
+// Generic classes with virtual methods.
+class Box<T> {
+    public value: T;
+    public virtual get(): T { return value; }
+}
+class Doubled inherits Box<i64> {
+    public override get(): i64 { return value * 2; }
+}
+class Tripled<T> inherits Box<T> {
+    public override get(): T { return value * 3; }
+}
+
+class Holder { public pet: Dog; public n: i32 = 7; }
+
+let globalDog: Dog;                              // in the data: its vtable pointer too
+let globalDogs: [Dog, 2];
+let literalDog = Dog { legs: 3 };
+
+fn hear(a: (Animal), t: i64): i64 { return a->sound(t); }
+fn makeDog(): Dog { let d: Dog; d.legs = 6; return d; }
+
+let count: i64 = 0;
+class Res {
+    public destroy() { count = count + 1; }
+}
+class SubRes inherits Res { public x: i32 = 0; }   // only the parent's destroy
+fn useRes() { let r: SubRes; }
+<!define>
+
+let d: Dog;
+if hear(&d, 2) != 204 => return 1;
+let a: (Animal) = &d;
+if a->reveal() != 50 => return 2;
+let v = a->clone();
+if v.x != 10 or v.y != 20 => return 3;
+if hear(&globalDog, 1) != 104 => return 4;
+if hear(&globalDogs[1], 1) != 104 => return 5;
+if hear(&literalDog, 1) != 103 => return 6;
+let many: [Dog, 100];
+if hear(&many[99], 1) != 104 => return 7;
+let h: Holder;
+if hear(&h.pet, 3) != 304 => return 8;
+let m = makeDog();
+if hear(&m, 1) != 106 => return 9;
+let an: Animal;
+if hear(&an, 7) != 7 => return 10;
+if an.reveal() != 5 => return 11;
+
+let b: Doubled;
+b.value = 4;
+let bp: (Box<i64>) = &b;
+if bp->get() != 8 => return 12;
+let t: Tripled<i64>;
+t.value = 5;
+let tp: (Box<i64>) = &t;
+if tp->get() != 15 => return 13;
+
+useRes();
+useRes();
+if count != 2 => return 14;
+if d.a != 1 => return 15;
+return 42;
