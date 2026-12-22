@@ -869,6 +869,8 @@ namespace Fractal {
 		// A standard library file: definitions only (no top-level code), and
 		// its functions are left out of programs that don't use them.
 		bool isLibrary{ false };
+		// A package's file (a library from the project's packages).
+		bool isPackage{ false };
 		// After combineFiles: every `test` of the program, in source order.
 		std::vector<TestCase> tests{};
 	};

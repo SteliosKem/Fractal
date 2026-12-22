@@ -17,6 +17,9 @@ add_executable(fractal_tests
     test_debug.cpp
     test_std.cpp
     test_tests.cpp
+    test_codes.cpp
+    test_lsp.cpp
+    test_packages.cpp
 )
 
 target_link_libraries(fractal_tests PRIVATE FractalCore)

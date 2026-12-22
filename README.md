@@ -80,6 +80,9 @@ Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
 Fractal test                       Build and run the tests of the project in the cwd
 Fractal test -f <file>             Build and run the tests of a single file
+Fractal explain <code>             What an error code (E0010, W0001) means
+Fractal explain --all              Every code (with --json: a JSON array)
+Fractal lsp                        A language server on stdin/stdout, for editors
 
 Options:
   -v, --verbose          Print tokens, AST, IR, register assignment and asm
@@ -109,6 +112,10 @@ By default errors and warnings go to stderr as text, located as
 underlined, any notes (e.g. where a duplicate name was first defined) and a
 summary line. Colors are used only on a terminal.
 
+Each error and warning has a code, shown as `Error[E0010]: Undefined name 'y'`.
+`Fractal explain E0010` (or `e10`) prints what it means, with an example and
+the usual fix; `Fractal explain --all` lists every code.
+
 #### Machine-readable diagnostics (JSON)
 
 With `--json` (or `--diagnostics-format json`) the compiler prints exactly
@@ -128,6 +135,7 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
       "severity": "error",
       "stage": "analyzer",
       "message": "Variable 'x' is already defined in local scope",
+      "code": "E0012",
       "file": "/abs/path/src/main.frc",
       "range": {
         "start": { "line": 4, "column": 9, "offset": 49 },
@@ -158,6 +166,7 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
 | `diagnostics` | Sorted: diagnostics without a file first, then by file and position. |
 | `severity` | `"error"` or `"warning"`. |
 | `stage` | Which pass reported it: `lexer`, `parser`, `analyzer`, `codegen` or `build` (configuration, missing files, `nasm`/`gcc`). |
+| `code` | The error code (`E0012`, `W0001`), or absent for a message without one. `Fractal explain <code> --json` gives `code`, `title` and `explanation`. |
 | `file` | Absolute path, or `null` when the diagnostic has no location. Usually the source file; configuration errors point into `build_config.json`. |
 | `range` | `null` or `start`/`end`. `line` and `column` are 1-based; `offset` is a 0-based byte offset into the file. `end` is exclusive, so the range covers bytes `[start.offset, end.offset)`; it can be empty (e.g. "expected ';'" at end of file). Columns count bytes, and a tab counts as one. |
 | `sourceLine` | The whole line `range.start` is on, without its line ending. |
@@ -193,11 +202,57 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. `doc` is its documentation: the `///` lines right above it, without the `///` (and one space), joined with line breaks. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
 Ranges use the same format as diagnostics' ranges.
+
+### Language server (`Fractal lsp`)
+
+`Fractal lsp` speaks the Language Server Protocol on stdin/stdout, so any
+editor with an LSP client gets:
+
+- **Diagnostics** as you type: each change runs the same check as
+  `--check --symbols`, in process, with the editor's unsaved text (open
+  files are read from the editor, the rest from disk). A file of a project
+  (a folder with build_config.json whose sources contain it) is checked
+  with the whole project, and every file's problems are published. Each
+  diagnostic has its `code` (`Fractal explain <code>`) and its notes as
+  related information.
+- **Go to Definition**, **Find References** (across the project's files),
+  **Hover** (the definition as Fractal, its type and its `///` doc), the
+  file's **symbols** (functions, classes, methods, fields, enums, globals,
+  tests) and **Rename** (refused for keywords, C functions, and a file's
+  own code — rename the file).
+
+Positions are LSP's (0-based, UTF-16); documents are synced whole
+(`"change": 1`). Single files are checked without the standard library
+unless the client's `initializationOptions` say `{"singleFileStd": true}`.
+
+Neovim (0.11+):
+
+```lua
+vim.filetype.add({ extension = { frc = "fractal" } })
+vim.lsp.config("fractal", { cmd = { "Fractal", "lsp" }, filetypes = { "fractal" }, root_markers = { "build_config.json" } })
+vim.lsp.enable("fractal")
+```
+
+Helix (`languages.toml`):
+
+```toml
+[language-server.fractal]
+command = "Fractal"
+args = ["lsp"]
+
+[[language]]
+name = "fractal"
+scope = "source.fractal"
+file-types = ["frc"]
+roots = ["build_config.json"]
+comment-token = "//"
+language-servers = ["fractal"]
+```
 
 ### Quick start — your first project
 
@@ -246,6 +301,37 @@ file under `src/` (subfolders included) is part of the program too; see
 | `BuildPath`    | Output directory for intermediate `.asm`/`.o` and binaries. |
 | `Architecture` | `x86_64-intel-win` or `x86_64-intel-mac`.                   |
 | `Std`          | Optional. `true`: compile with the [standard library](#standard-library). `Fractal create` sets it. |
+| `Packages`     | Optional. The project's [packages](#packages): `{"name": {"git": url, "rev": tag/branch/commit}}`. `Fractal add` writes it. |
+| `PackagesPath` | Optional. Where packages are cloned (default `packages`), relative to the project root or absolute. |
+
+### Packages
+
+A package is Fractal code from a git repository: a library of definitions
+(functions, classes, enums) the program can use.
+
+```sh
+Fractal add https://github.com/me/vec-math.git            # newest commit
+Fractal add https://github.com/me/vec-math.git --rev v1.2 # a tag, branch or commit
+Fractal add <url> --name vec                               # another name
+Fractal fetch                                              # after a clone of the project
+Fractal remove vec-math
+```
+
+- `add` clones the repository into `packages/<name>`, lists it in
+  build_config.json and pins the exact commit in `fractal.lock`. Commit
+  build_config.json and fractal.lock; ignore `packages/` (like
+  `node_modules`).
+- `fetch` makes every package's folder match fractal.lock (cloning what's
+  missing), so everyone builds the same code; a package added by hand to
+  build_config.json is pinned at what it fetched. Building never fetches:
+  a package that isn't there is an error that says to run `Fractal fetch`.
+- A package's sources are its own SourcePath (if it has a build_config.json;
+  its main file, its own program, is left out), else its `src/`, else its
+  folder. They're compiled like the standard library: definitions only
+  (`Package files can only contain definitions`), and only what the
+  program uses ends up in it. Packages of packages aren't fetched.
+- Private repositories work through git's own credentials; git is never
+  left waiting for a password (`GIT_TERMINAL_PROMPT=0`).
 
 ---
 
@@ -288,6 +374,9 @@ return 0;                   // the exit code; without it the program exits with 
 - Encoding: UTF-8
 - Single-line comments: `// ...`
 - Multi-line comments: `/* ... */`
+- Doc comments: `/// ...` lines right above a definition (function, method,
+  class, field, enum, global, constant, local) document it. They're ordinary
+  comments to the compiler; `--symbols` gives them to editors as `doc`.
 
 ### File structure
 

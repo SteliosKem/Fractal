@@ -7,7 +7,7 @@
 
 <define>
 
-// C's FILE, used through (File) pointers (fopen, fdopen, fprintf, ...).
+/// C's FILE, used through (File) pointers (fopen, fdopen, fprintf, ...).
 class File { }
 
 // -- Printing -----------------------------------------------------------------
@@ -36,7 +36,7 @@ fn printlnFloat(x: f64) {
     printf("%g\n", x);
 }
 
-// The number at the start of `text` (0.0 if there is none).
+/// The number at the start of `text` (0.0 if there is none).
 fn parseFloat(text: str): f64 {
     return strtod(text, &null);
 }
@@ -57,7 +57,7 @@ fn newline() {
 
 // -- Errors -------------------------------------------------------------------
 
-// Prints "panic: <message>" to stderr and stops the program with exit code 1.
+/// Prints "panic: <message>" to stderr and stops the program with exit code 1.
 fn panic(message: str) {
     let err = fdopen(2, "w");
     fprintf(err, "panic: %s\n", message);
@@ -65,15 +65,15 @@ fn panic(message: str) {
     exit(1);
 }
 
-// Panics with `message` unless `condition` holds.
+/// Panics with `message` unless `condition` holds.
 fn assert(condition: bool, message: str) {
     if !condition => panic(message);
 }
 
 // -- Integer math -------------------------------------------------------------
 
-// The smaller / larger of two numbers (of any one type: min(3, 9),
-// min(1.5, x), ...).
+/// The smaller / larger of two numbers (of any one type: min(3, 9),
+/// min(1.5, x), ...).
 fn min<T>(a: T, b: T): T {
     if a < b => return a;
     return b;
@@ -84,25 +84,25 @@ fn max<T>(a: T, b: T): T {
     return b;
 }
 
-// `x`, kept between `low` and `high`.
+/// `x`, kept between `low` and `high`.
 fn clamp<T>(x: T, low: T, high: T): T {
     return min(max(x, low), high);
 }
 
-// The size of a T in bytes (a (T) pointer moves by it).
+/// The size of a T in bytes (a (T) pointer moves by it).
 fn sizeOf<T>(): i64 {
     let none: (T) = &null;
     return i64(none + 1);
 }
 
-// -1, 0 or 1.
+/// -1, 0 or 1.
 fn sign(x: i64): i64 {
     if x > 0 => return 1;
     if x < 0 => return -1;
     return 0;
 }
 
-// `base` to the power `exponent` (exponent >= 0; overflow wraps).
+/// `base` to the power `exponent` (exponent >= 0; overflow wraps).
 fn power(base: i64, exponent: i64): i64 {
     let result: i64 = 1;
     while exponent > 0 => {
@@ -113,7 +113,7 @@ fn power(base: i64, exponent: i64): i64 {
     return result;
 }
 
-// Greatest common divisor (always >= 0).
+/// Greatest common divisor (always >= 0).
 fn gcd(a: i64, b: i64): i64 {
     a = llabs(a);
     b = llabs(b);
@@ -125,13 +125,13 @@ fn gcd(a: i64, b: i64): i64 {
     return a;
 }
 
-// Least common multiple (0 if either is 0).
+/// Least common multiple (0 if either is 0).
 fn lcm(a: i64, b: i64): i64 {
     if a == 0 or b == 0 => return 0;
     return llabs(a / gcd(a, b) * b);
 }
 
-// The integer square root: the largest r with r * r <= n (0 for n < 1).
+/// The integer square root: the largest r with r * r <= n (0 for n < 1).
 fn isqrt(n: i64): i64 {
     if n < 2 => return max(n, 0);
     let x = n;
@@ -154,14 +154,14 @@ fn isPrime(n: i64): bool {
 }
 // -- Randomness and time ----------------------------------------------------------
 
-// A random integer from `low` to `high` (inclusive). Call seedRandom() first
-// for different numbers on each run.
+/// A random integer from `low` to `high` (inclusive). Call seedRandom() first
+/// for different numbers on each run.
 fn randomInt(low: i64, high: i64): i64 {
     if high <= low => return low;
     return low + randomBits() % (high - low + 1);
 }
 
-// A random number from 0 up to (not including) 1.
+/// A random number from 0 up to (not including) 1.
 fn randomFloat(): f64 {
     return f64(randomBits() % 1000000007) / 1000000007.0;
 }
@@ -170,7 +170,7 @@ fn randomBool(): bool {
     return randomBits() % 2 == 1;
 }
 
-// 45 random bits (rand() may give only 15 at a time, as on Windows).
+/// 45 random bits (rand() may give only 15 at a time, as on Windows).
 fn randomBits(): i64 {
     let bits: i64 = rand() & 32767;
     bits = (bits << 15) | (rand() & 32767);
@@ -181,30 +181,30 @@ fn seedRandom() {
     srand(i32(time(&null)));
 }
 
-// The same numbers on each run, for a given seed.
+/// The same numbers on each run, for a given seed.
 fn seedRandomWith(seed: i64) {
     srand(i32(seed));
 }
 
-// Seconds since 1970.
+/// Seconds since 1970.
 fn now(): i64 {
     return time(&null);
 }
 
-// C's struct timespec (for timespec_get).
+/// C's struct timespec (for timespec_get).
 class TimeSpec {
     public seconds: i64 = 0;
     public nanoseconds: i64 = 0;
 }
 
-// Milliseconds since 1970.
+/// Milliseconds since 1970.
 fn millis(): i64 {
     let spec: TimeSpec;
     timespec_get(&spec, 1);
     return spec.seconds * 1000 + spec.nanoseconds / 1000000;
 }
 
-// Measures time: start(), then elapsedMillis() / elapsedSeconds().
+/// Measures time: start(), then elapsedMillis() / elapsedSeconds().
 class Stopwatch {
     private started: TimeSpec;
 
@@ -226,18 +226,18 @@ class Stopwatch {
 
 // -- More math --------------------------------------------------------------------
 
-// `x` without its sign (any number type).
+/// `x` without its sign (any number type).
 fn absolute<T>(x: T): T {
     if x < T(0) => return -x;
     return x;
 }
 
-// Whether `x` is from `low` to `high` (inclusive).
+/// Whether `x` is from `low` to `high` (inclusive).
 fn between<T>(x: T, low: T, high: T): bool {
     return !(x < low) and !(high < x);
 }
 
-// Swaps the values two pointers point to: swap(&a, &b).
+/// Swaps the values two pointers point to: swap(&a, &b).
 fn swap<T>(a: (T), b: (T)) {
     let kept = @a;
     @a = @b;
@@ -252,7 +252,7 @@ fn isOdd(n: i64): bool {
     return n % 2 != 0;
 }
 
-// n! (overflows past 20!).
+/// n! (overflows past 20!).
 fn factorial(n: i64): i64 {
     let result: i64 = 1;
     let i: i64 = 2;
@@ -263,7 +263,7 @@ fn factorial(n: i64): i64 {
     return result;
 }
 
-// The n-th Fibonacci number (fibonacci(0) is 0, fibonacci(1) is 1).
+/// The n-th Fibonacci number (fibonacci(0) is 0, fibonacci(1) is 1).
 fn fibonacci(n: i64): i64 {
     let a: i64 = 0;
     let b: i64 = 1;
@@ -277,7 +277,7 @@ fn fibonacci(n: i64): i64 {
     return a;
 }
 
-// How many decimal digits `n` has (1 for 0; the sign isn't counted).
+/// How many decimal digits `n` has (1 for 0; the sign isn't counted).
 fn digitCount(n: i64): i64 {
     let digits: i64 = 1;
     while n >= 10 or n <= -10 => {
@@ -299,17 +299,17 @@ fn toDegrees(radians: f64): f64 {
     return radians * 180.0 / pi();
 }
 
-// The value a fraction `t` of the way from `a` to `b`.
+/// The value a fraction `t` of the way from `a` to `b`.
 fn lerp(a: f64, b: f64, t: f64): f64 {
     return a + (b - a) * t;
 }
 
-// Whether `a` and `b` differ by at most `tolerance`.
+/// Whether `a` and `b` differ by at most `tolerance`.
 fn approxEqual(a: f64, b: f64, tolerance: f64): bool {
     return fabs(a - b) <= tolerance;
 }
 
-// `x` rounded to `decimals` places.
+/// `x` rounded to `decimals` places.
 fn roundTo(x: f64, decimals: i64): f64 {
     let scale = pow(10.0, f64(decimals));
     return round(x * scale) / scale;

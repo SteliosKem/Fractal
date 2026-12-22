@@ -147,7 +147,7 @@ bool combineFiles(std::vector<ProgramFile>& files, size_t mainIndex, ProgramFile
 		if (!file.statements.empty() || file.expects) {
 			Position at = file.codePosition;
 			if (at.sourceFilePath.empty()) at.sourceFilePath = file.sourcePath;
-			errorHandler->reportError({ "Standard library files can only contain definitions", at });
+			errorHandler->reportError({ file.isPackage ? "Package files can only contain definitions" : "Standard library files can only contain definitions", at });
 			ok = false;
 		}
 		for (auto& definition : file.definitions) {

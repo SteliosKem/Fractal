@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include "Sequence.h"
+#include "Sequence/Packages.h"
 #include "Utilities.h"
 
 #include "Analysis/SemanticAnalyzer.h"
@@ -285,7 +286,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             const BuildOptions &options,
                             ErrorHandler &errorHandler,
                             std::filesystem::path &produced,
-                            const std::vector<std::filesystem::path> &libraries = {}) {
+                            const std::vector<std::filesystem::path> &libraries = {},
+                            const std::vector<std::filesystem::path> &packages = {}) {
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation && !options.debugInfo);
@@ -301,6 +303,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     bool parsed = true;
     std::vector<std::filesystem::path> all = sources;
     all.insert(all.end(), libraries.begin(), libraries.end());
+    // Packages are libraries too: definitions only, kept only where used.
+    all.insert(all.end(), packages.begin(), packages.end());
     for (size_t i = 0; i < all.size(); i++) {
         const auto &source = all[i];
         const bool library = i >= sources.size();
@@ -315,6 +319,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
         files.push_back(std::move(parser.program()));
         files.back().sourcePath = source;
         files.back().isLibrary = library;
+        files.back().isPackage = i >= sources.size() + libraries.size();
     }
     semanticAnalyzer.setLibraryFiles({libraries.begin(), libraries.end()});
     if (!parsed || errorHandler.hasErrors()) return false;
@@ -362,7 +367,11 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     std::error_code absError;
     std::filesystem::path absoluteRoot = std::filesystem::absolute(
         sourceRoot.empty() ? sourceFile.parent_path() : sourceRoot, absError);
-    if (options.debugInfo) emitter.setDebugLines(absoluteRoot, libraries);
+    if (options.debugInfo) {
+        std::vector<std::filesystem::path> notOurs = libraries;
+        notOurs.insert(notOurs.end(), packages.begin(), packages.end());
+        emitter.setDebugLines(absoluteRoot, notOurs);
+    }
     std::string asmOutput = emitter.emit(&codeGenerator.instructions(),
                                          codeGenerator.genObjects(), platform);
     if (options.verbose) std::cout << asmOutput;
@@ -455,9 +464,10 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
 
         Project project{};
         std::string config = readFile(configPath);
+        json configDoc;
         try {
-            json doc = json::parse(config);
-            doc.get_to(project);
+            configDoc = json::parse(config);
+            configDoc.get_to(project);
         } catch (const json::parse_error &e) {
             // Malformed JSON: point at the byte where parsing failed.
             Error error{"Invalid build_config.json: " + std::string(e.what()),
@@ -518,8 +528,14 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
                 return false;
             }
         }
+        std::string packageError;
+        std::vector<std::filesystem::path> packages = packageSources(projectDir, configDoc, packageError);
+        if (!packageError.empty()) {
+            errorHandler.reportError({packageError, Position{}});
+            return false;
+        }
         return compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced,
-                               libraries);
+                               libraries, packages);
     });
 }
 

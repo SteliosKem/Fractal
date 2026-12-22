@@ -26,7 +26,7 @@ fn contains(text: str, part: str): bool {
     return strstr(text, part) != &null;
 }
 
-// A new string: `a` followed by `b`.
+/// A new string: `a` followed by `b`.
 fn concat(a: str, b: str): str {
     let joined: str = malloc(strlen(a) + strlen(b) + 1);
     strcpy(joined, a);
@@ -34,7 +34,7 @@ fn concat(a: str, b: str): str {
     return joined;
 }
 
-// A new string: `text` `times` times.
+/// A new string: `text` `times` times.
 fn repeat(text: str, times: i64): str {
     let result: str = malloc(strlen(text) * max(times, 0) + 1);
     memset(result, 0, 1);
@@ -46,19 +46,19 @@ fn repeat(text: str, times: i64): str {
     return result;
 }
 
-// A new string with `n` in decimal.
+/// A new string with `n` in decimal.
 fn intToStr(n: i64): str {
     let text: str = malloc(24);
     snprintf(text, 24, "%lld", n);
     return text;
 }
 
-// The number at the start of `text` (0 if there is none).
+/// The number at the start of `text` (0 if there is none).
 fn parseInt(text: str): i64 {
     return strtoll(text, &null, 10);
 }
 
-// A new string: the first `count` bytes of `text` (or all of it).
+/// A new string: the first `count` bytes of `text` (or all of it).
 fn prefix(text: str, count: i64): str {
     let n = clamp(count, 0, strlen(text));
     let result: str = malloc(n + 1);
@@ -68,7 +68,7 @@ fn prefix(text: str, count: i64): str {
     return result;
 }
 
-// The parts of `text` between `separator`s, as new strings in a StrList.
+/// The parts of `text` between `separator`s, as new strings in a StrList.
 fn split(text: str, separator: str): StrList {
     let parts: StrList;
     let step = strlen(separator);
@@ -88,7 +88,7 @@ fn split(text: str, separator: str): StrList {
     }
 }
 
-// A new string: `text` in upper case (ASCII letters).
+/// A new string: `text` in upper case (ASCII letters).
 fn toUpper(text: str): str {
     let result = strdup(text);
     let i: i64 = 0;
@@ -99,7 +99,7 @@ fn toUpper(text: str): str {
     return result;
 }
 
-// A new string: `text` in lower case (ASCII letters).
+/// A new string: `text` in lower case (ASCII letters).
 fn toLower(text: str): str {
     let result = strdup(text);
     let i: i64 = 0;
@@ -110,7 +110,7 @@ fn toLower(text: str): str {
     return result;
 }
 
-// A new string: `text` without spaces, tabs and newlines at either end.
+/// A new string: `text` without spaces, tabs and newlines at either end.
 fn trim(text: str): str {
     let start: i64 = 0;
     while text[start] != 0 and isspace(text[start]) != 0 => start += 1;
@@ -120,7 +120,7 @@ fn trim(text: str): str {
     return prefix(rest + start, end - start);
 }
 
-// The index of the first `c` in `text`, or -1.
+/// The index of the first `c` in `text`, or -1.
 fn indexOfChar(text: str, c: u8): i64 {
     let i: i64 = 0;
     while text[i] != 0 => {
@@ -167,7 +167,7 @@ class StringBuilder {
         else append("false");
     }
 
-    // A character given by its code (e.g. 65 or 'A').
+    /// A character given by its code (e.g. 65 or 'A').
     public appendChar(c: i32) {
         reserve(used + 2);
         text[used] = u8(c);
@@ -175,7 +175,7 @@ class StringBuilder {
         used += 1;
     }
 
-    // `part`, `times` times.
+    /// `part`, `times` times.
     public appendRepeated(part: str, times: i64) {
         let i: i64 = 0;
         while i < times => {
@@ -192,14 +192,14 @@ class StringBuilder {
         return used == 0;
     }
 
-    // The text so far. It belongs to the builder: use toOwned() for a copy
-    // to keep after release().
+    /// The text so far. It belongs to the builder: use toOwned() for a copy
+    /// to keep after release().
     public toStr(): str {
         reserve(1);
         return text;
     }
 
-    // A new string with the text so far (free() it).
+    /// A new string with the text so far (free() it).
     public toOwned(): str {
         return strdup(toStr());
     }
@@ -233,7 +233,7 @@ class StrList {
     private count: i64 = 0;
     private capacity: i64 = 0;
 
-    // Adds `value` (the list takes it: it's freed with the list).
+    /// Adds `value` (the list takes it: it's freed with the list).
     public push(value: str) {
         if count == capacity => {
             let size = max(capacity * 2, 8);
@@ -244,12 +244,12 @@ class StrList {
         count += 1;
     }
 
-    // Adds a copy of `value`.
+    /// Adds a copy of `value`.
     public pushCopy(value: str) {
         push(strdup(value));
     }
 
-    // Removes and returns the last string (now the caller's to free).
+    /// Removes and returns the last string (now the caller's to free).
     public pop(): str {
         if count == 0 => panic("pop() on an empty StrList");
         count -= 1;
@@ -261,7 +261,7 @@ class StrList {
         return items[index];
     }
 
-    // Replaces the string at `index` (the old one is freed).
+    /// Replaces the string at `index` (the old one is freed).
     public set(index: i64, value: str) {
         check(index);
         free(items[index]);
@@ -276,7 +276,7 @@ class StrList {
         return count == 0;
     }
 
-    // The first index holding a string equal to `value`, or -1.
+    /// The first index holding a string equal to `value`, or -1.
     public indexOf(value: str): i64 {
         let i: i64 = 0;
         while i < count => {
@@ -290,7 +290,7 @@ class StrList {
         return indexOf(value) >= 0;
     }
 
-    // A new string: every item, with `separator` between them.
+    /// A new string: every item, with `separator` between them.
     public join(separator: str): str {
         let builder: StringBuilder;
         let i: i64 = 0;
@@ -302,7 +302,7 @@ class StrList {
         return builder.toStr();
     }
 
-    // Alphabetical order (by byte values).
+    /// Alphabetical order (by byte values).
     public sort() {
         let i: i64 = 1;
         while i < count => {
@@ -329,7 +329,7 @@ class StrList {
         }
     }
 
-    // Frees every string; the list is empty afterwards.
+    /// Frees every string; the list is empty afterwards.
     public clear() {
         let i: i64 = 0;
         while i < count => {
@@ -339,7 +339,7 @@ class StrList {
         count = 0;
     }
 
-    // Frees every string and the list's memory.
+    /// Frees every string and the list's memory.
     public release() {
         clear();
         free(items);
@@ -354,7 +354,7 @@ class StrList {
 
 // -- More string functions ----------------------------------------------------------
 
-// The index of the first `part` in `text`, or -1.
+/// The index of the first `part` in `text`, or -1.
 fn indexOf(text: str, part: str): i64 {
     let found: (null) = strstr(text, part);
     if found == &null => return -1;
@@ -362,7 +362,7 @@ fn indexOf(text: str, part: str): i64 {
     return found - start;
 }
 
-// The index of the last `part` in `text`, or -1.
+/// The index of the last `part` in `text`, or -1.
 fn lastIndexOf(text: str, part: str): i64 {
     let n = strlen(text);
     let m = strlen(part);
@@ -375,7 +375,7 @@ fn lastIndexOf(text: str, part: str): i64 {
     return -1;
 }
 
-// The index of the last `c` in `text`, or -1.
+/// The index of the last `c` in `text`, or -1.
 fn lastIndexOfChar(text: str, c: u8): i64 {
     let i = strlen(text) - 1;
     while i >= 0 => {
@@ -385,7 +385,7 @@ fn lastIndexOfChar(text: str, c: u8): i64 {
     return -1;
 }
 
-// How many times `part` is in `text` (not overlapping).
+/// How many times `part` is in `text` (not overlapping).
 fn countOf(text: str, part: str): i64 {
     let step = strlen(part);
     if step == 0 => return 0;
@@ -398,7 +398,7 @@ fn countOf(text: str, part: str): i64 {
     return found;
 }
 
-// A new string: the bytes from `start` up to (not including) `end`.
+/// A new string: the bytes from `start` up to (not including) `end`.
 fn substring(text: str, start: i64, end: i64): str {
     let n = strlen(text);
     let from = clamp(start, 0, n);
@@ -407,7 +407,7 @@ fn substring(text: str, start: i64, end: i64): str {
     return prefix(rest + from, to - from);
 }
 
-// A new string: `text` with every `old` replaced by `new`.
+/// A new string: `text` with every `old` replaced by `new`.
 fn replace(text: str, old: str, new: str): str {
     let builder: StringBuilder;
     let step = strlen(old);
@@ -429,7 +429,7 @@ fn replace(text: str, old: str, new: str): str {
     return builder.toStr();
 }
 
-// A new string: `text` backwards (by bytes).
+/// A new string: `text` backwards (by bytes).
 fn reverseStr(text: str): str {
     let n = strlen(text);
     let result = strdup(text);
@@ -441,7 +441,7 @@ fn reverseStr(text: str): str {
     return result;
 }
 
-// A new string: `text` with `fill` added in front until it's `width` long.
+/// A new string: `text` with `fill` added in front until it's `width` long.
 fn padLeft(text: str, width: i64, fill: u8): str {
     let n = strlen(text);
     if n >= width => return strdup(text);
@@ -452,7 +452,7 @@ fn padLeft(text: str, width: i64, fill: u8): str {
     return result;
 }
 
-// A new string: `text` with `fill` added after it until it's `width` long.
+/// A new string: `text` with `fill` added after it until it's `width` long.
 fn padRight(text: str, width: i64, fill: u8): str {
     let n = strlen(text);
     if n >= width => return strdup(text);
@@ -464,7 +464,7 @@ fn padRight(text: str, width: i64, fill: u8): str {
     return result;
 }
 
-// A new string: `text` without spaces, tabs and newlines at the start.
+/// A new string: `text` without spaces, tabs and newlines at the start.
 fn trimStart(text: str): str {
     let start: i64 = 0;
     while text[start] != 0 and isspace(text[start]) != 0 => start += 1;
@@ -472,14 +472,14 @@ fn trimStart(text: str): str {
     return strdup(rest + start);
 }
 
-// A new string: `text` without spaces, tabs and newlines at the end.
+/// A new string: `text` without spaces, tabs and newlines at the end.
 fn trimEnd(text: str): str {
     let end = strlen(text);
     while end > 0 and isspace(text[end - 1]) != 0 => end -= 1;
     return prefix(text, end);
 }
 
-// Whether `text` is empty or only spaces, tabs and newlines.
+/// Whether `text` is empty or only spaces, tabs and newlines.
 fn isBlank(text: str): bool {
     let i: i64 = 0;
     while text[i] != 0 => {
@@ -489,7 +489,7 @@ fn isBlank(text: str): bool {
     return true;
 }
 
-// The same text, ignoring the case of ASCII letters.
+/// The same text, ignoring the case of ASCII letters.
 fn equalsIgnoreCase(a: str, b: str): bool {
     let i: i64 = 0;
     loop {
@@ -499,27 +499,27 @@ fn equalsIgnoreCase(a: str, b: str): bool {
     }
 }
 
-// A new string: `text` with its first letter in upper case.
+/// A new string: `text` with its first letter in upper case.
 fn capitalize(text: str): str {
     let result = strdup(text);
     if result[0] >= 'a' and result[0] <= 'z' => result[0] -= 32;
     return result;
 }
 
-// A new string with `x` (as printf's %g writes it).
+/// A new string with `x` (as printf's %g writes it).
 fn floatToStr(x: f64): str {
     let text: str = malloc(32);
     snprintf(text, 32, "%g", x);
     return text;
 }
 
-// A new string: "true" or "false".
+/// A new string: "true" or "false".
 fn boolToStr(b: bool): str {
     if b => return strdup("true");
     return strdup("false");
 }
 
-// A new string with the one character `c`.
+/// A new string with the one character `c`.
 fn charToStr(c: u8): str {
     let text: str = malloc(2);
     text[0] = c;
@@ -527,7 +527,7 @@ fn charToStr(c: u8): str {
     return text;
 }
 
-// The whole of `text` as an integer (spaces around it allowed), or None.
+/// The whole of `text` as an integer (spaces around it allowed), or None.
 fn tryParseInt(text: str): Option<i64> {
     let end: (u8) = &null;
     let value = strtoll(text, &end, 10);
@@ -536,7 +536,7 @@ fn tryParseInt(text: str): Option<i64> {
     return Option.Some(value);
 }
 
-// The whole of `text` as a number (spaces around it allowed), or None.
+/// The whole of `text` as a number (spaces around it allowed), or None.
 fn tryParseFloat(text: str): Option<f64> {
     let end: (u8) = &null;
     let value = strtod(text, &end);
@@ -545,7 +545,7 @@ fn tryParseFloat(text: str): Option<f64> {
     return Option.Some(value);
 }
 
-// The lines of `text` (without "\n" or "\r\n"), as new strings.
+/// The lines of `text` (without "\n" or "\r\n"), as new strings.
 fn lines(text: str): StrList {
     let parts = split(text, "\n");
     let i: i64 = 0;
@@ -560,8 +560,8 @@ fn lines(text: str): StrList {
     return parts;
 }
 
-// The words of `text` (separated by spaces, tabs and newlines), as new
-// strings.
+/// The words of `text` (separated by spaces, tabs and newlines), as new
+/// strings.
 fn words(text: str): StrList {
     let parts: StrList;
     let i: i64 = 0;

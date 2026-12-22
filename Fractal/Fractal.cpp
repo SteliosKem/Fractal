@@ -1,10 +1,18 @@
 #include "Fractal.h"
+#include "Error/Codes.h"
+#include "Lsp/Server.h"
+#include "Sequence/Packages.h"
+#include "json.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 
@@ -73,7 +81,43 @@ void printUsage() {
         << "  --filter <text>                   Only the tests whose name contains <text>\n"
         << "  --exact                           With --filter: the test named <text>\n"
         << "  -f <file>                         Compile a single .frc file\n"
-        << "  -f <file> -o <out_dir>            Compile to a custom output dir\n";
+        << "  -f <file> -o <out_dir>            Compile to a custom output dir\n"
+        << "  explain <code>                    What an error code (E0010, W0001) means\n"
+        << "  explain --all                     Every code; with --json as a JSON array\n"
+        << "  add <git-url> [--name <n>] [--rev <r>]  Add a package to the project in the cwd\n"
+        << "                                    (cloned into packages/, pinned in fractal.lock)\n"
+        << "  remove <name>                     Remove a package\n"
+        << "  fetch                             Get the project's packages at their locked commits\n"
+        << "  lsp                               A language server on stdin/stdout (LSP),\n"
+        << "                                    for editors\n";
+}
+
+// `Fractal explain E0010`, `Fractal explain --all [--json]`.
+int explain(const InputParser &input) {
+    const bool json = input.cmdOptionExists("--json");
+    auto asJson = [](const Fractal::ErrorCode &c) {
+        return nlohmann::ordered_json{{"code", c.code}, {"title", c.title}, {"explanation", c.explanation}};
+    };
+    if (input.cmdOptionExists("--all")) {
+        if (json) {
+            nlohmann::ordered_json all = nlohmann::ordered_json::array();
+            for (const auto &c : Fractal::allErrorCodes()) all.push_back(asJson(c));
+            std::cout << all.dump(2) << "\n";
+        } else {
+            for (const auto &c : Fractal::allErrorCodes()) std::cout << c.code << "  " << c.title << "\n";
+        }
+        return EXIT_SUCCESS;
+    }
+    const std::string code = input.positional(1);
+    const Fractal::ErrorCode *found = Fractal::findErrorCode(code);
+    if (!found) {
+        std::cerr << (code.empty() ? "Which code? Like: Fractal explain E0010" : "No error code '" + code + "'")
+                  << " (Fractal explain --all lists them)\n";
+        return EXIT_FAILURE;
+    }
+    if (json) std::cout << asJson(*found).dump(2) << "\n";
+    else std::cout << found->code << ": " << found->title << "\n\n" << found->explanation << "\n";
+    return EXIT_SUCCESS;
 }
 
 } // namespace
@@ -89,6 +133,37 @@ int main(int argc, char **argv) {
     if (input.cmdOptionExists("-h") || input.cmdOptionExists("--help")) {
         printUsage();
         return EXIT_SUCCESS;
+    }
+    if (std::string(argv[1]) == "explain") return explain(input);
+    // Packages: Fractal add <url> [--name n] [--rev r], remove <name>, fetch.
+    const std::string command = argv[1];
+    if (command == "add" || command == "remove" || command == "fetch") {
+        const std::filesystem::path project = std::filesystem::current_path();
+        // The URL or name: the first argument that isn't a flag or a flag's value.
+        std::string what;
+        for (int i = 2; i < argc && what.empty(); i++) {
+            const std::string arg = argv[i];
+            if (arg == "--name" || arg == "--rev") i++;
+            else if (!arg.empty() && arg[0] != '-') what = arg;
+        }
+        if (command != "fetch" && what.empty()) {
+            std::cerr << (command == "add" ? "Which repository? Like: Fractal add https://github.com/me/vec.git\n"
+                                           : "Which package? Like: Fractal remove vec\n");
+            return EXIT_FAILURE;
+        }
+        const bool ok = command == "add"
+            ? Fractal::addPackage(project, what, input.getCmdOption("--name"), input.getCmdOption("--rev"), std::cout)
+            : command == "remove" ? Fractal::removePackage(project, what, std::cout)
+                                  : Fractal::fetchPackages(project, std::cout);
+        return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (std::string(argv[1]) == "lsp") {
+#ifdef _WIN32
+        // Content-Length counts bytes: no \r\n translation.
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        return Fractal::Lsp::run(std::cin, std::cout);
     }
 
     Fractal::BuildOptions options;

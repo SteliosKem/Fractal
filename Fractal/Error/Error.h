@@ -54,6 +54,8 @@ namespace Fractal {
 		// of a failed assembler or linker run.
 		std::string detail{};
 		Stage stage{ Stage::Build };
+		// Its error code (E0010…; Codes.h), found when it's reported; "" if none.
+		std::string code{};
 	};
 
 	// A `test "name" { ... }`, and how it went when `Fractal test` ran it.

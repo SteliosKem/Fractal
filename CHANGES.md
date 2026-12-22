@@ -2526,3 +2526,77 @@ gcc, a run (passing, an assert, a bounds error, `return;`, output captured,
 the main file's code not run, the program still built separately) and
 filters. Its toolchain check also works on Windows (`where`), where these
 tests ran with WinLibs gcc and nasm.
+
+# Doc comments
+
+```frc
+/// Adds two numbers.
+fn add(a: i64, b: i64): i64 { return a + b; }
+```
+
+- `///` lines right above a definition document it. The compiler treats them
+  as comments; with `--symbols` each definition that has them carries `doc`
+  (the lines without `///` and one space, joined with `\n`). Parameters and
+  a file's own code have none (a comment above a function isn't theirs).
+- The VS Code grammar colors `///` as documentation.
+- **Tests: 434 → 435** (`symbols: /// doc comments above a definition`).
+
+# Error codes and `Fractal explain`
+
+```
+Error[E0022]: Cannot use '+' between 'i32' and 'str'
+main.frc:4:12:      return a + "hi";
+...
+For what a code means, run: Fractal explain <code>
+```
+
+- Every error and warning has a code: `E0001`–`E0120` for errors,
+  `W0001`–`W0004` for warnings. The text output shows it as `Error[E0022]:`,
+  and the JSON diagnostics carry it as `"code"`.
+- `Fractal explain E0022` prints what the code means, with an example and a
+  fix. The code can be written `e22` or `E0022`. `explain --all` lists every
+  code, and with `--json` both print JSON (`code`, `title`, `explanation`).
+  An unknown code exits with 1.
+- The codes are given in one place, `Error/Codes.cpp`: a table of codes and
+  ordered rules matching the messages. Messages stay as they were, so a
+  diagnostic no rule matches has no code. A test checks that every message
+  the compiler can report has one.
+- **Tests: 435 → 439** (`codes: …`).
+
+# A language server: `Fractal lsp`
+
+- `Fractal lsp` is a Language Server Protocol server on stdin/stdout
+  (`Lsp/Server.cpp`): diagnostics as the editor types (with their codes and
+  notes), Go to Definition, Find References, Hover (with `///` docs),
+  document symbols and Rename, across a project's files. See the README for
+  Neovim and Helix setups.
+- Each change runs the compiler's own check (`--check --symbols`) in
+  process. The editor's unsaved text reaches it through file overlays:
+  `setFileOverlay(path, text)` makes `readFile` / `readLine` return the
+  text instead of the file's (keyed by absolute path; on Windows any case
+  and slash).
+- On Windows, stdin and stdout are switched to binary for the server
+  (`Content-Length` counts bytes).
+- **Tests: 439 → 442** (`lsp: …`: URIs, diagnostics following unsaved text,
+  and definition / references / hover / symbols / rename in a project).
+
+# Packages: `Fractal add`, `fetch`, `remove`
+
+- `Fractal add <git-url> [--name n] [--rev r]` clones a repository into
+  `packages/<name>`, lists it under `"Packages"` in build_config.json and
+  pins its commit in `fractal.lock`; `Fractal fetch` brings every package
+  back to its locked commit; `Fractal remove <name>` undoes `add`
+  (`Sequence/Packages.cpp`). See the README's Packages section.
+- `Fractal build` compiles the packages' `.frc` files as libraries, like
+  the standard library: definitions only (`Package files can only contain
+  definitions`, E0005), unused ones left out. A package that isn't fetched
+  is an error (`Package 'x' isn't fetched: run 'Fractal fetch' in …`,
+  E0005); building never uses the network.
+- `"PackagesPath"` in build_config.json moves the packages' folder (an
+  editor checking a copy of the project points it at the real one).
+- git runs with quoted arguments that can't reach the shell (no quotes,
+  `$`, `%`, backticks or newlines; nothing starting with `-`), and
+  never waits for a password.
+- **Tests: 442 → 444** (`packages: …`, with a local repository: add at a
+  tag, build, fetch the locked commit rather than the newest, a package
+  with top-level code, remove).

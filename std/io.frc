@@ -4,8 +4,8 @@
 
 // -- Reading input --------------------------------------------------------------
 
-// A line read from the input: its text (a new string, without the newline:
-// free() it), or End when there is no more input.
+/// A line read from the input: its text (a new string, without the newline:
+/// free() it), or End when there is no more input.
 enum Line {
     Text(str),
     End
@@ -36,8 +36,8 @@ fn readLine(): Line {
     }
 }
 
-// The next line as an integer, or None (at the end of the input, or when
-// the line isn't one number).
+/// The next line as an integer, or None (at the end of the input, or when
+/// the line isn't one number).
 fn readInt(): Option<i64> {
     let line = readLine();
     match line {
@@ -51,7 +51,7 @@ fn readInt(): Option<i64> {
     }
 }
 
-// Prints `message`, then reads a line (None at the end of the input).
+/// Prints `message`, then reads a line (None at the end of the input).
 fn prompt(message: str): Option<str> {
     print(message);
     fflush(&null);
@@ -66,7 +66,7 @@ fn prompt(message: str): Option<str> {
 
 let standardError: (File) = &null;
 
-// Standard error, for fprintf(standardErrorFile(), ...).
+/// Standard error, for fprintf(standardErrorFile(), ...).
 fn standardErrorFile(): (File) {
     if standardError == &null => standardError = fdopen(2, "w");
     return standardError;
@@ -91,7 +91,7 @@ fn fileExists(path: str): bool {
     return true;
 }
 
-// The whole file as a new string (free() it), or None if it can't be read.
+/// The whole file as a new string (free() it), or None if it can't be read.
 fn readFile(path: str): Option<str> {
     let file = fopen(path, "rb");
     if file == &null => return Option::<str>.None;
@@ -111,7 +111,7 @@ fn readFile(path: str): Option<str> {
     return Option.Some(text);
 }
 
-// The file's lines (see lines()), or None if it can't be read.
+/// The file's lines (see lines()), or None if it can't be read.
 fn readLines(path: str): Option<StrList> {
     let read = readFile(path);
     match read {
@@ -125,12 +125,12 @@ fn readLines(path: str): Option<StrList> {
     }
 }
 
-// Writes `text` to the file, replacing what was in it; false on failure.
+/// Writes `text` to the file, replacing what was in it; false on failure.
 fn writeFile(path: str, text: str): bool {
     return writeWithMode(path, text, "wb");
 }
 
-// Adds `text` at the end of the file (making it if needed); false on failure.
+/// Adds `text` at the end of the file (making it if needed); false on failure.
 fn appendFile(path: str, text: str): bool {
     return writeWithMode(path, text, "ab");
 }

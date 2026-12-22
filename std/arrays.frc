@@ -24,7 +24,7 @@ fn sumI64(values: [i64]): i64 {
     return total;
 }
 
-// Sorts smallest first (insertion sort: fine for small arrays).
+/// Sorts smallest first (insertion sort: fine for small arrays).
 fn sortI32(values: [i32]) {
     let i: i64 = 1;
     while i < values.size => {
@@ -67,7 +67,7 @@ fn arraySum<T>(values: [T]): T {
     return total;
 }
 
-// The smallest value (panics on an empty array).
+/// The smallest value (panics on an empty array).
 fn arrayMin<T>(values: [T]): T {
     if values.size == 0 => panic("arrayMin() of an empty array");
     let best = values[0];
@@ -79,7 +79,7 @@ fn arrayMin<T>(values: [T]): T {
     return best;
 }
 
-// The largest value (panics on an empty array).
+/// The largest value (panics on an empty array).
 fn arrayMax<T>(values: [T]): T {
     if values.size == 0 => panic("arrayMax() of an empty array");
     let best = values[0];
@@ -91,7 +91,7 @@ fn arrayMax<T>(values: [T]): T {
     return best;
 }
 
-// The first index holding `value`, or -1.
+/// The first index holding `value`, or -1.
 fn arrayIndexOf<T>(values: [T], value: T): i64 {
     let i: i64 = 0;
     while i < values.size => {
@@ -117,7 +117,7 @@ fn reverseArray<T>(values: [T]) {
     }
 }
 
-// Every element set to `value`.
+/// Every element set to `value`.
 fn fillArray<T>(values: [T], value: T) {
     let i: i64 = 0;
     while i < values.size => {
@@ -126,7 +126,7 @@ fn fillArray<T>(values: [T], value: T) {
     }
 }
 
-// Smallest first (quicksort).
+/// Smallest first (quicksort).
 fn sortArray<T>(values: [T]) {
     sortArrayRange(values, 0, values.size - 1);
 }
@@ -166,7 +166,7 @@ fn isSortedArray<T>(values: [T]): bool {
     return true;
 }
 
-// In a sorted array: an index holding `value`, or -1.
+/// In a sorted array: an index holding `value`, or -1.
 fn binarySearchArray<T>(values: [T], value: T): i64 {
     let low: i64 = 0;
     let high = values.size - 1;

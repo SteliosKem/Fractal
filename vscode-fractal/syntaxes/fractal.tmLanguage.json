@@ -25,6 +25,10 @@
     "comments": {
       "patterns": [
         {
+          "name": "comment.line.documentation.fractal",
+          "match": "///.*$"
+        },
+        {
           "name": "comment.line.double-slash.fractal",
           "match": "//.*$"
         },

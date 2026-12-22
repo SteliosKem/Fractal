@@ -1,0 +1,162 @@
+// test_lsp.cpp
+// The language server (Lsp/Server.h): diagnostics as the editor types (its
+// unsaved text, not the file on disk), and definition, references, hover,
+// document symbols and rename across a project's files.
+
+#include "test_framework.h"
+
+#include "Lsp/Server.h"
+#include "Sequence/Sequence.h"
+#include "Utilities.h"
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using Fractal::Lsp::json;
+
+namespace {
+
+struct Client {
+    std::vector<json> sent;
+    Fractal::Lsp::Server server{[this](const json &m) { sent.push_back(m); }};
+    int next = 1;
+
+    json request(const std::string &method, const json &params) {
+        const int id = next++;
+        server.handle({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}});
+        for (auto it = sent.rbegin(); it != sent.rend(); ++it)
+            if (it->contains("id") && (*it)["id"] == id) return *it;
+        return nullptr;
+    }
+    void notify(const std::string &method, const json &params) {
+        server.handle({{"jsonrpc", "2.0"}, {"method", method}, {"params", params}});
+    }
+    // The last diagnostics published for `uri`, or null if none were.
+    json diagnosticsFor(const std::string &uri) const {
+        for (auto it = sent.rbegin(); it != sent.rend(); ++it)
+            if (it->value("method", "") == "textDocument/publishDiagnostics" && (*it)["params"]["uri"] == uri)
+                return (*it)["params"]["diagnostics"];
+        return nullptr;
+    }
+};
+
+json at(const std::string &uri, int line, int character) {
+    return {{"textDocument", {{"uri", uri}}}, {"position", {{"line", line}, {"character", character}}}};
+}
+
+fs::path freshDir(const std::string &name) {
+    fs::path dir = fs::temp_directory_path() / name;
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    return dir;
+}
+
+} // namespace
+
+TEST_CASE("lsp: file URIs and paths") {
+    CHECK_EQ(Fractal::Lsp::pathToUri("/home/me/a b/x.frc"), std::string("file:///home/me/a%20b/x.frc"));
+    CHECK_EQ(Fractal::Lsp::uriToPath("file:///home/me/a%20b/x.frc").generic_string(), std::string("/home/me/a b/x.frc"));
+    // VS Code writes the drive's colon as %3A.
+    CHECK_EQ(Fractal::Lsp::uriToPath("file:///c%3A/Users/x.frc").generic_string(), std::string("c:/Users/x.frc"));
+    CHECK_EQ(Fractal::Lsp::pathToUri("C:/Users/x.frc"), std::string("file:///C:/Users/x.frc"));
+}
+
+TEST_CASE("lsp: diagnostics follow the editor's unsaved text") {
+    const fs::path dir = freshDir("fractal_lsp_file");
+    const fs::path file = dir / "main.frc";
+    Fractal::writeFile("return 0;\n", file); // on disk: fine
+    Client client;
+    const json init = client.request("initialize", {{"capabilities", json::object()}});
+    CHECK(init["result"]["capabilities"].value("definitionProvider", false));
+    const std::string uri = Fractal::Lsp::pathToUri(file);
+
+    client.notify("textDocument/didOpen", {{"textDocument", {{"uri", uri}, {"languageId", "fractal"}, {"version", 1}, {"text", "let x = missing + 1;\nreturn 0;\n"}}}});
+    json found = client.diagnosticsFor(uri);
+    REQUIRE(found.is_array());
+    REQUIRE_EQ(found.size(), (size_t)1);
+    CHECK_EQ(found[0]["code"].get<std::string>(), std::string("E0010"));
+    CHECK_EQ(found[0]["severity"].get<int>(), 1);
+    CHECK_EQ(found[0]["range"]["start"]["line"].get<int>(), 0);
+    CHECK_EQ(found[0]["range"]["start"]["character"].get<int>(), 8);
+    CHECK_EQ(found[0]["range"]["end"]["character"].get<int>(), 15);
+
+    client.notify("textDocument/didChange", {{"textDocument", {{"uri", uri}, {"version", 2}}}, {"contentChanges", {{{"text", "let x = 1;\nreturn x;\n"}}}}});
+    CHECK(client.diagnosticsFor(uri).empty());
+
+    // Closing it: back to the file on disk, and nothing shown.
+    client.notify("textDocument/didClose", {{"textDocument", {{"uri", uri}}}});
+    CHECK(client.diagnosticsFor(uri).empty());
+    CHECK_EQ(Fractal::readFile(file), std::string("return 0;\n"));
+
+    CHECK(client.request("shutdown", nullptr)["result"].is_null());
+    CHECK(!client.server.handle({{"jsonrpc", "2.0"}, {"method", "exit"}}));
+    CHECK_EQ(client.server.exitCode(), 0);
+}
+
+TEST_CASE("lsp: definition, references, hover, symbols and rename across a project") {
+    const fs::path dir = freshDir("fractal_lsp_project");
+    fs::create_directories(dir / "src");
+    Fractal::writeFile(json{{"Name", "app"}, {"SourcePath", "src"}, {"BuildPath", "build"}, {"Architecture", Fractal::defaultArchitecture()}}.dump(), dir / "build_config.json");
+    const std::string square =
+        "expects(x: i32): i32;\n"
+        "<define>\n"
+        "/// Twice n.\n"
+        "fn twice(n: i32): i32 {\n"
+        "    return n * 2;\n"
+        "}\n"
+        "<!define>\n"
+        "return x * x;\n";
+    const std::string app = "let a = twice(2);\nlet b = square(a);\nreturn b;\n";
+    Fractal::writeFile(square, dir / "src" / "square.frc");
+    Fractal::writeFile(app, dir / "src" / "app.frc");
+    const std::string appUri = Fractal::Lsp::pathToUri(dir / "src" / "app.frc");
+    const std::string squareUri = Fractal::Lsp::pathToUri(dir / "src" / "square.frc");
+
+    Client client;
+    client.request("initialize", {{"capabilities", json::object()}});
+    client.notify("textDocument/didOpen", {{"textDocument", {{"uri", appUri}, {"languageId", "fractal"}, {"version", 1}, {"text", app}}}});
+    CHECK(client.diagnosticsFor(appUri).empty());
+
+    // `twice` in app.frc is defined in square.frc, at its name.
+    const json definition = client.request("textDocument/definition", at(appUri, 0, 10))["result"];
+    REQUIRE(definition.is_object());
+    CHECK_EQ(definition["uri"].get<std::string>(), squareUri);
+    CHECK_EQ(definition["range"]["start"]["line"].get<int>(), 3);
+    CHECK_EQ(definition["range"]["start"]["character"].get<int>(), 3);
+    CHECK_EQ(definition["range"]["end"]["character"].get<int>(), 8);
+
+    const std::string hover = client.request("textDocument/hover", at(appUri, 0, 10))["result"]["contents"]["value"];
+    CHECK(hover.find("fn twice(n: i32): i32") != std::string::npos);
+    CHECK(hover.find("Twice n.") != std::string::npos);
+
+    const json refs = client.request("textDocument/references", {{"textDocument", {{"uri", appUri}}}, {"position", {{"line", 0}, {"character", 10}}}, {"context", {{"includeDeclaration", true}}}})["result"];
+    REQUIRE_EQ(refs.size(), (size_t)2);
+    CHECK_EQ(refs[0]["uri"].get<std::string>(), squareUri);
+    CHECK_EQ(refs[1]["uri"].get<std::string>(), appUri);
+
+    const json edit = client.request("textDocument/rename", {{"textDocument", {{"uri", appUri}}}, {"position", {{"line", 0}, {"character", 10}}}, {"newName", "double_it"}})["result"];
+    CHECK_EQ(edit["changes"][appUri].size(), (size_t)1);
+    CHECK_EQ(edit["changes"][squareUri].size(), (size_t)1);
+    CHECK_EQ(edit["changes"][appUri][0]["newText"].get<std::string>(), std::string("double_it"));
+    // square() is square.frc's code: renaming it is renaming the file.
+    const json refused = client.request("textDocument/rename", {{"textDocument", {{"uri", appUri}}}, {"position", {{"line", 1}, {"character", 10}}}, {"newName", "cube"}});
+    CHECK(refused.contains("error"));
+    CHECK(refused["error"]["message"].get<std::string>().find("rename the file") != std::string::npos);
+    CHECK(client.request("textDocument/rename", {{"textDocument", {{"uri", appUri}}}, {"position", {{"line", 0}, {"character", 10}}}, {"newName", "let"}}).contains("error"));
+
+    bool listed = false;
+    const json symbols = client.request("textDocument/documentSymbol", {{"textDocument", {{"uri", squareUri}}}});
+    for (const json &s : symbols["result"])
+        if (s["name"] == "twice" && s["kind"] == 12) listed = true;
+    CHECK(listed);
+
+    // An unsaved typo in app.frc: the project check sees it (the disk still says twice).
+    client.notify("textDocument/didChange", {{"textDocument", {{"uri", appUri}, {"version", 2}}}, {"contentChanges", {{{"text", "let a = twise(2);\nlet b = square(a);\nreturn b;\n"}}}}});
+    const json typo = client.diagnosticsFor(appUri);
+    REQUIRE_EQ(typo.size(), (size_t)1);
+    CHECK_EQ(typo[0]["code"].get<std::string>(), std::string("E0010"));
+    CHECK(client.request("textDocument/formatting", {{"textDocument", {{"uri", appUri}}}})["error"]["code"] == -32601);
+}
