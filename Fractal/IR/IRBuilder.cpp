@@ -23,7 +23,14 @@ static Size sizeOf(const Expression& e) {
     return e.expressionType ? typeSize(e.expressionType) : Size::DWord;
 }
 
-static Cond comparison(TokenType type) {
+static Cond comparison(TokenType type, bool isUnsigned = false) {
+    switch (type) {
+    case LESS:          if (isUnsigned) return Cond::Below; break;
+    case LESS_EQUAL:    if (isUnsigned) return Cond::BelowEqual; break;
+    case GREATER:       if (isUnsigned) return Cond::Above; break;
+    case GREATER_EQUAL: if (isUnsigned) return Cond::AboveEqual; break;
+    default: break;
+    }
     switch (type) {
     case EQUAL_EQUAL:   return Cond::Equal;
     case BANG_EQUAL:    return Cond::NotEqual;
@@ -696,11 +703,13 @@ void IRBuilder::visit(BinaryOperation& node) {
         return;
     }
 
+    // u32 / u64 (the analyzer made both sides the same type).
+    const bool isUnsigned = isUnsignedType(node.left->expressionType);
     switch (op) {
     case LESS: case LESS_EQUAL: case GREATER: case GREATER_EQUAL:
     case EQUAL_EQUAL: case BANG_EQUAL: {
         Instruction in = make(Op::Compare, newTemp(Size::DWord), left, right);
-        in.cond = comparison(op);
+        in.cond = comparison(op, isUnsigned);
         m_result = in.dst;
         emit(std::move(in));
         return;
@@ -708,8 +717,9 @@ void IRBuilder::visit(BinaryOperation& node) {
     case PLUS: case MINUS: case STAR: case SLASH:
         break;
     case PERCENT: case AMPERSAND: case PIPE: case CAP: case LESS_LESS: case GREATER_GREATER: {
-        Op irOp = op == PERCENT ? Op::Mod : op == AMPERSAND ? Op::BitAnd : op == PIPE ? Op::BitOr
-                : op == CAP ? Op::BitXor : op == LESS_LESS ? Op::ShiftLeft : Op::ShiftRight;
+        Op irOp = op == PERCENT ? (isUnsigned ? Op::UMod : Op::Mod) : op == AMPERSAND ? Op::BitAnd : op == PIPE ? Op::BitOr
+                : op == CAP ? Op::BitXor : op == LESS_LESS ? Op::ShiftLeft
+                : isUnsigned ? Op::UShiftRight : Op::ShiftRight;
         m_result = newTemp(sizeOf(node));
         emit(make(irOp, m_result, left, right));
         return;
@@ -732,7 +742,8 @@ void IRBuilder::visit(BinaryOperation& node) {
 
     // `p - q` is computed in bytes at pointer width, then divided below.
     Size size = node.resultDivisor > 1 ? Size::QWord : sizeOf(node);
-    Op irOp = op == PLUS ? Op::Add : op == MINUS ? Op::Sub : op == STAR ? Op::Mul : Op::Div;
+    Op irOp = op == PLUS ? Op::Add : op == MINUS ? Op::Sub : op == STAR ? Op::Mul
+            : isUnsigned ? Op::UDiv : Op::Div;
     Value result = newTemp(size);
     emit(make(irOp, result, left, right));
 
@@ -1881,7 +1892,7 @@ Value IRBuilder::convertFloat(Value value, const TypePtr& from, const TypePtr& t
         int64_t bits;
         if (isFundamental(to, BasicType::F32)) bits = (int64_t)std::bit_cast<uint32_t>((float)number);
         else if (isFloatType(to)) bits = std::bit_cast<int64_t>(number);
-        else bits = fitConstant((int64_t)number, to);
+        else bits = fitConstant(floatToInteger(number, to), to);
         return Value::makeConstant(bits, target);
     }
     if (isFloatType(from) && isFloatType(to)) {
@@ -1901,11 +1912,59 @@ Value IRBuilder::convertFloat(Value value, const TypePtr& from, const TypePtr& t
             value = wide;
         }
         Value result = newTemp(target);
+        if (isFundamental(from, BasicType::U64)) {
+            // The conversion is signed. From 2^63 on: half the value (its
+            // last bit kept, so it rounds the same), converted and doubled.
+            std::string big = newLabel("BigUnsigned"), end = newLabel("EndUnsigned");
+            Instruction test = make(Op::Compare, newTemp(Size::DWord), value, Value::makeConstant(0, Size::QWord));
+            test.cond = Cond::Less;
+            Value isBig = test.dst;
+            emit(std::move(test));
+            emit(jump(Op::JumpIfNotZero, big, isBig));
+            emit(make(Op::IntToFloat, result, value));
+            emit(jump(Op::Jump, end));
+            emit(jump(Op::Label, big));
+            Value half = newTemp(Size::QWord), last = newTemp(Size::QWord), odd = newTemp(Size::QWord);
+            emit(make(Op::UShiftRight, half, value, Value::makeConstant(1, Size::QWord)));
+            emit(make(Op::BitAnd, last, value, Value::makeConstant(1, Size::QWord)));
+            emit(make(Op::BitOr, odd, half, last));
+            Value halfResult = newTemp(target);
+            emit(make(Op::IntToFloat, halfResult, odd));
+            emit(make(Op::FAdd, result, halfResult, halfResult));
+            emit(jump(Op::Label, end));
+            return result;
+        }
         emit(make(Op::IntToFloat, result, value));
         return result;
     }
-    // A float to an integer: to i32 / i64, then narrower if needed.
-    Size through = (int)target < (int)Size::DWord ? Size::DWord : target;
+    // A float to a u64: from 2^63 on it doesn't fit the signed conversion,
+    // so convert what is above 2^63 and set the top bit.
+    if (isFundamental(to, BasicType::U64)) {
+        const Value limit = value.size == Size::QWord
+            ? Value::makeConstant(std::bit_cast<int64_t>(9223372036854775808.0), Size::QWord)
+            : Value::makeConstant((int64_t)std::bit_cast<uint32_t>(9223372036854775808.0f), Size::DWord);
+        std::string big = newLabel("BigUnsigned"), end = newLabel("EndUnsigned");
+        Value result = newTemp(Size::QWord);
+        Instruction test = make(Op::FCompare, newTemp(Size::DWord), value, limit);
+        test.cond = Cond::GreaterEqual;
+        Value isBig = test.dst;
+        emit(std::move(test));
+        emit(jump(Op::JumpIfNotZero, big, isBig));
+        emit(make(Op::FloatToInt, result, value));
+        emit(jump(Op::Jump, end));
+        emit(jump(Op::Label, big));
+        Value rest = newTemp(value.size), low = newTemp(Size::QWord), top = newTemp(Size::QWord);
+        emit(make(Op::FSub, rest, value, limit));
+        emit(make(Op::FloatToInt, low, rest));
+        emit(make(Op::Copy, top, Value::makeConstant(INT64_MIN, Size::QWord)));
+        emit(make(Op::BitXor, result, low, top));
+        emit(jump(Op::Label, end));
+        return result;
+    }
+    // A float to an integer: to i32 / i64 (a u32 needs i64's range), then
+    // narrower if needed.
+    Size through = isFundamental(to, BasicType::U32) ? Size::QWord
+                 : (int)target < (int)Size::DWord ? Size::DWord : target;
     Value integer = newTemp(through);
     emit(make(Op::FloatToInt, integer, value));
     if (through == target) return integer;

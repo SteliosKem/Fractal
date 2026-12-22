@@ -134,7 +134,7 @@ static bool evalConstant(Expression* e, int64_t& out) {
         if (n->expr->expressionType && isFloatType(n->expr->expressionType)) { // toward zero
             double value = 0;
             if (!evalFloat(n->expr.get(), value)) return false;
-            out = fitConstant((int64_t)value, n->target);
+            out = fitConstant(floatToInteger(value, n->target), n->target);
             return true;
         }
         if (!evalConstant(n->expr.get(), out)) return false;
@@ -143,8 +143,8 @@ static bool evalConstant(Expression* e, int64_t& out) {
     }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
         if (!evalConstant(n->expression.get(), out)) return false;
-        if (n->operatorToken.type == MINUS) { out = -out; return true; }
-        if (n->operatorToken.type == TILDE) { out = ~out; return true; }
+        if (n->operatorToken.type == MINUS) { out = fitConstant((int64_t)(0 - (uint64_t)out), n->expressionType); return true; }
+        if (n->operatorToken.type == TILDE) { out = fitConstant(~out, n->expressionType); return true; }
         if (n->operatorToken.type == BANG) { out = out == 0; return true; }
         return false;
     }
@@ -167,6 +167,19 @@ static bool evalConstant(Expression* e, int64_t& out) {
         if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
         bool wide = typeSize(n->expressionType) == Size::QWord;
         int bits = wide ? 64 : 32;
+        if (isUnsignedType(n->left->expressionType)) { // u32 / u64: where the sign matters
+            const uint64_t x = (uint64_t)a, y = (uint64_t)b;
+            switch (n->operatorToken.type) {
+            case SLASH: if (y == 0) return false; out = (int64_t)(x / y); return true;
+            case PERCENT: if (y == 0) return false; out = (int64_t)(x % y); return true;
+            case GREATER_GREATER: out = (int64_t)(x >> (y & (uint64_t)(bits - 1))); return true;
+            case LESS: out = x < y; return true;
+            case LESS_EQUAL: out = x <= y; return true;
+            case GREATER: out = x > y; return true;
+            case GREATER_EQUAL: out = x >= y; return true;
+            default: break;
+            }
+        }
         switch (n->operatorToken.type) {
         case PLUS: out = (int64_t)((uint64_t)a + (uint64_t)b); break;
         case MINUS: out = (int64_t)((uint64_t)a - (uint64_t)b); break;
@@ -188,7 +201,7 @@ static bool evalConstant(Expression* e, int64_t& out) {
         case OR: out = a || b; break;
         default: return false;
         }
-        if (!wide) out = (int32_t)out;
+        if (!wide) out = isUnsignedType(n->expressionType) ? (int64_t)(uint32_t)out : (int64_t)(int32_t)out;
         return true;
     }
     return false;
@@ -340,6 +353,7 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
         auto user = std::static_pointer_cast<const UserDefinedType>(type);
         if (user->layout) return true;
         const Position& written = user->position.sourceFilePath.empty() ? pos : user->position;
+        if (!canUseInternal(user->name, written)) return false;
         // `List<i64>`: the instance of a generic class or enum.
         if (auto g = m_genericTypes.find(user->name); g != m_genericTypes.end()) {
             if (user->typeArgs.empty()) {
@@ -883,6 +897,18 @@ Position SemanticAnalyzer::memberPosition(const std::string& owner, const std::s
     return {};
 }
 
+bool SemanticAnalyzer::canUseInternal(const std::string& name, const Position& at) {
+    auto it = m_internal.find(name);
+    if (it == m_internal.end() || at.sourceFilePath.empty()
+        || it->second.sourceFilePath == at.sourceFilePath)
+        return true;
+    m_errorHandler->reportError({"'" + name + "' is internal to '" + it->second.sourceFilePath.filename().string()
+                                     + "', so only that file can use it",
+                                 at, {{"'" + name + "' is marked @internal here", it->second}}});
+    m_ok = false;
+    return false;
+}
+
 bool SemanticAnalyzer::canUsePrivate(const std::string& owner) const {
     return m_currentClass && m_currentClass->name == owner;
 }
@@ -1074,6 +1100,23 @@ void SemanticAnalyzer::pushScope() { m_localStack.push_back({}); }
 void SemanticAnalyzer::popScope() { m_localStack.pop_back(); }
 SymbolTable& SemanticAnalyzer::topScope() { return m_localStack.back(); }
 
+// Adds `d` to `internal` if it's marked @internal: where it's defined.
+static void noteInternal(Definition* d, std::unordered_map<std::string, Position>& internal) {
+    bool marked = false;
+    while (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
+        marked |= dec->decorator == Decorator::Internal;
+        d = dec->definition.get();
+    }
+    if (!marked) return;
+    const Token* name = nullptr;
+    if (auto* f = dynamic_cast<FunctionDefinition*>(d)) name = &f->nameToken;
+    else if (auto* v = dynamic_cast<VariableDefinition*>(d)) name = &v->nameToken;
+    else if (auto* c = dynamic_cast<ClassDefinition*>(d)) name = &c->nameToken;
+    else if (auto* e = dynamic_cast<EnumDefinition*>(d)) name = &e->nameToken;
+    else if (auto* g = dynamic_cast<GenericDefinition*>(d)) name = &g->nameToken;
+    if (name) internal.emplace(name->value, name->position); // a second one is reported as a duplicate
+}
+
 // -- Entry point -------------------------------------------------------------
 
 bool SemanticAnalyzer::analyze(ProgramFile* program) {
@@ -1085,6 +1128,7 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_enums.clear();
     m_genericTypes.clear();
     m_genericFunctions.clear();
+    m_internal.clear();
     m_instances.clear();
     m_instanceCache.clear();
     m_instanceOrigins.clear();
@@ -1110,6 +1154,7 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     // run reports one error per broken function instead of stopping at the
     // first. `failed` remembers whether anything went wrong.
     bool failed = false;
+    for (auto& definition : m_program->definitions) noteInternal(definition.get(), m_internal);
     for (auto& definition : m_program->definitions) {
         m_ok = true;
         declareTypes(definition.get());
@@ -1294,7 +1339,7 @@ void SemanticAnalyzer::visit(ArrayList& node) {
     for (auto& element : node.elements) {
         const TypePtr& t = element.expression->expressionType;
         if ((bool)isNumType(t) && (bool)isNumType(firstType)) {
-            if ((int)isNumType(t) > (int)isNumType(firstType)) firstType = t;
+            firstType = combinedInteger(firstType, t);
         } else if (!sameType(t, firstType)) {
             m_errorHandler->reportError(
                 {"Array elements must all have the same type: found '" + t->typeName()
@@ -1406,6 +1451,15 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     }
 
     if (!handleTypeConversion(&node.left, &node.right)) return fail();
+    // `u >= 0` and `u < 0`: an easy way to write an endless loop.
+    if ((op == GREATER_EQUAL || op == LESS) && isUnsignedType(node.left->expressionType)) {
+        auto* converted = dynamic_cast<CastExpression*>(node.right.get());
+        auto* zero = dynamic_cast<IntegerLiteral*>(converted ? converted->expr.get() : node.right.get());
+        if (zero && zero->value == 0)
+            m_errorHandler->reportWarning({std::string("This is always ") + (op == LESS ? "false" : "true")
+                                               + ": a '" + node.left->expressionType->typeName() + "' is never negative",
+                                           node.operatorToken.position});
+    }
     node.expressionType = isComparison(op) ? fundamental(BasicType::Bool)
                                            : node.left->expressionType;
 }
@@ -1536,6 +1590,7 @@ void SemanticAnalyzer::visit(Identifier& node) {
         m_ok = false;
         return;
     }
+    if (!canUseInternal(node.idToken.value, node.idToken.position)) return;
     const SymbolEntry& entry = m_globalTable[node.idToken.value];
     node.expressionType = entry.type;
     referTo(node.idToken.position, entry.symbolId);
@@ -1631,6 +1686,9 @@ void SemanticAnalyzer::visit(Call& node) {
     // class, `Box::<i64>(4)`, `Box(4)` where a `Box<i64>` is expected, or
     // `Box(4)` with the type taken from init()'s arguments.
     bool argsAnalyzed = false;
+    if (findNameLocal(node.funcToken) < 0 && !isImplicitMember(node.funcToken)
+        && !canUseInternal(node.funcToken.value, node.funcToken.position))
+        return;
     if (findNameLocal(node.funcToken) < 0 && !findNameGlobal(node.funcToken)) {
         if (auto g = m_genericTypes.find(node.funcToken.value);
             g != m_genericTypes.end() && !m_enums.count(node.funcToken.value)) {
@@ -2081,6 +2139,7 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
 }
 
 void SemanticAnalyzer::visit(ObjectLiteral& node) {
+    if (!canUseInternal(node.classToken.value, node.classToken.position)) return;
     // `List::<i64> { }`: an instance of a generic class.
     if (auto g = m_genericTypes.find(node.classToken.value); g != m_genericTypes.end()) {
         if (node.typeArgs.empty()) {
@@ -2236,6 +2295,7 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
     // `Color.Red`: an enum's value (unless a variable hides the enum's name).
     if (auto* id = dynamic_cast<Identifier*>(node.left.get());
         id && findNameLocal(id->idToken) < 0 && !findNameGlobal(id->idToken)) {
+        if (!isImplicitMember(id->idToken) && !canUseInternal(id->idToken.value, id->idToken.position)) return;
         if (auto e = m_enums.find(id->idToken.value); e != m_enums.end()) {
             analyzeEnumValue(node, *e->second);
             return;
@@ -3607,8 +3667,8 @@ bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern,
                     it->second = fundamental(BasicType::F64); // f32 with f64 (they differ)
                 } else if (isFloatType(actual)) {
                     it->second = actual;                      // a float over an integer
-                } else if (!isFloatType(had) && (int)isNumType(actual) > (int)isNumType(had)) {
-                    it->second = actual;
+                } else if (!isFloatType(had)) {
+                    it->second = combinedInteger(had, actual);
                 }
                 return true;
             }
@@ -3808,7 +3868,7 @@ void SemanticAnalyzer::visit(ClassDefinition& node) {
 
 void SemanticAnalyzer::visit(DecoratedDefinition& node) {
     // @external definitions are declarations only (no body / initializer);
-    // @internal definitions are analyzed like undecorated ones.
+    // @internal ones differ in who can use them (canUseInternal).
     bool saved = m_saveMode;
     m_saveMode = node.decorator == Decorator::External;
     analyzeDef(node.definition);
@@ -3868,11 +3928,10 @@ void SemanticAnalyzer::promoteSmall(ExpressionPtr* e) {
 
 bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) {
     if (sameType((*a)->expressionType, (*b)->expressionType)) return true;
-    Size x = isNumType((*a)->expressionType);
-    Size y = isNumType((*b)->expressionType);
-    if ((bool)x && (bool)y) {
-        bool xGreater = (int)x > (int)y;
-        cast(xGreater ? b : a, xGreater ? (*a)->expressionType : (*b)->expressionType);
+    if ((bool)isNumType((*a)->expressionType) && (bool)isNumType((*b)->expressionType)) {
+        const TypePtr type = combinedInteger((*a)->expressionType, (*b)->expressionType);
+        if (!sameType((*a)->expressionType, type)) cast(a, type);
+        if (!sameType((*b)->expressionType, type)) cast(b, type);
         return true;
     }
     return false;

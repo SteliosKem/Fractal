@@ -3,6 +3,8 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include "Lsp/Server.h"
+#include "Lexer/Token.h"
+#include "Lsp/Keywords.h"
 
 #include <algorithm>
 #include <cctype>
@@ -55,11 +57,6 @@ size_t utf16Length(const std::string &text, size_t from, size_t to) {
     }
     return units;
 }
-
-const std::set<std::string> KEYWORDS = {"let", "const", "fn", "class", "enum", "return", "if", "else", "while", "for",
-                                        "match", "true", "false", "null", "and", "or", "not", "test", "inherits",
-                                        "public", "private", "virtual", "override", "super", "this", "break",
-                                        "continue", "expects", "sizeof", "as"};
 
 // LSP SymbolKind for a definition's kind (0: not listed).
 int symbolKind(const std::string &kind) {
@@ -418,6 +415,17 @@ json Server::references(const json &params) {
 }
 
 json Server::hover(const json &params) {
+    // A keyword explains itself, also in a file with errors.
+    const fs::path path = uriToPath(params["textDocument"].value("uri", ""));
+    if (const auto offset = offsetOf(path, params.value("position", json::object()))) {
+        if (const auto keyword = keywordAt(textOf(path), *offset)) {
+            const KeywordHelp &help = *keyword->help;
+            std::string text = "**" + help.title + "**\n\n" + help.what + "\n\n" + help.how;
+            if (!help.example.empty()) text += "\n\n```fractal\n" + help.example + "\n```";
+            return {{"contents", {{"kind", "markdown"}, {"value", text}}},
+                    {"range", {{"start", position(path, keyword->from)}, {"end", position(path, keyword->to)}}}};
+        }
+    }
     const Analysis *analysis = nullptr;
     const int id = symbolAt(params, &analysis);
     if (id < 0) return nullptr;
@@ -445,7 +453,7 @@ json Server::documentSymbols(const json &params) {
 
 json Server::rename(const json &params) {
     const std::string name = params.value("newName", "");
-    if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")) || KEYWORDS.count(name))
+    if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")) || KEYWORD_MAP.count(name))
         throw Failure{INVALID_PARAMS, "'" + name + "' can't be a name: use letters, digits and _, not a keyword"};
     const Analysis *analysis = nullptr;
     const int id = symbolAt(params, &analysis);

@@ -221,7 +221,8 @@ editor with an LSP client gets:
   diagnostic has its `code` (`Fractal explain <code>`) and its notes as
   related information.
 - **Go to Definition**, **Find References** (across the project's files),
-  **Hover** (the definition as Fractal, its type and its `///` doc), the
+  **Hover** (the definition as Fractal, its type and its `///` doc, or
+  what a keyword does), the
   file's **symbols** (functions, classes, methods, fields, enums, globals,
   tests) and **Rename** (refused for keywords, C functions, and a file's
   own code — rename the file).
@@ -488,7 +489,7 @@ test "adds negative numbers" ... ok
 | `u8` / `u16`  | 8/16-bit unsigned integers (a `u8` is a byte or character) | full; widened with zeros; arithmetic in i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | full in memory and widening (zeros); arithmetic is signed |
+| `u32` / `u64` | unsigned integers                | full: `/` `%` `>>` and comparisons are unsigned, and results wrap |
 | `f32` / `f64` | floating-point                   | full: arithmetic, comparisons, conversions, C calls (`sqrt`, `printf("%f")`) |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
@@ -527,7 +528,7 @@ enum Color { Red, Green, Blue }     // 0, 1, 2
 @external                   // links against a symbol provided elsewhere (libc, etc.)
 fn printf(fmt: str, value: i32): i32;
 
-@internal                   // marks a definition as module-private
+@internal                   // only this file can use it (its name is still taken)
 fn helper(): i32 { return 0; }
 ```
 
@@ -949,7 +950,7 @@ expr;
 | Category       | Operators                                   | Status |
 | -------------- | ------------------------------------------- | ------ |
 | Arithmetic     | `+`  `-`  `*`  `/`  `%`                     | full (integers); `%` has the sign of the left side, like C |
-| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign; a shift has its left side's type |
+| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign (of an unsigned number it fills with zeros); a shift has its left side's type |
 | Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
 | Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `bool` |
 | Logical        | `and`  `or`  `!`                            | full; short-circuit; result is `bool`; any non-zero number or pointer is true |
@@ -1012,7 +1013,13 @@ every operator on literals, and conversions: `const FLAGS: i32 = 1 << 4 | 3;`.
   end is an error. (`loop` without a `break` counts as never ending.)
 - Global variables are initialized with an integer constant (or `&null`).
 - `if` / `while` conditions, `and`, `or` and `!` take numbers or pointers.
-- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
+- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`. As in
+  C, a signed and an unsigned number of the same size are both treated as
+  unsigned (so `u32(1) > -1` is false). `n >= 0` and `n < 0` on an unsigned
+  number give a warning: they never change.
+- A definition marked `@internal` can only be named in its own file. Other
+  files can still use what that file shares, also when it is made with the
+  internal one.
   Pointers allow only the pointer arithmetic listed above.
 - A function call is not assignable (`f() = 1` is an error).
 - Arrays: `let a: [i32, 3] = [1, 2, 3];`, `let a = [1, 2, 3];` (size and

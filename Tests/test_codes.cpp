@@ -40,6 +40,8 @@ const Sample SAMPLES[] = {
         {Stage::Lexer, false, "Unknown character 'x'"},
         {Stage::Lexer, false, "Unknown escape sequence '\\x'"},
         {Stage::Lexer, false, "Unterminated string or character literal"},
+        {Stage::Build, false, "'x' is internal to 'x', so only that file can use it"},
+        {Stage::Build, true, "This is always true: a 'x' is never negative"},
         {Stage::Parser, false, "'...' must be the last parameter"},
         {Stage::Parser, false, "'expects' can only be used in a file's top-level code, outside <define> and outside any block"},
         {Stage::Parser, false, "'expects' must come before the rest of the file's top-level code"},

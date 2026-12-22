@@ -16,6 +16,8 @@ set(FRACTAL_CORE_SOURCES
     Error/Codes.h
     Error/Codes.cpp
 
+    Lsp/Keywords.h
+    Lsp/Keywords.cpp
     Lsp/Server.h
     Lsp/Server.cpp
 

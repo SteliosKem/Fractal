@@ -95,11 +95,14 @@ enum class Op {
     Mul,           // dst = a * b
     Div,           // dst = a / b          (signed)
     Mod,           // dst = a % b          (signed; sign of a, like C)
+    UDiv,          // dst = a / b          (unsigned)
+    UMod,          // dst = a % b          (unsigned)
     BitAnd,        // dst = a & b
     BitOr,         // dst = a | b
     BitXor,        // dst = a ^ b
     ShiftLeft,     // dst = a << b
     ShiftRight,    // dst = a >> b         (arithmetic: keeps the sign)
+    UShiftRight,   // dst = a >> b         (logical: fills with zeros)
     // Floats (f32 / f64 by the operands' size; values are their bits):
     FAdd,          // dst = a + b
     FSub,          // dst = a - b
@@ -124,9 +127,9 @@ enum class Op {
     Store,         // *a = b
 };
 
-// Signed comparisons, plus the unsigned Below (used by bounds checks: one
-// `index <u size` test also rejects negative indexes).
-enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Below };
+// Signed comparisons, then the unsigned ones (Below is also used by bounds
+// checks: one `index <u size` test also rejects negative indexes).
+enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Below, BelowEqual, Above, AboveEqual };
 
 struct Instruction {
     Op op;

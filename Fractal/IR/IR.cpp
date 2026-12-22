@@ -45,6 +45,9 @@ static const char* condName(Cond cond) {
     case Cond::Greater:      return ">";
     case Cond::GreaterEqual: return ">=";
     case Cond::Below:        return "<u";
+    case Cond::BelowEqual:   return "<=u";
+    case Cond::Above:        return ">u";
+    case Cond::AboveEqual:   return ">=u";
     }
     return "?";
 }
@@ -65,11 +68,14 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::Mul:           return dst() + v(in.a) + " * " + v(in.b);
     case Op::Div:           return dst() + v(in.a) + " / " + v(in.b);
     case Op::Mod:           return dst() + v(in.a) + " % " + v(in.b);
+    case Op::UDiv:          return dst() + v(in.a) + " /u " + v(in.b);
+    case Op::UMod:          return dst() + v(in.a) + " %u " + v(in.b);
     case Op::BitAnd:        return dst() + v(in.a) + " & " + v(in.b);
     case Op::BitOr:         return dst() + v(in.a) + " | " + v(in.b);
     case Op::BitXor:        return dst() + v(in.a) + " ^ " + v(in.b);
     case Op::ShiftLeft:     return dst() + v(in.a) + " << " + v(in.b);
     case Op::ShiftRight:    return dst() + v(in.a) + " >> " + v(in.b);
+    case Op::UShiftRight:   return dst() + v(in.a) + " >>u " + v(in.b);
     case Op::FAdd:          return dst() + v(in.a) + " +. " + v(in.b);
     case Op::FSub:          return dst() + v(in.a) + " -. " + v(in.b);
     case Op::FMul:          return dst() + v(in.a) + " *. " + v(in.b);

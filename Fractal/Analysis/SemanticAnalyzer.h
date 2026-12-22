@@ -143,6 +143,9 @@ namespace Fractal {
         void promoteSmall(ExpressionPtr* e);
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
+        // False (after reporting) if `name`, used at `at`, is an @internal
+        // definition of another file.
+        bool canUseInternal(const std::string& name, const Position& at);
         std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) const;
         void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition, bool payloadAnalyzed = false);
         void visit(GenericDefinition& node) override;
@@ -223,6 +226,7 @@ namespace Fractal {
         };
         std::unordered_map<std::string, GenericDefinition*> m_genericTypes{};
         std::unordered_map<std::string, GenericDefinition*> m_genericFunctions{};
+        std::unordered_map<std::string, Position> m_internal{}; // @internal definitions, by name
         std::vector<DefinitionPtr> m_instances{};
         std::unordered_map<std::string, Definition*> m_instanceCache{};
         std::map<std::string, InstanceOrigin> m_instanceOrigins{};

@@ -111,6 +111,17 @@ a function with the name of a class or enum.
     let total = 1;             // Variable 'total' is already defined
 
 Rename one, or assign to the existing variable instead (total = 1;).)" },
+			{ "E0013", "Definitions internal to a file",
+R"(A definition marked @internal can only be used in the file that defines it.
+Other files of the program can't name it. Its name is still taken: two files
+can't both define it.
+
+    @internal
+    fn helper(): i32 { return 1; }
+
+    let x = helper();          // in another file: 'helper' is internal to ...
+
+Remove @internal to share it, or use something else from that file.)" },
 			{ "E0020", "Mismatched types",
 R"(A value of one type is used where another is needed: assigned to a
 variable, passed as an argument, returned, stored in a field or an array.
@@ -355,6 +366,16 @@ nothing happens for them. Add the missing arms, or `else => ;` to say so.)" },
 			{ "W0004", "Two tests with one name",
 R"(Two tests have the same name, so `--filter` and the results can't tell
 them apart. Give each its own name.)" },
+			{ "W0005", "A comparison that never changes",
+R"(An unsigned number (u32, u64) can't be negative, so `n >= 0` is always true
+and `n < 0` always false. Counting down with `while i >= 0` never ends:
+0 - 1 wraps around to the largest value.
+
+    let i: u32 = 10;
+    while i >= 0 => i -= 1;    // This is always true: a 'u32' is never negative
+    while i > 0 => i -= 1;     // stops at 0
+
+Use i32 or i64 for a number that can go below zero.)" },
 		};
 
 		const std::vector<Rule> RULES = {
@@ -375,6 +396,7 @@ them apart. Give each its own name.)" },
 			{ "E0062", "inherit|override|virtual|^'super'|super\\.init" },
 			{ "E0063", "has destroy\\(\\)|must be stored in a variable .* so its destroy" },
 			{ "E0061", "is private" },
+			{ "E0013", "is internal to '" },
 			{ "E0010", "^Undefined name|is not a function$" },
 			{ "E0011", "^Unknown (type|class) '" },
 			// Generics
@@ -390,6 +412,7 @@ them apart. Give each its own name.)" },
 			{ "E0070", "^Enum '.*' (has no value|needs at least one value)|^Write an enum's values as|^The value of '.*\\..*' (does not fit|must be an integer constant)|^Expected an enum value name|after enum value|to close enum" },
 			{ "E0072", "^Can only match|^Match values must be constants|^This value is already matched|^A match (can have only one|needs at least one)|must be the last arm of a match" },
 			{ "W0003", "^This match doesn't handle", Stage::Build, true },
+			{ "W0005", "is never negative$", Stage::Build, true },
 			// Classes
 			{ "E0020", "^Field '.*' of class '.*' is '.*', got" },
 			{ "E0060", "^Class '.*' has no (field|init)|^Expected a field name after|^Field '|^Class members|^Expected a field or method name|^The initial value of field" },

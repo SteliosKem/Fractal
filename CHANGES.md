@@ -2600,3 +2600,30 @@ For what a code means, run: Fractal explain <code>
 - **Tests: 442 → 444** (`packages: …`, with a local repository: add at a
   tag, build, fetch the locked commit rather than the newest, a package
   with top-level code, remove).
+
+# Unsigned arithmetic, `@internal`, keyword hover, and the tests on Windows
+
+- **`u32` and `u64` are unsigned in arithmetic too:** `/`, `%`, `>>`,
+  `<` `<=` `>` `>=`, constant folding, and conversions to and from floats
+  (IR: `UDiv`, `UMod`, `UShiftRight`, `Below` … `AboveEqual`). Two integers
+  of one size, one of them unsigned, combine to the unsigned type like in C;
+  before, the right side's type won, so `u + 1` was an `i32`. **This changes
+  what existing programs with `u32` / `u64` do.** Comparing one with
+  `>= 0` or `< 0` warns (W0005), since it can't be negative.
+- **Bounds-check elimination** only trusts `i32` and `i64` variables:
+  unsigned ones wrap to large indexes, and `i8` / `i16` ones wrap early. It
+  also no longer looks through explicit narrowing (`i32(i) < a.size` says
+  nothing about a big `i`), which removed checks that were needed.
+- **`@internal` is enforced** (E0013): only the file that defines it can name
+  it. The code of a generic definition counts as being in its own file.
+- **`Fractal lsp`:** hovering a keyword explains it (`Lsp/Keywords.cpp`, the
+  same texts as the Fractal Editor). Rename refuses every keyword of the
+  lexer, instead of a separate list.
+- **Names the assembler reserves** (`abs`, `to`, `at`, `far`, `r8`,
+  `static`…) work on Windows and Linux: they're written `$abs` in NASM.
+- **Large stack frames on Windows** (4 KB of locals or more) touch each page
+  in order; a function with a big local array could crash before.
+- **The tests that run programs were skipped on Windows** (they looked for
+  the tools with `which … > /dev/null`, which cmd.exe can't run). They run
+  now.
+- **Tests: 444 → 450.**

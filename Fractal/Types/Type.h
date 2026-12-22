@@ -462,6 +462,24 @@ namespace Fractal {
 	    }
 	}
 
+	// A float constant as an integer of type `type`, toward zero (its bits: a
+	// u64 can be above INT64_MAX). Out of range gives what the CPU would.
+	inline int64_t floatToInteger(double value, const TypePtr& type) {
+	    const double limit = 9223372036854775808.0; // 2^63
+	    if (isFundamental(type, BasicType::U64) && value >= limit && value < 2 * limit)
+	        return (int64_t)(uint64_t)value;
+	    if (!(value >= -limit && value < limit)) return INT64_MIN;
+	    return (int64_t)value;
+	}
+
+	// The type two integers combine to, like C: the wider one's, and with
+	// the same width the unsigned one's.
+	inline TypePtr combinedInteger(const TypePtr& a, const TypePtr& b) {
+	    int x = (int)isNumType(a), y = (int)isNumType(b);
+	    if (x != y) return x > y ? a : b;
+	    return isUnsignedType(b) ? b : a;
+	}
+
 	// Size in bytes of a value of `type` in memory. Same as typeSize() for
 	// scalars; an array [T, N] takes N elements of T laid out contiguously.
 	inline int64_t typeByteSize(TypePtr type) {

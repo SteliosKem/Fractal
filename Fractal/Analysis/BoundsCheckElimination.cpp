@@ -17,11 +17,23 @@ namespace {
 
 // -- Expression helpers -------------------------------------------------------
 
+// Casts that keep a value in range as far as this pass is concerned: to a
+// signed 32- or 64-bit integer, not from an unsigned type of that size, and
+// not an explicit narrowing (`i32(n)` can turn a big n into a small one).
+bool keepsValue(const CastExpression& cast) {
+    if (!isFundamental(cast.target, BasicType::I32) && !isFundamental(cast.target, BasicType::I64)) return false;
+    const TypePtr& from = cast.expr->expressionType;
+    if (!(bool)isNumType(from)) return false;
+    const int to = (int)typeSize(cast.target), size = (int)typeSize(from);
+    if (isUnsignedType(from)) return size < to;
+    return size <= to || !cast.isExplicit;
+}
+
 // Also sees through a compound assignment's CompoundValue to its target, so
 // `i += 1` reads like `i = i + 1`.
 Expression* stripCasts(Expression* e) {
     while (true) {
-        if (auto* cast = dynamic_cast<CastExpression*>(e)) e = cast->expr.get();
+        if (auto* cast = dynamic_cast<CastExpression*>(e); cast && keepsValue(*cast)) e = cast->expr.get();
         else if (auto* current = dynamic_cast<CompoundValue*>(e)) e = current->target;
         else return e;
     }
@@ -29,7 +41,12 @@ Expression* stripCasts(Expression* e) {
 
 // An integer constant, including a negated one (`-1` parses as -(1)).
 std::optional<int64_t> constantOf(Expression* e) {
-    e = stripCasts(e);
+    // Converted like the program would: `let i: i32 = 3000000000;` is negative.
+    if (auto* cast = dynamic_cast<CastExpression*>(e)) {
+        auto inner = (bool)isNumType(cast->target) ? constantOf(cast->expr.get()) : std::nullopt;
+        if (!inner) return std::nullopt;
+        return fitConstant(*inner, cast->target);
+    }
     if (auto* literal = dynamic_cast<IntegerLiteral*>(e)) return literal->value;
     if (auto* unary = dynamic_cast<UnaryOperation*>(e); unary && unary->operatorToken.type == MINUS)
         if (auto inner = constantOf(unary->expression.get())) return -*inner;
@@ -168,7 +185,16 @@ struct VariableInfo {
 class Eliminator {
 public:
     Eliminator(FunctionDefinition& function, const std::set<std::string>& globals)
-        : m_function{ function }, m_globals{ globals } {}
+        : m_function{ function }, m_globals{ globals } {
+        for (const auto& parameter : function.parameterList)
+            if (!isPlainInteger(parameter->type)) m_otherTypes.insert(parameter->nameToken.value);
+    }
+
+    // The rules here are about i32 and i64: unsigned variables wrap to big
+    // values instead of negative ones, and smaller ones wrap much earlier.
+    static bool isPlainInteger(const TypePtr& type) {
+        return isFundamental(type, BasicType::I32) || isFundamental(type, BasicType::I64);
+    }
 
     void run() {
         collectVariables();
@@ -218,6 +244,7 @@ private:
             [&](VariableDefinition& v) {
                 VariableInfo& info = m_variables[v.nameToken.value];
                 info.definitions++;
+                if (!isPlainInteger(v.variableType)) m_otherTypes.insert(v.nameToken.value);
                 info.isI64 = typeSize(v.variableType) == Size::QWord;
                 if (!v.initializer) return;
                 if (auto c = constantOf(v.initializer.get()); c && *c >= 0) {
@@ -267,7 +294,7 @@ private:
     // assignments: not address-taken, not a global, not defined twice.
     bool trackable(const std::string& name) const {
         auto it = m_variables.find(name);
-        if (m_globals.count(name)) return false;
+        if (m_globals.count(name) || m_otherTypes.count(name)) return false;
         return it == m_variables.end() || (it->second.definitions <= 1 && !it->second.addressTaken);
     }
 
@@ -494,6 +521,7 @@ private:
     FunctionDefinition& m_function;
     const std::set<std::string>& m_globals;
     std::map<std::string, VariableInfo> m_variables;
+    std::set<std::string> m_otherTypes; // variables that aren't an i32 or i64
     bool m_marking{ false };
 };
 

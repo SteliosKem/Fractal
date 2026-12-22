@@ -28,8 +28,7 @@ struct ProjectBuild {
 };
 
 bool toolsAvailable() {
-    static const bool available = std::system("which nasm > /dev/null 2>&1") == 0
-                               && std::system("which gcc > /dev/null 2>&1") == 0;
+    static const bool available = tf::toolOnPath("nasm") && tf::toolOnPath("gcc");
     return available;
 }
 
@@ -60,7 +59,7 @@ ProjectBuild buildProject(const std::string &name, const std::map<std::string, s
 
     ProjectBuild result{ ok, json::parse(captured.str()), dir };
     if (ok && !checkOnly) {
-        int raw = std::system(("\"" + result.doc["output"].get<std::string>() + "\"").c_str());
+        int raw = tf::shell("\"" + result.doc["output"].get<std::string>() + "\"");
 #if defined(_WIN32) || defined(_WIN64)
         result.exitCode = raw;
 #else
@@ -350,4 +349,57 @@ TEST_CASE("files: --check reports errors without writing or linking anything") {
     REQUIRE(d != nullptr);
     CHECK(fileOf(*d) == "square.frc");
     CHECK(!fs::exists(bad.dir / "build"));
+}
+
+// -- @internal --------------------------------------------------------------
+
+TEST_CASE("files: @internal definitions can only be used in their own file") {
+    const std::string shapes =
+        "<define>\n"
+        "@internal const SECRET: i32 = 5;\n"
+        "@internal fn helper(): i32 { return SECRET + 1; }\n"
+        "@internal class Hidden { public x: i32 = 2; }\n"
+        "@internal enum Mode { A, B }\n"
+        "@internal class Pair<T> { public a: T; }\n"
+        "@internal fn pick<T>(a: T): T { return a; }\n"
+        "class Box<T> { public value: T; public twice(): T { return pick(value) + value; } }\n"
+        "fn open(): i32 { let h: Hidden; let p: Pair<i32>; p.a = 1; let b: Box<Hidden>;\n"
+        "    if Mode.B == Mode.A => return 0; return helper() + h.x + p.a; }\n"
+        "fn make(): (Hidden) { return &null; }\n"
+        "<!define>\n";
+    // Using what the file shares is fine, also when that uses internal ones
+    // (a generic class's code belongs to the file it's written in).
+    const std::string fine = "let b: Box<i32>;\nb.value = 3;\nlet p = make();\nreturn open() + b.twice();\n";
+    if (toolsAvailable()) {
+        auto ok = buildProject("internal_ok", {{"app.frc", fine}, {"shapes.frc", shapes}});
+        CHECK(ok.ok);
+        CHECK_EQ(ok.exitCode, 15);
+    }
+    // A local or a member with the same name isn't the other file's.
+    CHECK(buildProject("internal_local", {{"app.frc", "<define>\nclass K { public helper(): i32 { return 1; } public f(): i32 { return helper(); } }\n<!define>\nlet SECRET = 4;\nlet k: K;\nreturn SECRET + k.f();\n"}, {"shapes.frc", shapes}}, true).ok);
+
+    const std::pair<std::string, std::string> uses[] = {
+        {"let x = helper();\n", "helper"},
+        {"let x = SECRET;\n", "SECRET"},
+        {"let x: Hidden;\n", "Hidden"},
+        {"let x: (Hidden) = &null;\n", "Hidden"},
+        {"let x = Hidden { x: 1 };\n", "Hidden"},
+        {"let x = Hidden();\n", "Hidden"},
+        {"let x = Mode.A;\n", "Mode"},
+        {"let x = Mode(1);\n", "Mode"},
+        {"let x: Pair<i32>;\n", "Pair"},
+        {"let x = Pair::<i32> { a: 1 };\n", "Pair"},
+        {"let x = pick(3);\n", "pick"},
+        {"let x: Box<Hidden>;\n", "Hidden"},
+        {"<define>\nclass Kid inherits Hidden { }\n<!define>\nlet x = 1;\n", "Hidden"},
+    };
+    for (const auto &[code, name] : uses) {
+        auto r = buildProject("internal_use", {{"app.frc", code}, {"shapes.frc", shapes}}, true);
+        CHECK(!r.ok);
+        const json *d = findDiagnostic(r.doc, "'" + name + "' is internal to 'shapes.frc'");
+        if (!d) std::cerr << "    not reported: " << code;
+        REQUIRE(d != nullptr);
+        CHECK_EQ(fileOf(*d), std::string("app.frc"));
+        CHECK_EQ((*d)["code"].get<std::string>(), std::string("E0013"));
+    }
 }

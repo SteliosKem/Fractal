@@ -16,6 +16,9 @@ namespace Fractal {
         case IR::Cond::Greater:      return ComparisonType::Greater;
         case IR::Cond::GreaterEqual: return ComparisonType::GreaterEqual;
         case IR::Cond::Below:        return ComparisonType::Below;
+        case IR::Cond::BelowEqual:   return ComparisonType::BelowEqual;
+        case IR::Cond::Above:        return ComparisonType::Above;
+        case IR::Cond::AboveEqual:   return ComparisonType::AboveEqual;
         }
         return ComparisonType::None;
     }
@@ -106,7 +109,9 @@ namespace Fractal {
     OperandPtr CodeGenerator::operand(const IR::Value& value) {
         switch (value.kind) {
         case IR::ValueKind::Constant:
-            return intConst(value.constant);
+            // A 32-bit value as its signed twin: the same bits, and always
+            // usable as an immediate (a u32 can be above INT32_MAX).
+            return intConst(value.size == Size::DWord ? (int64_t)(int32_t)value.constant : value.constant);
         case IR::ValueKind::Temp: {
             Size size = m_function->temps[value.id].size;
             auto allocated = m_allocation.registers.find(value.id);
@@ -344,6 +349,8 @@ namespace Fractal {
         case ComparisonType::LessEqual:    return ComparisonType::Greater;
         case ComparisonType::Below:        return ComparisonType::AboveEqual;
         case ComparisonType::AboveEqual:   return ComparisonType::Below;
+        case ComparisonType::Above:        return ComparisonType::BelowEqual;
+        case ComparisonType::BelowEqual:   return ComparisonType::Above;
         default:                           return type;
         }
     }
@@ -428,6 +435,21 @@ namespace Fractal {
             emit(move(operand(in.a), dst));
             OperandPtr b = operand(in.b);
             emit(in.op == Op::Add ? add(dst, b) : in.op == Op::Sub ? sub(dst, b) : mul(dst, b));
+            return;
+        }
+        case Op::UDiv:
+        case Op::UMod: {
+            // Like idiv below, with rdx zero instead of the sign.
+            Size size = in.dst.size;
+            emit(move(operand(in.a), reg(Register::AX, size)));
+            OperandPtr divisor = operand(in.b);
+            if (in.b.isConstant()) {
+                emit(move(divisor, reg(Register::R10, size)));
+                divisor = reg(Register::R10, size);
+            }
+            emit(move(intConst(0), reg(Register::DX, size)));
+            emit(text("div", {divisor}));
+            emit(move(reg(in.op == Op::UDiv ? Register::AX : Register::DX, size), operand(in.dst)));
             return;
         }
         case Op::Div:
@@ -539,8 +561,9 @@ namespace Fractal {
             return;
         }
         case Op::ShiftLeft:
-        case Op::ShiftRight: {
-            const char* mnemonic = in.op == Op::ShiftLeft ? "shl" : "sar";
+        case Op::ShiftRight:
+        case Op::UShiftRight: {
+            const char* mnemonic = in.op == Op::ShiftLeft ? "shl" : in.op == Op::ShiftRight ? "sar" : "shr";
             Size size = in.dst.size;
             if (in.b.isConstant()) {
                 OperandPtr dst = operand(in.dst);

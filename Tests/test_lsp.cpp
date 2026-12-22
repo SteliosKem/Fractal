@@ -5,11 +5,14 @@
 
 #include "test_framework.h"
 
+#include "Lexer/Token.h"
+#include "Lsp/Keywords.h"
 #include "Lsp/Server.h"
 #include "Sequence/Sequence.h"
 #include "Utilities.h"
 
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -131,6 +134,11 @@ TEST_CASE("lsp: definition, references, hover, symbols and rename across a proje
     const std::string hover = client.request("textDocument/hover", at(appUri, 0, 10))["result"]["contents"]["value"];
     CHECK(hover.find("fn twice(n: i32): i32") != std::string::npos);
     CHECK(hover.find("Twice n.") != std::string::npos);
+    // A keyword explains itself, with its range; not inside a string.
+    const json keyword = client.request("textDocument/hover", at(appUri, 2, 2))["result"];
+    CHECK(keyword["contents"]["value"].get<std::string>().find("Ends the function") != std::string::npos);
+    CHECK_EQ(keyword["range"]["start"]["character"].get<int>(), 0);
+    CHECK_EQ(keyword["range"]["end"]["character"].get<int>(), 6);
 
     const json refs = client.request("textDocument/references", {{"textDocument", {{"uri", appUri}}}, {"position", {{"line", 0}, {"character", 10}}}, {"context", {{"includeDeclaration", true}}}})["result"];
     REQUIRE_EQ(refs.size(), (size_t)2);
@@ -159,4 +167,27 @@ TEST_CASE("lsp: definition, references, hover, symbols and rename across a proje
     REQUIRE_EQ(typo.size(), (size_t)1);
     CHECK_EQ(typo[0]["code"].get<std::string>(), std::string("E0010"));
     CHECK(client.request("textDocument/formatting", {{"textDocument", {{"uri", appUri}}}})["error"]["code"] == -32601);
+}
+
+TEST_CASE("lsp: every keyword of the language has an explanation") {
+    for (const auto &[word, type] : Fractal::KEYWORD_MAP) {
+        const Fractal::Lsp::KeywordHelp *help = Fractal::Lsp::findKeyword(word);
+        if (!help) std::cerr << "    no explanation: " << word << "\n";
+        CHECK(help != nullptr);
+    }
+    auto word = [](const std::string &text, size_t offset) {
+        const auto found = Fractal::Lsp::keywordAt(text, offset);
+        return found ? text.substr(found->from, found->to - found->from) : std::string();
+    };
+    CHECK_EQ(word("<define>\n<!define>", 3), std::string("<define>"));
+    CHECK_EQ(word("<define>\n<!define>", 13), std::string("<!define>"));
+    CHECK_EQ(word("@external fn f();", 4), std::string("external"));
+    CHECK_EQ(word("test \"a\" { }", 1), std::string("test"));
+    CHECK_EQ(word("let test = 1;", 5), std::string());
+    CHECK_EQ(word("let s = \"a while \\\" if\"; loop", 12), std::string());
+    CHECK_EQ(word("let s = \"a while \\\" if\"; loop", 21), std::string());
+    CHECK_EQ(word("let s = \"a while \\\" if\"; loop", 28), std::string("loop"));
+    CHECK_EQ(word("// if so\nif", 4), std::string());
+    CHECK_EQ(word("// if so\nif", 10), std::string("if"));
+    CHECK_EQ(word("/* if */ if", 4), std::string());
 }

@@ -2,6 +2,7 @@
 // Contains the IntelCodeEmmision method implementations
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
+#include <set>
 #include <cctype>
 #include <map>
 #include "IntelCodeEmission.h"
@@ -48,7 +49,38 @@ namespace Fractal {
     // Single source of truth for platform-specific name mangling. Mach-O (Mac)
     // expects leading underscores on every C symbol; PE/ELF (Win/Linux) does not.
     std::string IntelCodeEmission::mangle(const std::string& name) const {
-        return assemblySymbol(name, m_platform);
+        std::string symbol = assemblySymbol(name, m_platform);
+        // `$abs` is how NASM writes a symbol named like one of its own words.
+        return isNasmWord(symbol) ? "$" + symbol : symbol;
+    }
+
+    // Whether NASM reads `name` as a register or keyword instead of a symbol
+    // (in any case). Instruction names are fine: it tells those apart.
+    bool isNasmWord(const std::string& name) {
+        std::string word = name;
+        for (char& c : word) c = (char)std::tolower((unsigned char)c);
+        static const std::set<std::string> WORDS = {
+            "al", "ah", "ax", "eax", "rax", "bl", "bh", "bx", "ebx", "rbx", "cl", "ch", "cx", "ecx", "rcx",
+            "dl", "dh", "dx", "edx", "rdx", "si", "sil", "esi", "rsi", "di", "dil", "edi", "rdi",
+            "bp", "bpl", "ebp", "rbp", "sp", "spl", "esp", "rsp", "cs", "ds", "es", "fs", "gs", "ss",
+            "segr6", "segr7", "abs", "rel", "far", "near", "short", "strict", "byte", "word", "dword",
+            "qword", "tword", "oword", "yword", "zword", "to", "nosplit", "seg", "wrt", "times", "default",
+            "section", "segment", "global", "extern", "common", "static", "bits", "use16", "use32", "use64",
+            "absolute", "struc", "endstruc", "istruc", "iend", "at", "align", "alignb", "incbin", "cpu",
+            "float", "rep", "repe", "repne", "repz", "repnz", "lock", "xacquire", "xrelease", "bnd", "nobnd",
+            "a16", "a32", "a64", "o16", "o32", "o64", "osp", "asp", "wait", "required", "import", "export", "group",
+            "library", "module", "safeseh", "uppercase", "__utf16__", "__utf32__"};
+        if (WORDS.count(word)) return true;
+        // Numbered registers: r8d, xmm0, st1, k3...
+        size_t digits = 0;
+        while (digits < word.size() && !std::isdigit((unsigned char)word[digits])) digits++;
+        size_t end = digits;
+        while (end < word.size() && std::isdigit((unsigned char)word[end])) end++;
+        if (digits == 0 || end == digits) return false;
+        const std::string family = word.substr(0, digits), suffix = word.substr(end);
+        if (family == "r") return suffix.empty() || suffix == "b" || suffix == "w" || suffix == "d" || suffix == "l";
+        static const std::set<std::string> FAMILIES = {"mm", "xmm", "ymm", "zmm", "tmm", "st", "k", "bnd", "cr", "dr", "tr"};
+        return suffix.empty() && FAMILIES.count(family) > 0;
     }
 
     std::string assemblySymbol(const std::string& name, Platform platform) {
@@ -630,6 +662,19 @@ namespace Fractal {
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {
         writeILine("push rbp");
         writeILine("mov rbp, rsp");
+        // Windows grows the stack one page at a time, as the page below the
+        // last one is touched: a bigger frame touches each page in order
+        // first (r10 and r11 hold nothing yet).
+        if (m_platform == Platform::Win && stackAlloc >= 4096) {
+            const std::string loop = "..@probe" + std::to_string(m_stackProbes++);
+            writeILine("mov r10, rsp");
+            writeILine("mov r11d, " + std::to_string(stackAlloc / 4096));
+            writeLine(loop + ":");
+            writeILine("sub r10, 4096");
+            writeILine("test dword [r10], r10d");
+            writeILine("dec r11d");
+            writeILine("jnz " + loop);
+        }
         if (stackAlloc)   // leaf functions in registers need no frame space
             writeILine("sub rsp, " + std::to_string(stackAlloc));
     }
@@ -881,6 +926,10 @@ namespace Fractal {
             return "le";
         case ComparisonType::Below:
             return "b";
+        case ComparisonType::BelowEqual:
+            return "be";
+        case ComparisonType::Above:
+            return "a";
         case ComparisonType::AboveEqual:
             return "ae";
         case ComparisonType::None:

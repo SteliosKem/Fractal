@@ -12,6 +12,8 @@ namespace Fractal {
 	// The assembly symbol for a function or global: escaped for NASM (generic
 	// instances like `List<i64>.push`), with `_` in front on macOS.
 	std::string assemblySymbol(const std::string& name, Platform platform);
+	// Whether NASM has its own meaning for `name`.
+	bool isNasmWord(const std::string& name);
 
 	class IntelCodeEmission : public CodeEmitter {
 	public:
@@ -69,6 +71,7 @@ namespace Fractal {
 		// convention difference between PE/ELF and Mach-O is the leading
 		// underscore on every C symbol on Mac.
 		std::string mangle(const std::string& name) const;
+		int m_stackProbes{ 0 }; // labels made for large frames (Windows)
 
 		void write(const std::string& text);
 		void writeLine(const std::string& line);

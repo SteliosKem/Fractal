@@ -24,9 +24,9 @@
 
 namespace {
 
-// True if `which <tool>` succeeds — i.e. the tool is on PATH.
+// True if the tool is on PATH.
 bool toolAvailable(const std::string &tool) {
-    return std::system(("which " + tool + " > /dev/null 2>&1").c_str()) == 0;
+    return tf::toolOnPath(tool);
 }
 
 bool toolchainAvailable() {
@@ -76,7 +76,7 @@ int compileAndRun(const std::string &progName, bool registerAllocation = true) {
     }
 
     auto binary = outDir / progName;
-    int raw = std::system(("\"" + binary.string() + "\"").c_str());
+    int raw = tf::shell("\"" + binary.string() + "\"");
     return extractExitCode(raw);
 }
 
@@ -385,9 +385,9 @@ TEST_CASE("e2e: C functions taking and returning structs by value") {
     auto binary = outDir / "c_structs";
 #endif
     std::string link = cc + "\"" + object.string() + "\" \"" + (programDir / "c_structs.c").string()
-                     + "\" -o \"" + binary.string() + "\" > /dev/null 2>&1";
-    REQUIRE(std::system(link.c_str()) == 0);
-    CHECK_EQ(extractExitCode(std::system(("\"" + binary.string() + "\"").c_str())), 42);
+                     + "\" -o \"" + binary.string() + "\" > " + tf::NOWHERE + " 2>&1";
+    REQUIRE(tf::shell(link) == 0);
+    CHECK_EQ(extractExitCode(tf::shell("\"" + binary.string() + "\"")), 42);
 }
 
 TEST_CASE("e2e: object literals, object equality and array copies") {
@@ -441,4 +441,31 @@ TEST_CASE("e2e: generics") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("generics"), 42);
     CHECK_EQ(compileAndRun("generics", false), 42);
+}
+
+// -- Unsigned integers --------------------------------------------------------
+
+TEST_CASE("e2e: u32 and u64 divide, shift, compare and convert as unsigned") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("unsigned"), 13);
+    CHECK_EQ(compileAndRun("unsigned", false), 13);
+}
+
+// Counting an unsigned index down past 0 wraps to a big number: the check
+// must stay, though `i >= 0` holds.
+TEST_CASE("e2e: unsigned indexes stay bounds-checked") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("unsigned_index"), 101);
+    CHECK_EQ(compileAndRun("narrowed_index"), 101);
+}
+
+TEST_CASE("e2e: names that mean something to the assembler") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("reserved_names"), 45);
+}
+
+TEST_CASE("e2e: a function with a lot of local data") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("large_frame"), 42);
+    CHECK_EQ(compileAndRun("large_frame", false), 42);
 }
