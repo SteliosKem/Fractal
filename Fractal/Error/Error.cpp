@@ -373,6 +373,7 @@ namespace Fractal {
 				if (!d.signature.empty()) j["signature"] = d.signature;
 				if (!d.container.empty()) j["container"] = d.container;
 				if (!d.inherits.empty()) j["inherits"] = d.inherits;
+				if (d.overrides >= 0) j["overrides"] = d.overrides;
 				if (d.isPrivate) j["private"] = true;
 				if (d.external) j["external"] = true;
 				if (d.isConst) j["const"] = true;

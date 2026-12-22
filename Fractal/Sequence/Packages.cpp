@@ -7,8 +7,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <functional>
+#include <map>
+#include <optional>
 #include <regex>
 #include <set>
+#include <sstream>
 
 #include "Utilities.h"
 
@@ -122,6 +127,69 @@ bool checkout(const std::string &name, const std::string &url, const fs::path &d
     return false;
 }
 
+// A package's own build_config.json (null when it has none that can be read).
+ordered configOf(const fs::path &dir) {
+    std::error_code ec;
+    if (!fs::exists(dir / "build_config.json", ec)) return nullptr;
+    ordered doc = ordered::parse(readFile(dir / "build_config.json"), nullptr, false);
+    return doc.is_object() ? doc : ordered(nullptr);
+}
+
+// A package that a build_config.json lists: the project's (`by` is empty) or that of the package `by`.
+struct Wanted {
+    std::string name, url, rev, by;
+};
+
+template <typename Json>
+std::deque<Wanted> packagesIn(const Json &config, const std::string &by) {
+    std::deque<Wanted> out;
+    if (!config.is_object() || !config.contains("Packages") || !config["Packages"].is_object()) return out;
+    auto text = [](const Json &spec, const char *field) {
+        return spec.is_object() && spec.contains(field) && spec[field].is_string() ? spec[field].template get<std::string>() : std::string();
+    };
+    for (const auto &[name, spec] : config["Packages"].items()) out.push_back({name, text(spec, "git"), text(spec, "rev"), by});
+    return out;
+}
+
+// A package's sources: its own SourcePath, else src/, else the folder. A
+// package that is a project leaves out its main file (its own program).
+std::vector<fs::path> sourcesOf(const fs::path &dir, const ordered &own) {
+    fs::path sources = dir;
+    std::string mainName;
+    std::error_code ec;
+    if (own.is_object()) {
+        sources = dir / own.value("SourcePath", "src");
+        mainName = own.value("Name", "");
+    } else if (fs::is_directory(dir / "src", ec)) {
+        sources = dir / "src";
+    }
+    std::vector<fs::path> files;
+    for (auto it = fs::recursive_directory_iterator(sources, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string leaf = it->path().filename().string();
+        if (it->is_directory() && (leaf == ".git" || leaf == "packages" || leaf == "build")) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file() && it->path().extension() == ".frc" && it->path().stem() != mainName)
+            files.push_back(it->path());
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+// The names of the fetched packages a project needs: its own, and theirs.
+std::set<std::string> neededPackages(const fs::path &packages, const ordered &config) {
+    std::set<std::string> out;
+    std::deque<Wanted> queue = packagesIn(config, "");
+    while (!queue.empty()) {
+        const Wanted want = queue.front();
+        queue.pop_front();
+        if (!validName(want.name) || !out.insert(want.name).second) continue;
+        for (Wanted &next : packagesIn(configOf(packages / want.name), want.name)) queue.push_back(std::move(next));
+    }
+    return out;
+}
+
 } // namespace
 
 std::string packageNameFromUrl(const std::string &url) {
@@ -180,6 +248,13 @@ bool addPackage(const fs::path &projectDir, const std::string &url, std::string 
     ordered lock = readJson(lockPath, log).value_or(ordered{{"version", 1}, {"packages", ordered::object()}});
     lock["packages"][name] = {{"git", url}, {"commit", *commit}};
     writeJson(lock, lockPath);
+    // The packages it needs in turn. Without them it can't be used: take it back out.
+    if (!packagesIn(configOf(dir), name).empty() && !fetchPackages(projectDir, log)) {
+        std::ostringstream ignored;
+        removePackage(projectDir, name, ignored);
+        log << "Didn't add " << name << ": the packages it needs couldn't be fetched.\n";
+        return false;
+    }
     log << "Added " << name << " (" << commit->substr(0, 10) << ") from " << url << ".\n";
     return true;
 }
@@ -191,19 +266,24 @@ bool removePackage(const fs::path &projectDir, const std::string &name, std::ost
         log << "The project has no package named " << name << ".\n";
         return false;
     }
+    const fs::path dir = packagesDir(projectDir, *config);
+    const std::set<std::string> before = neededPackages(dir, *config);
     (*config)["Packages"].erase(name);
     if ((*config)["Packages"].empty()) config->erase("Packages");
     writeJson(*config, configPath);
+    // What nothing needs any more goes too: this package, and packages only it needed.
+    const std::set<std::string> after = neededPackages(dir, *config);
     const fs::path lockPath = projectDir / "fractal.lock";
-    if (auto lock = readJson(lockPath, log); lock && (*lock)["packages"].is_object()) {
-        (*lock)["packages"].erase(name);
-        writeJson(*lock, lockPath);
+    auto lock = readJson(lockPath, log);
+    for (const std::string &gone : before) {
+        if (after.count(gone)) continue;
+        if (lock && (*lock)["packages"].is_object()) (*lock)["packages"].erase(gone);
+        removeTree(dir / gone); // a valid name: a folder inside the packages folder
+        if (gone != name) log << "Removed " << gone << " (only " << name << " needed it).\n";
     }
-    // Only a folder that is a package's name inside the packages folder.
-    if (validName(name)) {
-        removeTree(packagesDir(projectDir, *config) / name);
-    }
-    log << "Removed " << name << ".\n";
+    if (lock) writeJson(*lock, lockPath);
+    if (after.count(name)) log << name << " isn't the project's own any more, but another package needs it.\n";
+    else log << "Removed " << name << ".\n";
     return true;
 }
 
@@ -217,23 +297,41 @@ bool fetchPackages(const fs::path &projectDir, std::ostream &log) {
     const fs::path lockPath = projectDir / "fractal.lock";
     ordered lock = readJson(lockPath, log).value_or(ordered{{"version", 1}, {"packages", ordered::object()}});
     if (!lock["packages"].is_object()) lock["packages"] = ordered::object();
-    const ordered packages = (*config)["Packages"].is_object() ? (*config)["Packages"] : ordered::object();
+    const fs::path packages = packagesDir(projectDir, *config);
+
+    // The project's own packages first, then what those need, and so on: the
+    // project's choice of a package wins, and two packages that need another
+    // one must agree on it.
+    std::deque<Wanted> queue = packagesIn(*config, "");
+    std::map<std::string, Wanted> chosen;
     bool ok = true;
-    std::set<std::string> listed;
-    for (const auto &[name, spec] : packages.items()) {
-        listed.insert(name);
-        const std::string url = spec.is_object() ? spec.value("git", "") : "";
-        const std::string rev = spec.is_object() ? spec.value("rev", "") : "";
-        if (!validName(name) || !validRef(url) || (!rev.empty() && !validRef(rev))) {
-            log << "Package " << name << " in build_config.json needs a \"git\" URL (and maybe a \"rev\").\n";
+    while (!queue.empty()) {
+        const Wanted want = queue.front();
+        queue.pop_front();
+        const std::string needed = want.by.empty() ? "" : " (needed by " + want.by + ")";
+        if (!validName(want.name) || !validRef(want.url) || (!want.rev.empty() && !validRef(want.rev))) {
+            log << "Package " << want.name << " in " << (want.by.empty() ? "" : want.by + "'s ")
+                << "build_config.json needs a \"git\" URL (and maybe a \"rev\").\n";
             ok = false;
             continue;
         }
+        if (auto it = chosen.find(want.name); it != chosen.end()) {
+            const Wanted &first = it->second;
+            if (first.by.empty() || (first.url == want.url && (want.rev.empty() || first.rev == want.rev))) continue;
+            auto described = [](const Wanted &w) { return w.url + (w.rev.empty() ? "" : " at " + w.rev); };
+            log << first.by << " and " << want.by << " need different versions of " << want.name << ": "
+                << described(first) << ", and " << described(want) << ". Add the one to use to the project: "
+                << "Fractal add <git-url> --name " << want.name << " --rev <rev>\n";
+            ok = false;
+            continue;
+        }
+        chosen.emplace(want.name, want);
+
         // The lock's commit, if it's for this URL; else the rev asked for (then pinned).
-        const ordered &locked = lock["packages"].contains(name) ? lock["packages"][name] : ordered();
-        const std::string commit = locked.is_object() && locked.value("git", "") == url ? locked.value("commit", "") : "";
-        const fs::path dir = packagesDir(projectDir, *config) / name;
-        if (!checkout(name, url, dir, commit.empty() ? rev : commit, log)) {
+        const ordered locked = lock["packages"].contains(want.name) ? lock["packages"][want.name] : ordered();
+        const std::string commit = locked.is_object() && locked.value("git", "") == want.url ? locked.value("commit", "") : "";
+        const fs::path dir = packages / want.name;
+        if (!checkout(want.name, want.url, dir, commit.empty() ? want.rev : commit, log)) {
             ok = false;
             continue;
         }
@@ -242,53 +340,75 @@ bool fetchPackages(const fs::path &projectDir, std::ostream &log) {
             ok = false;
             continue;
         }
-        if (commit.empty()) log << "Pinned " << name << " at " << now->substr(0, 10) << ".\n";
-        lock["packages"][name] = {{"git", url}, {"commit", *now}};
-        log << name << " " << now->substr(0, 10) << "\n";
+        if (commit.empty()) log << "Pinned " << want.name << " at " << now->substr(0, 10) << needed << ".\n";
+        lock["packages"][want.name] = {{"git", want.url}, {"commit", *now}};
+        log << want.name << " " << now->substr(0, 10) << needed << "\n";
+        for (Wanted &next : packagesIn(configOf(dir), want.name)) queue.push_back(std::move(next));
     }
     std::vector<std::string> stale;
     for (const auto &[name, _] : lock["packages"].items())
-        if (!listed.count(name)) stale.push_back(name);
+        if (!chosen.count(name)) stale.push_back(name);
     for (const std::string &name : stale) lock["packages"].erase(name);
     writeJson(lock, lockPath);
     return ok;
 }
 
+std::optional<ordered> listPackages(const fs::path &projectDir, std::ostream &log) {
+    const auto config = readJson(projectDir / "build_config.json", log);
+    if (!config) {
+        log << "There is no build_config.json in " << projectDir.string() << ".\n";
+        return std::nullopt;
+    }
+    const ordered lock = readJson(projectDir / "fractal.lock", log).value_or(ordered::object());
+    const fs::path packages = packagesDir(projectDir, *config);
+    ordered out = ordered::array();
+    std::set<std::string> seen;
+    std::deque<Wanted> queue = packagesIn(*config, "");
+    while (!queue.empty()) {
+        const Wanted want = queue.front();
+        queue.pop_front();
+        if (!validName(want.name) || !seen.insert(want.name).second) continue;
+        const fs::path dir = packages / want.name;
+        std::error_code ec;
+        ordered entry = {{"name", want.name}, {"git", want.url}};
+        if (!want.rev.empty()) entry["rev"] = want.rev;
+        if (lock.contains("packages") && lock["packages"].is_object() && lock["packages"].contains(want.name))
+            if (const ordered &locked = lock["packages"][want.name]; locked.is_object() && locked.value("git", "") == want.url)
+                entry["commit"] = locked.value("commit", "");
+        if (!want.by.empty()) entry["neededBy"] = want.by;
+        entry["fetched"] = fs::is_directory(dir, ec);
+        entry["files"] = ordered::array();
+        const ordered own = configOf(dir);
+        for (const fs::path &file : sourcesOf(dir, own)) entry["files"].push_back(file.string());
+        out.push_back(entry);
+        for (Wanted &next : packagesIn(own, want.name)) queue.push_back(std::move(next));
+    }
+    return out;
+}
+
 std::vector<fs::path> packageSources(const fs::path &projectDir, const nlohmann::json &config, std::string &error) {
     std::vector<fs::path> out;
-    if (!config.is_object() || !config.contains("Packages") || !config["Packages"].is_object()) return out;
-    for (const auto &[name, _] : config["Packages"].items()) {
-        const fs::path dir = packagesDir(projectDir, config) / name;
+    const fs::path packages = packagesDir(projectDir, config);
+    std::set<std::string> seen;
+    // Each package once, after the packages it needs.
+    std::function<bool(const Wanted &)> add = [&](const Wanted &want) {
+        if (!seen.insert(want.name).second) return true;
+        const fs::path dir = packages / want.name;
         std::error_code ec;
-        if (!validName(name) || !fs::is_directory(dir, ec)) {
-            error = "Package '" + name + "' isn't fetched: run 'Fractal fetch' in " + projectDir.string();
-            return {};
+        if (!validName(want.name) || !fs::is_directory(dir, ec)) {
+            error = "Package '" + want.name + "'" + (want.by.empty() ? "" : ", which '" + want.by + "' needs,")
+                  + " isn't fetched: run 'Fractal fetch' in " + projectDir.string();
+            return false;
         }
-        // Its sources: its own SourcePath, else src/, else the folder. A
-        // package that is a project leaves out its main file (its own program).
-        fs::path sources = dir;
-        std::string mainName;
-        const bool isProject = fs::exists(dir / "build_config.json", ec);
-        const nlohmann::json own = isProject ? nlohmann::json::parse(readFile(dir / "build_config.json"), nullptr, false) : nlohmann::json();
-        if (isProject && own.is_object()) {
-            sources = dir / own.value("SourcePath", "src");
-            mainName = own.value("Name", "");
-        } else if (fs::is_directory(dir / "src", ec)) {
-            sources = dir / "src";
-        }
-        std::vector<fs::path> files;
-        for (auto it = fs::recursive_directory_iterator(sources, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            const std::string leaf = it->path().filename().string();
-            if (it->is_directory() && (leaf == ".git" || leaf == "packages" || leaf == "build")) {
-                it.disable_recursion_pending();
-                continue;
-            }
-            if (it->is_regular_file() && it->path().extension() == ".frc" && it->path().stem() != mainName)
-                files.push_back(it->path());
-        }
-        std::sort(files.begin(), files.end());
+        const ordered own = configOf(dir);
+        for (const Wanted &next : packagesIn(own, want.name))
+            if (!add(next)) return false;
+        const std::vector<fs::path> files = sourcesOf(dir, own);
         out.insert(out.end(), files.begin(), files.end());
-    }
+        return true;
+    };
+    for (const Wanted &want : packagesIn(config, ""))
+        if (!add(want)) return {};
     return out;
 }
 

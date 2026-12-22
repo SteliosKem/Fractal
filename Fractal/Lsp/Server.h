@@ -57,6 +57,8 @@ namespace Fractal::Lsp {
         void check(const std::filesystem::path& path);
         // The unit `path` is checked in: its project's folder, or the file itself.
         std::filesystem::path unitOf(const std::filesystem::path& path) const;
+        // Whether `file` is outside the unit of `path`: the standard library's or a package's.
+        bool isLibrary(const std::filesystem::path& file, const std::filesystem::path& path) const;
         // The last check of `path`'s unit (checking it first if there's none).
         const Analysis* analysisFor(const std::filesystem::path& path);
 
@@ -70,6 +72,10 @@ namespace Fractal::Lsp {
         // The definition id of the name at a position, or -1.
         int symbolAt(const json& params, const Analysis** analysis);
         json location(const json& entry) const;
+        // The definitions that are the same name in the source as `id`: one
+        // for each instance of a generic. With `overrides`, also the methods it
+        // overrides and those that override it (they must keep one name).
+        std::set<int> sameName(const Analysis& analysis, int id, bool overrides) const;
 
         json definition(const json& params);
         json references(const json& params);

@@ -2627,3 +2627,26 @@ For what a code means, run: Fractal explain <code>
   the tools with `which … > /dev/null`, which cmd.exe can't run). They run
   now.
 - **Tests: 444 → 450.**
+
+# Renaming methods, packages of packages, and characters outside ASCII
+
+- **Rename in `Fractal lsp`** renames a virtual method together with the ones
+  it overrides and the ones that override it; before, only one was renamed
+  and the program stopped compiling. `--symbols` has the link: `overrides`.
+- **Rename and Find References on a generic's members** cover every instance:
+  `Box<i32>` and `Box<bool>` have their own definitions, and only one's uses
+  were found. Names from the standard library or a package can't be renamed.
+- **Document symbols** list enum values (they looked for a kind that doesn't exist).
+- **Packages of packages** are fetched, pinned and compiled too, flat in
+  `packages/`. Two packages that need different versions of another are an
+  error, unless the project lists it itself. `remove` deletes what only the
+  removed package needed.
+- **"Unknown character"** shows the whole character (`é`, `“`), once,
+  instead of one error with half a character per byte. A UTF-8 byte-order
+  mark at the start of a file is skipped.
+- **`Fractal packages`** lists what a project uses (`--json` with each
+  package's files, for editors).
+- The test runner takes `--shard i/n`.
+- **Tests: 450 → 455.**
+- **The VS Code extension** (`vscode-fractal/`) runs `Fractal lsp`: errors,
+  navigation, hover and rename, next to the highlighting it had.

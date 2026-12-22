@@ -339,3 +339,25 @@ TEST_CASE("symbols: /// doc comments above a definition") {
     CHECK(!definition(s, "parameter", "a")->contains("doc")); // its function's line
     CHECK((*definition(s, "local", "k"))["doc"] == "Kept.");
 }
+
+TEST_CASE("symbols: a method names the one it overrides") {
+    const char *source =
+        "<define>\n"
+        "class A { public virtual f(): i32 { return 1; } }\n"
+        "class B inherits A { }\n"
+        "class C inherits B { public override f(): i32 { return 2; } }\n"
+        "<!define>\n"
+        "let c = C { };\n"
+        "return c.f();\n";
+    bool ok = false;
+    json doc = symbolsOf("overrides", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    int base = -1, child = -1;
+    for (const json &d : doc["symbols"]["definitions"]) {
+        if (d["kind"] != "method") continue;
+        if (d["container"] == "A") { base = d["id"]; CHECK(!d.contains("overrides")); }
+        if (d["container"] == "C") child = d.value("overrides", -2);
+    }
+    CHECK(base >= 0);
+    CHECK_EQ(child, base);
+}

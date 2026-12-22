@@ -202,7 +202,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. `file`/`range` are where the name is defined (`range` covers the name), or `null`. `doc` is its documentation: the `///` lines right above it, without the `///` (and one space), joined with line breaks. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. A method that overrides a parent's has `overrides`, the `id` of the one it replaces. Each instance of a generic (`Box<i32>`, `Box<bool>`) has definitions of its own, at the same place. `file`/`range` are where the name is defined (`range` covers the name), or `null`. `doc` is its documentation: the `///` lines right above it, without the `///` (and one space), joined with line breaks. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -224,12 +224,15 @@ editor with an LSP client gets:
   **Hover** (the definition as Fractal, its type and its `///` doc, or
   what a keyword does), the
   file's **symbols** (functions, classes, methods, fields, enums, globals,
-  tests) and **Rename** (refused for keywords, C functions, and a file's
-  own code — rename the file).
+  tests) and **Rename** (a method together with those it overrides and
+  those that override it; refused for keywords, C functions, names from a
+  library or package, and a file's own code — rename the file).
 
 Positions are LSP's (0-based, UTF-16); documents are synced whole
 (`"change": 1`). Single files are checked without the standard library
 unless the client's `initializationOptions` say `{"singleFileStd": true}`.
+
+VS Code: the extension in [vscode-fractal](vscode-fractal/README.md) starts it.
 
 Neovim (0.11+):
 
@@ -316,6 +319,7 @@ Fractal add https://github.com/me/vec-math.git --rev v1.2 # a tag, branch or com
 Fractal add <url> --name vec                               # another name
 Fractal fetch                                              # after a clone of the project
 Fractal remove vec-math
+Fractal packages                                           # what the project uses (--json for editors)
 ```
 
 - `add` clones the repository into `packages/<name>`, lists it in
@@ -330,7 +334,12 @@ Fractal remove vec-math
   its main file, its own program, is left out), else its `src/`, else its
   folder. They're compiled like the standard library: definitions only
   (`Package files can only contain definitions`), and only what the
-  program uses ends up in it. Packages of packages aren't fetched.
+  program uses ends up in it.
+- The packages a package lists in its own build_config.json come with it,
+  into the same `packages/` folder and fractal.lock. When two packages need
+  different versions of another one, `add` / `fetch` say so; add the version
+  to use to the project itself, whose choice always wins. `remove` also
+  deletes the packages nothing needs any more.
 - Private repositories work through git's own credentials; git is never
   left waiting for a password (`GIT_TERMINAL_PROMPT=0`).
 

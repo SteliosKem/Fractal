@@ -153,3 +153,85 @@ TEST_CASE("packages: add, build, fetch the locked commit, remove") {
     CHECK(!fs::exists(project / "packages" / "vec"));
     CHECK(!Fractal::removePackage(project, "vec", log));
 }
+
+TEST_CASE("packages: a package's own packages") {
+    if (!haveGit()) {
+        std::cerr << "    (skipped: no git)\n";
+        return;
+    }
+    const fs::path root = fs::temp_directory_path() / "fractal_nested_packages";
+    removeTree(root);
+    const fs::path project = root / "app";
+    fs::create_directories(project / "src");
+    auto package = [&](const std::string &name, const std::string &code, const json &packages) {
+        const fs::path dir = root / name;
+        fs::create_directories(dir / "src");
+        Fractal::writeFile("<define>\n" + code + "\n<!define>\n", dir / "src" / (name + "_lib.frc"));
+        Fractal::writeFile(json{{"Name", name}, {"SourcePath", "src"}, {"BuildPath", "build"}, {"Packages", packages}}.dump(), dir / "build_config.json");
+        return sh("git init -q \"" + dir.string() + "\"") && sh(gitIn(dir) + "add -A") && sh(gitIn(dir) + "commit -q -m v1") && sh(gitIn(dir) + "tag v1");
+    };
+    auto git = [&](const std::string &name, const std::string &rev = "") {
+        json spec = {{"git", (root / name).string()}};
+        if (!rev.empty()) spec["rev"] = rev;
+        return spec;
+    };
+    // vec needs base, and base needs vec (a circle is fine); mat needs base at v1.
+    REQUIRE(package("base", "fn base_one(): i64 { return 1; }", {{"vec", git("vec")}}));
+    REQUIRE(package("vec", "fn vec_two(): i64 { return base_one() + 1; }", {{"base", git("base")}}));
+    REQUIRE(package("mat", "fn mat_three(): i64 { return base_one() + 2; }", {{"base", git("base", "v1")}}));
+    Fractal::writeFile(json{{"Name", "app"}, {"SourcePath", "src"}, {"BuildPath", "build"}, {"Architecture", Fractal::defaultArchitecture()}}.dump(), project / "build_config.json");
+    Fractal::writeFile("let x: i64 = vec_two();\nreturn 0;\n", project / "src" / "app.frc");
+    auto config = [&] { return json::parse(Fractal::readFile(project / "build_config.json")); };
+    auto lock = [&] { return json::parse(Fractal::readFile(project / "fractal.lock")); };
+
+    std::ostringstream log;
+    REQUIRE(Fractal::addPackage(project, (root / "vec").string(), "", "", log));
+    CHECK(log.str().find("needed by vec") != std::string::npos);
+    CHECK_EQ(config()["Packages"].size(), (size_t)1); // base is vec's, not the project's
+    CHECK_EQ(lock()["packages"]["base"]["commit"].get<std::string>(), headOf(root / "base"));
+    CHECK_EQ(firstMessage(check(project)), std::string());
+
+    // The list: the project's own first, then what it needs, with their files.
+    auto list = Fractal::listPackages(project, log);
+    REQUIRE(list.has_value());
+    REQUIRE_EQ(list->size(), (size_t)2);
+    CHECK_EQ((*list)[0].value("name", ""), std::string("vec"));
+    CHECK(!(*list)[0].contains("neededBy"));
+    CHECK_EQ((*list)[1].value("neededBy", ""), std::string("vec"));
+    CHECK_EQ((*list)[1].value("commit", ""), headOf(root / "base"));
+    REQUIRE_EQ((*list)[1]["files"].size(), (size_t)1);
+    CHECK_EQ(fs::path((*list)[1]["files"][0].get<std::string>()).filename().string(), std::string("base_lib.frc"));
+
+    // Its folder gone: the build says who needs it, and fetch brings it back.
+    removeTree(project / "packages" / "base");
+    CHECK((*Fractal::listPackages(project, log))[1]["fetched"] == false);
+    CHECK(firstMessage(check(project)).find("Package 'base', which 'vec' needs, isn't fetched") != std::string::npos);
+    REQUIRE(Fractal::fetchPackages(project, log));
+    CHECK_EQ(firstMessage(check(project)), std::string());
+
+    // mat wants another version of base than vec: refused, and nothing is left of it.
+    log.str("");
+    CHECK(!Fractal::addPackage(project, (root / "mat").string(), "", "", log));
+    CHECK(log.str().find("need different versions of base") != std::string::npos);
+    CHECK(!config()["Packages"].contains("mat"));
+    CHECK(!lock()["packages"].contains("mat"));
+    CHECK(!fs::exists(project / "packages" / "mat"));
+    CHECK(fs::exists(project / "packages" / "base"));
+    CHECK_EQ(firstMessage(check(project)), std::string());
+
+    // The project's own choice of base settles it.
+    REQUIRE(Fractal::addPackage(project, (root / "mat").string(), "other", "", log) == false);
+    json chosen = config();
+    chosen["Packages"]["base"] = git("base", "v1");
+    Fractal::writeFile(chosen.dump(), project / "build_config.json");
+    REQUIRE(Fractal::addPackage(project, (root / "mat").string(), "", "", log));
+
+    // Removing takes along only what nothing else needs.
+    REQUIRE(Fractal::removePackage(project, "base", log));
+    CHECK(fs::exists(project / "packages" / "base"));
+    REQUIRE(Fractal::removePackage(project, "mat", log));
+    CHECK(fs::exists(project / "packages" / "base"));
+    REQUIRE(Fractal::removePackage(project, "vec", log));
+    CHECK(!fs::exists(project / "packages" / "base"));
+    CHECK(lock()["packages"].empty());
+}

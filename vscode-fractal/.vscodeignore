@@ -1,4 +1,6 @@
 .vscode/**
 .gitignore
-node_modules/**
 **/*.vsix
+**/*.map
+**/*.d.ts
+node_modules/.package-lock.json

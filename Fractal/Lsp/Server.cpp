@@ -65,7 +65,7 @@ int symbolKind(const std::string &kind) {
     if (kind == "class") return 5;
     if (kind == "field") return 8;
     if (kind == "enum") return 10;
-    if (kind == "variant") return 22;
+    if (kind == "enumerator") return 22;
     if (kind == "global") return 13;
     if (kind == "constant") return 14;
     return 0;
@@ -239,6 +239,8 @@ fs::path Server::unitOf(const fs::path &path) const {
     return path;
 }
 
+bool Server::isLibrary(const fs::path &file, const fs::path &path) const { return key(unitOf(file)) != key(unitOf(path)); }
+
 void Server::check(const fs::path &path) {
     m_texts.clear();
     const fs::path unit = unitOf(path);
@@ -401,6 +403,35 @@ json Server::definition(const json &params) {
     return location(d);
 }
 
+std::set<int> Server::sameName(const Analysis &analysis, int id, bool overrides) const {
+    // Definitions that share a place, a kind and a name are instances of one generic's.
+    auto place = [](const json &d) {
+        if (!d["file"].is_string() || !d["range"].is_object()) return std::string();
+        return d.value("kind", "") + " " + d.value("name", "") + " " + std::to_string(d["range"]["start"].value("offset", 0))
+             + " " + d["file"].get<std::string>();
+    };
+    std::map<std::string, std::vector<int>> at;
+    std::map<int, std::vector<int>> linked;
+    for (size_t i = 0; i < analysis.definitions.size(); i++) {
+        const json &d = analysis.definitions[i];
+        if (const std::string where = place(d); !where.empty()) at[where].push_back((int)i);
+        if (const int base = d.value("overrides", -1); overrides && base >= 0) {
+            linked[base].push_back((int)i);
+            linked[(int)i].push_back(base);
+        }
+    }
+    std::set<int> out;
+    std::vector<int> pending{id};
+    while (!pending.empty()) {
+        const int next = pending.back();
+        pending.pop_back();
+        if (next < 0 || (size_t)next >= analysis.definitions.size() || !out.insert(next).second) continue;
+        for (int other : at[place(analysis.definitions[(size_t)next])]) pending.push_back(other);
+        for (int other : linked[next]) pending.push_back(other);
+    }
+    return out;
+}
+
 json Server::references(const json &params) {
     const Analysis *analysis = nullptr;
     const int id = symbolAt(params, &analysis);
@@ -409,8 +440,9 @@ json Server::references(const json &params) {
     const json &d = analysis->definitions[(size_t)id];
     const bool declaration = params.contains("context") && params["context"].value("includeDeclaration", false);
     if (declaration && d["file"].is_string() && d.value("kind", "") != "file") out.push_back(location(d));
+    const std::set<int> ids = sameName(*analysis, id, false);
     for (const json &r : analysis->references)
-        if (r.value("definition", -1) == id && r["file"].is_string()) out.push_back(location(r));
+        if (ids.count(r.value("definition", -1)) && r["file"].is_string()) out.push_back(location(r));
     return out;
 }
 
@@ -471,9 +503,18 @@ json Server::rename(const json &params) {
         const json place = location(entry);
         changes[place["uri"].get<std::string>()].push_back({{"range", place["range"]}, {"newText", name}});
     };
-    add(d);
+    // A method and its overrides keep one name: rename them all.
+    const fs::path from = uriToPath(params["textDocument"].value("uri", ""));
+    const std::set<int> ids = sameName(*analysis, id, true);
+    for (int each : ids) {
+        const json &definition = analysis->definitions[(size_t)each];
+        if (!definition["file"].is_string()) continue;
+        if (isLibrary(definition["file"].get<std::string>(), from))
+            throw Failure{REQUEST_FAILED, "'" + d.value("name", "") + "' is defined in a library (" + fs::path(definition["file"].get<std::string>()).filename().string() + "), not in this project"};
+        add(definition);
+    }
     for (const json &r : analysis->references)
-        if (r.value("definition", -1) == id && r["file"].is_string()) add(r);
+        if (ids.count(r.value("definition", -1)) && r["file"].is_string() && !isLibrary(r["file"].get<std::string>(), from)) add(r);
     return {{"changes", changes}};
 }
 

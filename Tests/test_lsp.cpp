@@ -11,7 +11,9 @@
 #include "Sequence/Sequence.h"
 #include "Utilities.h"
 
+#include <algorithm>
 #include <filesystem>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -190,4 +192,76 @@ TEST_CASE("lsp: every keyword of the language has an explanation") {
     CHECK_EQ(word("// if so\nif", 4), std::string());
     CHECK_EQ(word("// if so\nif", 10), std::string("if"));
     CHECK_EQ(word("/* if */ if", 4), std::string());
+}
+
+TEST_CASE("lsp: renaming a method covers its overrides and every instance of a generic") {
+    const fs::path dir = freshDir("fractal_lsp_overrides");
+    const fs::path file = dir / "main.frc";
+    const std::string source =
+        "<define>\n"                                                                          // 0
+        "class A { public virtual f(): i32 { return 1; } }\n"                                 // 1
+        "class B inherits A { public override f(): i32 { return super.f() + 1; } }\n"         // 2
+        "class C inherits B { public override f(): i32 { return 3; } }\n"                     // 3
+        "class Other { public f(): i32 { return 9; } }\n"                                     // 4
+        "class Box<T> { public v: T; public get(): T { return v; } }\n"                       // 5
+        "enum Color { Red, Green }\n"                                                         // 6
+        "<!define>\n"                                                                         // 7
+        "let a = A { }; let b = B { }; let c = C { }; let o = Other { };\n"                   // 8
+        "let i = Box::<i32> { v: 1 }; let l = Box::<i64> { v: 2 };\n"                         // 9
+        "let n: i32 = i.get(); let m: i64 = l.get();\n"                                       // 10
+        "return a.f() + b.f() + c.f() + o.f();\n";                                            // 11
+    Fractal::writeFile(source, file);
+    const std::string uri = Fractal::Lsp::pathToUri(file);
+    Client client;
+    client.request("initialize", {{"capabilities", json::object()}});
+    client.notify("textDocument/didOpen", {{"textDocument", {{"uri", uri}, {"languageId", "fractal"}, {"version", 1}, {"text", source}}}});
+    REQUIRE(client.diagnosticsFor(uri).empty());
+
+    // The text after renaming what's at a position.
+    auto renamed = [&](int line, int character, const std::string &name) {
+        json params = at(uri, line, character);
+        params["newName"] = name;
+        const json reply = client.request("textDocument/rename", params);
+        std::vector<std::string> lines;
+        std::istringstream in(source);
+        for (std::string l; std::getline(in, l);) lines.push_back(l);
+        if (!reply.contains("result")) return reply.dump();
+        std::vector<json> edits = reply["result"]["changes"][uri].get<std::vector<json>>();
+        std::sort(edits.begin(), edits.end(), [](const json &x, const json &y) { return x["range"]["start"]["character"] > y["range"]["start"]["character"]; });
+        for (const json &e : edits) {
+            const int from = e["range"]["start"]["character"], to = e["range"]["end"]["character"];
+            lines[e["range"]["start"]["line"].get<size_t>()].replace((size_t)from, (size_t)(to - from), name);
+        }
+        std::string out;
+        for (const std::string &l : lines) out += l + "\n";
+        return out;
+    };
+    std::string expected = source;
+    auto swap = [&](const std::string &from, const std::string &to) {
+        const size_t where = expected.find(from);
+        REQUIRE(where != std::string::npos);
+        expected.replace(where, from.size(), to);
+    };
+    swap("virtual f()", "virtual area()");
+    swap("override f()", "override area()");
+    swap("super.f()", "super.area()");
+    swap("override f()", "override area()");
+    swap("a.f() + b.f() + c.f()", "a.area() + b.area() + c.area()");
+    CHECK_EQ(renamed(1, 25, "area"), expected);   // from the parent's
+    CHECK_EQ(renamed(3, 37, "area"), expected);   // from the last child's
+    CHECK_EQ(renamed(11, 9, "area"), expected);   // from a call
+
+    expected = source;
+    swap("public get()", "public value()");
+    swap("i.get()", "i.value()");
+    swap("l.get()", "l.value()");
+    CHECK_EQ(renamed(10, 15, "value"), expected);
+    json params = at(uri, 10, 15);
+    params["context"] = {{"includeDeclaration", true}};
+    CHECK_EQ(client.request("textDocument/references", params)["result"].size(), (size_t)3);
+
+    bool red = false;
+    const json symbols = client.request("textDocument/documentSymbol", {{"textDocument", {{"uri", uri}}}});
+    for (const json &s : symbols["result"]) red = red || (s["name"] == "Red" && s["kind"] == 22);
+    CHECK(red);
 }

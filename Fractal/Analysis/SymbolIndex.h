@@ -37,6 +37,8 @@ namespace Fractal {
         std::string container;
         // Classes: the class it inherits from, if any.
         std::string inherits;
+        // Methods: the definition this one overrides in a parent, or -1.
+        int overrides{ -1 };
         Position position{};
         bool isPrivate{ false };
         bool external{ false };

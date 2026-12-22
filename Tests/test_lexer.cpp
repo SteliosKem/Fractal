@@ -282,3 +282,27 @@ TEST_CASE("lexer: true and false are keywords") {
     CHECK_EQ((int)tokens[0].type, (int)Fractal::TRUE);
     CHECK_EQ((int)tokens[1].type, (int)Fractal::FALSE);
 }
+
+TEST_CASE("lexer: a character outside ASCII is reported whole, once") {
+    Fractal::ErrorHandler err;
+    auto path = writeSource("1 \xC3\xA9 \xE2\x80\x9C 2 \xF0\x9F\x99\x82 \x80", "non_ascii");
+    Fractal::Lexer lexer(&err);
+    CHECK(!lexer.analyze(path));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    REQUIRE_EQ(err.errorCount(), (size_t)4);
+    std::string text;
+    for (const auto &e : err.errors()) text += e.message + "\n";
+    CHECK(text.find("Unknown character '\xC3\xA9'") != std::string::npos);
+    CHECK(text.find("Unknown character '\xE2\x80\x9C'") != std::string::npos);
+    CHECK(text.find("Unknown character '\xF0\x9F\x99\x82'") != std::string::npos);
+    CHECK(text.find("Unknown character '\\x80' (the file isn't UTF-8 text)") != std::string::npos);
+}
+
+TEST_CASE("lexer: a byte-order mark at the start of the file is skipped") {
+    bool err = false;
+    auto tokens = lex("\xEF\xBB\xBFreturn 1;", err, "bom");
+    CHECK(!err);
+    REQUIRE(!tokens.empty());
+    CHECK_EQ(tokens[0].value, std::string("return"));
+}

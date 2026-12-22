@@ -88,6 +88,7 @@ void printUsage() {
         << "                                    (cloned into packages/, pinned in fractal.lock)\n"
         << "  remove <name>                     Remove a package\n"
         << "  fetch                             Get the project's packages at their locked commits\n"
+        << "  packages                          List the project's packages; with --json, for editors\n"
         << "  lsp                               A language server on stdin/stdout (LSP),\n"
         << "                                    for editors\n";
 }
@@ -156,6 +157,23 @@ int main(int argc, char **argv) {
             : command == "remove" ? Fractal::removePackage(project, what, std::cout)
                                   : Fractal::fetchPackages(project, std::cout);
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (command == "packages") {
+        const auto packages = Fractal::listPackages(std::filesystem::current_path(), std::cerr);
+        if (!packages) return EXIT_FAILURE;
+        if (input.cmdOptionExists("--json")) {
+            std::cout << packages->dump(4, ' ', false, nlohmann::ordered_json::error_handler_t::replace) << "\n";
+            return EXIT_SUCCESS;
+        }
+        if (packages->empty()) std::cout << "The project has no packages (Fractal add <git-url>).\n";
+        for (const auto &p : *packages) {
+            std::cout << p.value("name", "") << " " << p.value("commit", "").substr(0, 10) << " " << p.value("git", "");
+            if (p.contains("rev")) std::cout << " at " << p.value("rev", "");
+            if (p.contains("neededBy")) std::cout << " (needed by " << p.value("neededBy", "") << ")";
+            if (!p.value("fetched", false)) std::cout << " - not fetched: run 'Fractal fetch'";
+            std::cout << "\n";
+        }
+        return EXIT_SUCCESS;
     }
     if (std::string(argv[1]) == "lsp") {
 #ifdef _WIN32

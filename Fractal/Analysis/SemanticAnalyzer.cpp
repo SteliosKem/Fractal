@@ -648,6 +648,8 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
             symbol.container = cls.className;
             symbol.isPrivate = access == ClassDecoration::Private;
             symbol.position = method->nameToken.position;
+            if (SymbolIndex* symbols = index(); symbols && !method->overrides.empty())
+                symbol.overrides = symbols->find("g:" + method->overrides);
             record("g:" + method->nameToken.value, symbol);
             continue;
         }

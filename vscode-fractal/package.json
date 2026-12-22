@@ -1,11 +1,11 @@
 {
   "name": "fractal-language",
   "displayName": "Fractal Language",
-  "description": "Syntax highlighting for the Fractal programming language (.frc).",
-  "version": "0.1.0",
+  "description": "Highlighting, errors as you type, navigation, hover and rename for the Fractal programming language (.frc).",
+  "version": "0.2.0",
   "publisher": "fractal",
   "engines": {
-    "vscode": "^1.70.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
     "Programming Languages"
@@ -30,6 +30,37 @@
         "scopeName": "source.fractal",
         "path": "./syntaxes/fractal.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "fractal.restartServer",
+        "title": "Restart Language Server",
+        "category": "Fractal"
+      }
+    ],
+    "configuration": {
+      "title": "Fractal",
+      "properties": {
+        "fractal.compilerPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The Fractal compiler, which is also the language server (`Fractal lsp`). Empty: `Fractal` on the PATH."
+        },
+        "fractal.singleFileStandardLibrary": {
+          "type": "boolean",
+          "default": false,
+          "description": "Check files outside a project with the standard library. A project says so itself (\"Std\" in build_config.json)."
+        }
+      }
+    }
+  },
+  "main": "./extension.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SteliosKem/Fractal"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
   }
 }
