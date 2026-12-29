@@ -1230,6 +1230,71 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
     }
     if (isBoolType(l)) cast(&node.left, fundamental(BasicType::I32));
     if (isBoolType(r)) cast(&node.right, fundamental(BasicType::I32));
+    // Numbers with units: checked here, then the rest works on plain numbers.
+    if ((!unitOf(l).empty() || !unitOf(r).empty()) && isArithmeticType(l) && isArithmeticType(r)) {
+        Unit unit;
+        if (!combineUnits(node, unit)) { m_ok = false; return; }
+        const Unit result = isComparison(op) ? Unit{} : unit;
+        node.left->expressionType = withUnit(l, {});
+        node.right->expressionType = withUnit(r, {});
+        arithmetic(node);
+        if (m_ok && isArithmeticType(node.expressionType)) node.expressionType = withUnit(node.expressionType, result);
+        return;
+    }
+    arithmetic(node);
+}
+
+// A number written out: it has whatever unit is needed.
+static bool plainNumber(Expression* e) {
+    if (!unitOf(e->expressionType).empty()) return false;
+    if (dynamic_cast<IntegerLiteral*>(e) || dynamic_cast<FloatLiteral*>(e)) return true;
+    if (auto* cast = dynamic_cast<CastExpression*>(e)) return !cast->isExplicit && plainNumber(cast->expr.get());
+    if (auto* op = dynamic_cast<UnaryOperation*>(e)) return plainNumber(op->expression.get());
+    if (auto* op = dynamic_cast<BinaryOperation*>(e)) return plainNumber(op->left.get()) && plainNumber(op->right.get());
+    return false;
+}
+
+// The unit of `a op b`: `*` and `/` combine units; everything else needs the
+// same one on both sides. Reports an error if they don't fit.
+bool SemanticAnalyzer::combineUnits(BinaryOperation& node, Unit& unit) {
+    const Unit &left = unitOf(node.left->expressionType), &right = unitOf(node.right->expressionType);
+    const TokenType op = node.operatorToken.type;
+    unit = left;
+    if (op == STAR || op == SLASH) {
+        for (const auto& [name, exponent] : right)
+            if ((unit[name] += op == STAR ? exponent : -exponent) == 0) unit.erase(name);
+        return true;
+    }
+    const bool shift = op == LESS_LESS || op == GREATER_GREATER;
+    if (shift ? right.empty() : left == right) return true;
+    if (!shift && left.empty() && plainNumber(node.left.get())) { unit = right; return true; }
+    if (!shift && right.empty() && plainNumber(node.right.get())) return true;
+    std::string message = "Cannot use '" + node.operatorToken.value + "' between '" + node.left->expressionType->typeName()
+        + "' and '" + node.right->expressionType->typeName() + "': ";
+    if (left.empty() || right.empty()) {
+        const TypePtr& plain = (left.empty() ? node.left : node.right)->expressionType;
+        const TypePtr& measured = (left.empty() ? node.right : node.left)->expressionType;
+        message += "one has no unit; to give it one, write " + withUnit(plain, unitOf(measured))->typeName() + "(...)";
+    } else {
+        message += "the units differ";
+    }
+    m_errorHandler->reportError({message, node.operatorToken.position});
+    return false;
+}
+
+// `a op b` for pointers, objects and plain numbers.
+void SemanticAnalyzer::arithmetic(BinaryOperation& node) {
+    const TokenType op = node.operatorToken.type;
+    const TypePtr& l = node.left->expressionType;
+    const TypePtr& r = node.right->expressionType;
+    auto fail = [&]() {
+        m_errorHandler->reportError(
+            {"Cannot use '" + node.operatorToken.value + "' between '" + l->typeName()
+                 + "' and '" + r->typeName() + "'",
+             node.operatorToken.position});
+        m_ok = false;
+    };
+
     // Like C, integers smaller than 4 bytes (u8, i16, ...) work as i32.
     promoteSmall(&node.left);
     promoteSmall(&node.right);
@@ -2374,6 +2439,15 @@ void SemanticAnalyzer::visit(CastExpression& node) {
         || (isPointerType(from) && typeSize(to) == Size::QWord && integer(to))
         || (isEnumType(from) && integer(to))
         || (integer(from) && isEnumType(to));
+    // Units don't scale by themselves: metres to kilometres is a division.
+    if (allowed && !unitOf(from).empty() && !unitOf(to).empty() && unitOf(from) != unitOf(to)) {
+        m_errorHandler->reportError({"Cannot convert '" + from->typeName() + "' to '" + to->typeName()
+                                         + "': a conversion doesn't scale the number; multiply or divide by a constant "
+                                           "with the unit '" + unitName(unitOf(to)) + "' per '" + unitName(unitOf(from)) + "'",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
     if (!allowed) {
         m_errorHandler->reportError({"Cannot convert '" + from->typeName() + "' to '" + to->typeName() + "'",
                                      node.position});
@@ -3560,8 +3634,11 @@ bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern,
         if (parameter) {
             auto [it, fresh] = bound.emplace(user->name, actual);
             if (fresh || sameType(it->second, actual)) return true;
-            const TypePtr& had = it->second;
-            if (isArithmeticType(had) && isArithmeticType(actual)) {
+            const TypePtr had = it->second;
+            const Unit &hadUnit = unitOf(had), &actualUnit = unitOf(actual);
+            if (isArithmeticType(had) && isArithmeticType(actual)
+                && (hadUnit == actualUnit || hadUnit.empty() || actualUnit.empty())) {
+                const Unit unit = hadUnit.empty() ? actualUnit : hadUnit;
                 if (isFloatType(had) && isFloatType(actual)) {
                     it->second = fundamental(BasicType::F64); // f32 with f64 (they differ)
                 } else if (isFloatType(actual)) {
@@ -3569,6 +3646,7 @@ bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern,
                 } else if (!isFloatType(had) && (int)isNumType(actual) > (int)isNumType(had)) {
                     it->second = actual;
                 }
+                it->second = withUnit(it->second, unit);
                 return true;
             }
             m_errorHandler->reportError({"'" + user->name + "' of '" + g.nameToken.value + "' can't be both '"
@@ -3822,7 +3900,7 @@ TypePtr SemanticAnalyzer::checkArrayLiteral(ArrayList& list, const TypePtr& targ
 // arithmetic and comparisons, as in C.
 void SemanticAnalyzer::promoteSmall(ExpressionPtr* e) {
     Size size = isNumType((*e)->expressionType);
-    if ((bool)size && (int)size < (int)Size::DWord) cast(e, fundamental(BasicType::I32));
+    if ((bool)size && (int)size < (int)Size::DWord) cast(e, withUnit(fundamental(BasicType::I32), unitOf((*e)->expressionType)));
 }
 
 bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) {
@@ -3841,6 +3919,10 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
 
 bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
     if (sameType((*original)->expressionType, target)) return true;
+    // Numbers keep their unit; only one written out takes the target's.
+    if (isArithmeticType((*original)->expressionType) && isArithmeticType(target)
+        && unitOf((*original)->expressionType) != unitOf(target) && !plainNumber(original->get()))
+        return false;
     // Integers and floats convert to floats implicitly; floats to integers
     // only with a cast (`i64(x)`), since that drops the fraction.
     if (isFloatType(target) && isArithmeticType((*original)->expressionType)) {

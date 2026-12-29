@@ -120,6 +120,8 @@ namespace Fractal {
         const SymbolEntry* lookup(const std::string& name);
 
         // Type-checks `node` when either operand is a pointer.
+        bool combineUnits(BinaryOperation& node, Unit& unit);
+        void arithmetic(BinaryOperation& node);
         void analyzePointerOperation(BinaryOperation& node);
 
         // Checks an array literal against an array variable's declared type,

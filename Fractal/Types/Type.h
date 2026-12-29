@@ -10,6 +10,7 @@
 #include <deque>
 #include <vector>
 #include <functional>
+#include <map>
 #include "Common.h"
 
 namespace Fractal {
@@ -79,16 +80,31 @@ namespace Fractal {
 	// that no consumer is allowed to mutate the type they receive.
 	using TypePtr = std::shared_ptr<const Type>;
 
+	// A unit of measure: each name's exponent (m/s^2 is m: 1, s: -2). Empty
+	// for a plain number.
+	using Unit = std::map<std::string, int>;
+
+	inline std::string unitName(const Unit& unit) {
+		std::string above, below;
+		for (const auto& [name, exponent] : unit) {
+			std::string& side = exponent > 0 ? above : below;
+			const int power = exponent > 0 ? exponent : -exponent;
+			side += (exponent > 0 ? (above.empty() ? "" : "*") : "/") + name + (power > 1 ? "^" + std::to_string(power) : "");
+		}
+		return (above.empty() ? "1" : above) + below;
+	}
+
 	class FundamentalType : public Type {
 	public:
-		FundamentalType(BasicType type) : type{ type } {}
+		FundamentalType(BasicType type, Unit unit = {}) : type{ type }, unit{ std::move(unit) } {}
 
 		TypeInfo typeInfo() const override { return TypeInfo::Fundamental; }
 		std::string typeName() const override {
-			return getBasicType(type);
+			return getBasicType(type) + (unit.empty() ? "" : "<" + unitName(unit) + ">");
 		}
 	public:
 		BasicType type;
+		Unit unit; // `f64<m/s>`; only checked, never in the program
 	};
 
 	// Fundamental types are immutable, so one shared instance per BasicType is
@@ -113,6 +129,19 @@ namespace Fractal {
 			std::make_shared<FundamentalType>(BasicType::Bool),
 		};
 		return cache[(size_t)type];
+	}
+
+	inline const Unit& unitOf(const TypePtr& type) {
+		static const Unit none;
+		return type && type->typeInfo() == TypeInfo::Fundamental
+			? std::static_pointer_cast<const FundamentalType>(type)->unit : none;
+	}
+
+	// `type` (a fundamental one) measured in `unit`.
+	inline TypePtr withUnit(const TypePtr& type, const Unit& unit) {
+		if (unitOf(type) == unit) return type;
+		const BasicType basic = std::static_pointer_cast<const FundamentalType>(type)->type;
+		return unit.empty() ? fundamental(basic) : std::make_shared<FundamentalType>(basic, unit);
 	}
 
 	// The memory layout of a class: its fields in order, each at a byte
@@ -295,7 +324,7 @@ namespace Fractal {
 		if (a->typeInfo() != b->typeInfo()) return false;
 
 		switch (a->typeInfo()) {
-			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type;
+			case TypeInfo::Fundamental: return static_pointer_cast<const FundamentalType>(a)->type == static_pointer_cast<const FundamentalType>(b)->type && unitOf(a) == unitOf(b);
 			case TypeInfo::UserDefined: return static_pointer_cast<const UserDefinedType>(a)->name == static_pointer_cast<const UserDefinedType>(b)->name;
 			case TypeInfo::Enum: return static_pointer_cast<const EnumType>(a)->name == static_pointer_cast<const EnumType>(b)->name;
 			case TypeInfo::Array: {

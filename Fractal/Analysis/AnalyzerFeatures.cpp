@@ -57,7 +57,7 @@ ExpressionPtr SemanticAnalyzer::constantLiteral(const TypePtr& type, int64_t val
         const bool narrow = isFundamental(type, BasicType::F32);
         const double number = narrow ? (double)std::bit_cast<float>((uint32_t)value) : std::bit_cast<double>(value);
         literal = std::make_unique<FloatLiteral>(number, at);
-        literal->expressionType = fundamental(BasicType::F64);
+        literal->expressionType = narrow ? fundamental(BasicType::F64) : type;
         literal->analyzed = true;
         if (narrow) cast(&literal, type);
     } else if (isPointerType(type)) {

@@ -231,7 +231,7 @@ TypePtr Parser::parseType() {
             }
             BasicType type = getBasicType(currentToken());
             advance();
-            return fundamental(type);
+            return unitAfter(type);
         }
     }
 }
@@ -263,7 +263,7 @@ ExpressionPtr Parser::nud(const Token& token) {
         case KEY_I8: case KEY_I16: case KEY_I32: case KEY_I64:
         case KEY_U8: case KEY_U16: case KEY_U32: case KEY_U64:
         case KEY_F32: case KEY_F64: case KEY_BOOL:
-            return expressionCast(token, fundamental(getBasicType(token)));
+            return expressionCast(token, unitAfter(getBasicType(token)));
         case TRUE:
         case FALSE: {
             auto literal = std::make_unique<IntegerLiteral>(token.type == TRUE ? 1 : 0, token.position);
@@ -1062,6 +1062,55 @@ DefinitionPtr Parser::instantiate(const std::vector<Token>& tokens,
 
 // `<A, B>` of type arguments (the `<` is current). A `>>` closing two lists
 // at once is split.
+void Parser::closeAngle(const std::string& errorMessage) {
+    // `List<List<i64>>`: the inner list takes the first half of the `>>` and
+    // the outer one the second. The token itself isn't changed: a template's
+    // tokens are parsed again for each instance.
+    if (!match(GREATER_GREATER)) {
+        consume(GREATER, errorMessage);
+        return;
+    }
+    if (m_halfGreater) advance();
+    m_halfGreater = !m_halfGreater;
+}
+
+// The unit after a number type, as in `f64<m/s^2>`, `i64<items>` and `f64<1/s>`.
+TypePtr Parser::unitAfter(BasicType type) {
+    if (!match(LESS)) return fundamental(type);
+    const Position at = currentToken().position;
+    advance();
+    Unit unit;
+    int sign = 1;
+    while (!m_panicMode) {
+        if (match(IDENTIFIER)) {
+            const std::string name = currentToken().value;
+            int64_t power = 1;
+            advance();
+            if (match(CAP)) {
+                advance();
+                if (!match(TYPE_INTEGER) || !parseInteger(currentToken(), power) || power < 1 || power > 9)
+                    reportError({ "Expected a power from 1 to 9 after '^'", currentToken().position });
+                else advance();
+            }
+            if ((unit[name] += sign * (int)power) == 0) unit.erase(name);
+        } else if (match(TYPE_INTEGER) && currentToken().value == "1") {
+            advance();
+        } else {
+            reportError({ "Expected a unit's name, as in f64<m/s^2>, found " + describe(currentToken()), currentToken().position });
+            break;
+        }
+        if (!match(STAR) && !match(SLASH)) break;
+        sign = match(STAR) ? 1 : -1; // m/s/s is m/s^2
+        advance();
+    }
+    closeAngle("Expected '>' after the unit");
+    if (type == BasicType::Bool || type == BasicType::String || type == BasicType::Null) {
+        reportError({ "Only numbers can have a unit", at });
+        return fundamental(type);
+    }
+    return withUnit(fundamental(type), unit);
+}
+
 std::vector<TypePtr> Parser::typeArguments() {
     std::vector<TypePtr> arguments;
     advance(); // '<'
@@ -1070,19 +1119,7 @@ std::vector<TypePtr> Parser::typeArguments() {
         if (match(COMMA)) { advance(); continue; }
         break;
     }
-    // `List<List<i64>>`: the inner list takes the first half of the `>>` and
-    // the outer one the second. The token itself isn't changed: a template's
-    // tokens are parsed again for each instance.
-    if (match(GREATER_GREATER)) {
-        if (m_halfGreater) {
-            m_halfGreater = false;
-            advance();
-        } else {
-            m_halfGreater = true;
-        }
-        return arguments;
-    }
-    consume(GREATER, "Expected '>' after the type arguments");
+    closeAngle("Expected '>' after the type arguments");
     return arguments;
 }
 

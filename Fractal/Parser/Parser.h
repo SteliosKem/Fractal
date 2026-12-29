@@ -115,6 +115,8 @@ namespace Fractal {
 		DefinitionPtr classOperator();
 		DefinitionPtr definitionExample();
 		void genericParameters(Token& name, GenericDefinition::Kind kind);
+		void closeAngle(const std::string& errorMessage);
+		TypePtr unitAfter(BasicType type);
 		std::vector<TypePtr> typeArguments();
 		DefinitionPtr definitionEnum();
 		StatementPtr statementMatch();
