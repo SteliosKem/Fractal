@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <map>
 #include "Error/Error.h"
 #include "IR.h"
 #include "Parser/Nodes.h"
@@ -33,6 +34,8 @@ struct IRBuilderOptions {
     // Skip checks that a loop / if condition already proves (see
     // Analysis/BoundsCheckElimination.h).
     bool eliminateRedundantChecks{ true };
+    // Check each parameter's `where` condition when a function starts.
+    bool contracts{ true };
     // Line markers name files relative to this folder (the project's source
     // folder); empty: by file name only.
     std::filesystem::path sourceRoot{};
@@ -49,6 +52,11 @@ public:
     // Called when `x.extract(V)` finds another variant; exits with this code.
     static constexpr const char* ExtractErrorHandler = "__fractal_extract_error";
     static constexpr int ExtractErrorExitCode = 102;
+    // Called for a slice whose ends are out of range (exit code 101 too).
+    static constexpr const char* SliceErrorHandler = "__fractal_slice_error";
+    // Called when a parameter's `where` condition is false.
+    static constexpr const char* ContractErrorHandler = "__fractal_contract_error";
+    static constexpr int ContractErrorExitCode = 103;
 
     explicit IRBuilder(ErrorHandler* errorHandler, Options options = {})
         : m_errorHandler{ errorHandler }, m_options{ options } {}
@@ -76,6 +84,10 @@ public:
     void visit(DereferenceExpression& node) override;
     void visit(AddressOfExpression& node) override;
     void visit(IndexExpression& node) override;
+    void visit(SliceExpression& node) override;
+    void visit(LambdaExpression& node) override;
+    void visit(TryExpression& node) override;
+    void visit(InterpolatedString& node) override;
 
     // StatementVisitor
     void visit(NullStatement& node) override;
@@ -88,12 +100,16 @@ public:
     void visit(ContinueStatement& node) override;
     void visit(ExpressionStatement& node) override;
     void visit(ReturnStatement& node) override;
+    void visit(ForStatement& node) override;
+    void visit(DeferStatement& node) override;
+    void visit(ContractStatement& node) override;
     void visit(FunctionDefinition& node) override;
     void visit(VariableDefinition& node) override;
     void visit(ClassDefinition& node) override;
     void visit(EnumDefinition& node) override;
     void visit(GenericDefinition& node) override;
     void visit(DecoratedDefinition& node) override;
+    void visit(ExampleDefinition& node) override;
 
 private:
     // Evaluates `expression` and returns the value holding its result.
@@ -158,6 +174,7 @@ private:
     void compareObjects(const Place& a, const Place& b, TypePtr type, const std::string& notEqual);
     // A call of a C function taking or returning objects (System V / Win64).
     void externalCall(Call& node);
+    void buildCall(Call& node);
     void compoundAssignment(Assignment& node);
     void pruneUnused();
     IR::Value convertFloat(IR::Value value, const TypePtr& from, const TypePtr& to);
@@ -166,7 +183,35 @@ private:
     // Checks the tag (exit 102 if it's another variant), then the place of
     // the carried value.
     Place extractPlace(EnumExtract& node);
-    void addExtractErrorHandler();
+    // fn name(file, line, column, message): reports and exits with `code`.
+    void addMessageHandler(const char* name, int code);
+    void addSliceErrorHandler();
+    // Calls a handler above; `message` goes last.
+    void failWithMessage(const char* handler, const std::string& message, const Position& pos);
+    std::vector<IR::Value> locationArguments(const Position& pos);
+    void reportAndExit(const std::string& format, std::vector<IR::Value> args, int code);
+
+    // The place of what `value?` gives; returns from the function on failure.
+    Place tryPlace(TryExpression& node);
+    void copyValue(const Place& to, const Place& from, const TypePtr& type);
+    // The static record of a function that captures nothing.
+    IR::Value functionRecord(const std::string& function);
+    // The record of a lambda with captures, at a new place in the function's
+    // frame if nothing can keep it, else from malloc.
+    IR::Value closure(LambdaExpression& node, bool onStack);
+    // True if the function (or variable's block) may keep the function value
+    // in `name` after it returns: it's used other than by calling it.
+    bool keeps(const std::string& name, Statement* body);
+    bool keepsArgument(const std::string& function, size_t index);
+    // A string literal's address, and one of the two names of a bool or the
+    // name of an enum's value.
+    IR::Value stringAddress(const std::string& text);
+    IR::Value valueName(const IR::Value& value, const TypePtr& type);
+    IR::Value call(const std::string& function, std::vector<IR::Value> args, Size result, std::vector<bool> argFloat = {});
+    // printf(text) with `end` added after it.
+    void printInterpolated(InterpolatedString& node, const std::string& end);
+    void interpolationArguments(InterpolatedString& node, std::string& format, std::vector<IR::Value>& args,
+                                std::vector<bool>& argFloat);
 
     void emit(IR::Instruction instruction);
     // Visits a statement with its line as the current line, then restores
@@ -198,6 +243,7 @@ private:
     struct Destructible {
         Place place;
         std::string destroy; // "Class.destroy"
+        Statement* deferred{ nullptr }; // a `defer`'s statement instead
     };
     std::vector<std::vector<Destructible>> m_destroyScopes;
     // Destroy the objects of scopes [depth, end), innermost first, except
@@ -218,6 +264,18 @@ private:
         IR::Value size;
     };
     std::unordered_map<std::string, ArrayParameter> m_arrayParameters;
+    // A slice's (address, size): address() evaluates it, and the arraySize()
+    // that follows takes the size from here.
+    std::unordered_map<const SliceExpression*, IR::Value> m_sliceSizes;
+    IR::Value evaluateSlice(SliceExpression& node);
+    // Strings made for a call's arguments, freed after it.
+    std::vector<IR::Value> m_temporaryStrings;
+    // Every function's definition by name, and what keepsArgument() found.
+    std::unordered_map<std::string, FunctionDefinition*> m_definitions;
+    std::map<std::pair<std::string, size_t>, bool> m_keeps;
+    const Expression* m_stackClosure{ nullptr };
+    CompoundStatement* m_blockOf{ nullptr }; // the block being built
+    std::unordered_map<std::string, std::string> m_functionRecords; // record -> function
     // Object parameters: the address of the caller's copy.
     std::unordered_map<std::string, IR::Value> m_objectParameters;
     // A function returning an object gets the address to build it at as a
@@ -235,8 +293,6 @@ private:
     IR::Value m_result;  // set by expression visit() methods
     ErrorHandler* m_errorHandler{ nullptr };
     Options m_options;
-    bool m_usesBoundsCheck{ false };
-    bool m_usesExtractCheck{ false };
     uint64_t m_stringIndex{ 0 };
 };
 

@@ -23,9 +23,13 @@ set(FRACTAL_CORE_SOURCES
     Parser/Parser.cpp
     Parser/CombineFiles.h
     Parser/CombineFiles.cpp
+    Parser/Clone.h
+    Parser/Clone.cpp
 
     Analysis/SemanticAnalyzer.h
     Analysis/SemanticAnalyzer.cpp
+    Analysis/AnalyzerHelpers.h
+    Analysis/AnalyzerFeatures.cpp
     Analysis/BoundsCheckElimination.h
     Analysis/BoundsCheckElimination.cpp
 
@@ -33,6 +37,7 @@ set(FRACTAL_CORE_SOURCES
     IR/IR.cpp
     IR/IRBuilder.h
     IR/IRBuilder.cpp
+    IR/IRFeatures.cpp
     IR/Flow.h
     IR/Flow.cpp
     IR/Optimizer.h

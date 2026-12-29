@@ -40,6 +40,7 @@ enum TokenType {
 
   // Miscellaneous
   DOT,
+  QUESTION,
   COMMA,
   SEMICOLON,
   COLON,
@@ -121,6 +122,13 @@ enum TokenType {
   IDENTIFIER,
   STRING_LITERAL,
   CHARACTER_LITERAL,
+  // $"text {value:spec} text": START, then for each value its text (a
+  // string literal), VALUE, the value's tokens and SPEC; then the last text
+  // and END.
+  INTERPOLATION_START,
+  INTERPOLATION_VALUE,
+  INTERPOLATION_SPEC,
+  INTERPOLATION_END,
   TYPE_I8,
   TYPE_I16,
   TYPE_I32,

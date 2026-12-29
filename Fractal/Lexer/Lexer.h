@@ -50,6 +50,12 @@ namespace Fractal {
 
 		// Create a string literal token
 		Token makeStringToken(char character);
+		// The character an escape stands for, added to `text`; the current
+		// character is the backslash.
+		void readEscape(std::string& text);
+		// `$"x = {x}"`: adds its tokens (see INTERPOLATION_START) to the list,
+		// except the last, which it returns.
+		Token makeInterpolatedString();
 
 		// Create a keyword or identifier token
 		Token makeNameToken();

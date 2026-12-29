@@ -1660,6 +1660,51 @@ private:
     std::vector<int> state; // 0: not visited, 1: in progress, 2: done
 };
 
+// Calls of a function value whose record is known (`records`: record ->
+// function) become calls of the function itself, which can be inlined.
+bool callDirectly(Function& f, const std::unordered_map<std::string, std::string>& records,
+                  const std::unordered_map<std::string, size_t>& parameterCounts) {
+    std::vector<int> definitions(f.temps.size(), 0);
+    std::vector<const Instruction*> definition(f.temps.size(), nullptr);
+    bool indirect = false;
+    for (const auto& in : f.body) {
+        forEachDefinition(in, [&](uint32_t t) { definitions[t]++; definition[t] = &in; });
+        indirect |= in.op == Op::Call && in.label.empty();
+    }
+    if (!indirect) return false;
+    auto defined = [&](const Value& v) -> const Instruction* {
+        if (!v.isTemp() || f.temps[v.id].addressTaken || definitions[v.id] != 1) return nullptr;
+        return definition[v.id];
+    };
+    bool changed = false;
+    for (auto& in : f.body) {
+        if (in.op != Op::Call || !in.label.empty()) continue;
+        const Instruction* code = defined(in.a);
+        while (code && code->op == Op::Copy && code->a.isTemp()) code = defined(code->a);
+        const Value* record = nullptr;
+        if (code && code->op == Op::Copy) {
+            record = &code->a; // the record of a lambda with captures, seen through
+        } else if (code && code->op == Op::Load && !code->index && code->disp == 0) {
+            const Instruction* address = defined(code->a);
+            while (address && address->op == Op::Copy && address->a.isTemp()) address = defined(address->a);
+            if (address && address->op == Op::AddressOf) record = &address->a;
+        }
+        if (!record || record->kind != ValueKind::Global) continue;
+        auto known = records.find(record->symbol);
+        if (known == records.end()) continue;
+        in.label = known->second;
+        in.a = {};
+        // Functions that capture nothing have no parameter for the record.
+        auto count = parameterCounts.find(in.label);
+        if (count == parameterCounts.end() || count->second < in.args.size()) {
+            in.args.pop_back();
+            if (in.argFloat.size() > in.args.size()) in.argFloat.pop_back();
+        }
+        changed = true;
+    }
+    return changed;
+}
+
 // Globals that hold one number and are never written are that number.
 void useConstantGlobals(Program& program) {
     std::unordered_map<std::string, const GlobalVariable*> constants;
@@ -1689,13 +1734,20 @@ void dropUnused(Program& program) {
     if (!byName.count("main")) return;
     std::unordered_set<std::string> reached{"main"};
     std::vector<const Function*> work{byName["main"]};
+    std::unordered_map<std::string, std::string> records;
+    for (const auto& g : program.globals)
+        if (!g.function.empty()) records[g.name] = g.function;
+    auto reach = [&](const std::string& name) {
+        if (auto it = byName.find(name); it != byName.end() && reached.insert(name).second) work.push_back(it->second);
+    };
     while (!work.empty()) {
         const Function* f = work.back();
         work.pop_back();
-        for (const auto& in : f->body)
-            if (in.op == Op::Call)
-                if (auto it = byName.find(in.label); it != byName.end() && reached.insert(in.label).second)
-                    work.push_back(it->second);
+        for (const auto& in : f->body) {
+            if (in.op == Op::Call) reach(in.label);
+            if (in.a.kind == ValueKind::Global) // a function used as a value
+                if (auto it = records.find(in.a.symbol); it != records.end()) reach(it->second);
+        }
     }
     std::erase_if(program.functions, [&](const Function& f) { return !reached.count(f.name); });
 
@@ -1738,7 +1790,26 @@ void optimize(Program& program) {
         cleanUp(f);
         if (loopTailCalls(f, labels)) cleanUp(f);
     }
-    Inliner(program, labels).run(cleanUp);
+    std::unordered_map<std::string, std::string> records;
+    std::unordered_map<std::string, size_t> parameterCounts;
+    for (const auto& g : program.globals)
+        if (!g.function.empty()) records[g.name] = g.function;
+    for (const auto& f : program.functions) parameterCounts[f.name] = f.params.size();
+    bool direct = false;
+    auto cleanUpCalls = [&](Function& f) {
+        cleanUp(f);
+        if (records.empty() || !callDirectly(f, records, parameterCounts)) return;
+        direct = true;
+        cleanUp(f);
+    };
+    if (!records.empty())
+        for (auto& f : program.functions) cleanUpCalls(f);
+    // Inlining `each(values, print)` shows what it calls: once more, then.
+    for (int round = 0; round < 3; round++) {
+        direct = false;
+        Inliner(program, labels).run(cleanUpCalls);
+        if (!direct) break;
+    }
     dropUnused(program);
 
     for (auto& f : program.functions) {

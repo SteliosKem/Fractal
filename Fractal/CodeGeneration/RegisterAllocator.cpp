@@ -63,6 +63,7 @@ std::vector<bool> floatTemps(const IR::Function& f) {
             for (size_t i = 0; i < in.args.size(); i++)
                 if (i < in.argFloat.size() && in.argFloat[i]) mark(isFloat, in.args[i]);
             if (in.floatResult) mark(isFloat, in.dst);
+            mark(isInteger, in.a);
             break;
         default:
             mark(isInteger, in.dst); mark(isInteger, in.a); mark(isInteger, in.b);

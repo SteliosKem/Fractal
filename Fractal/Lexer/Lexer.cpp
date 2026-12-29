@@ -170,6 +170,7 @@ namespace Fractal {
 			DOUBLE_OR_SINGLE('|', PIPE, '=', "|=", PIPE_EQUAL);
 			DOUBLE_OR_SINGLE('%', PERCENT, '=', "%=", PERCENT_EQUAL);
 			SINGLE_CHARACTER('@', AT);
+			SINGLE_CHARACTER('?', QUESTION);
 			SINGLE_CHARACTER(':', COLON);
 			// Check for double character tokens
 			DOUBLE_OR_SINGLE('+', PLUS, '=', "+=", PLUS_EQUAL);
@@ -205,6 +206,9 @@ namespace Fractal {
 			case '\'':
 			case '"':	
 				return makeStringToken(currentCharacter());
+			case '$':
+				if (peek() == '"') return makeInterpolatedString();
+				break;
 			case '\0':	return Token{ SPECIAL_EOF, "EOF", position };
 			default:
 				break;
@@ -225,8 +229,44 @@ namespace Fractal {
 		// Store position for start index
 		Position position = m_currentPosition;
 
-		// Make a number from all digits next to eachother in the string
-		while (isDigit(currentCharacter()) || currentCharacter() == '.') {
+		// 0x1F, 0b1010, 0o17: kept as the decimal number they stand for. All 64
+		// bits can be given: 0xFFFFFFFFFFFFFFFF is -1 (or the largest u64).
+		if (currentCharacter() == '0' && (peek() == 'x' || peek() == 'b' || peek() == 'o')) {
+			const char kind = peek();
+			const int base = kind == 'x' ? 16 : kind == 'b' ? 2 : 8;
+			advance(2);
+			uint64_t number = 0;
+			bool any = false, fits = true, valid = true;
+			while (isAlphanumeric(currentCharacter())) {
+				const char c = currentCharacter();
+				if (c != '_') {
+					int digit = isDigit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+					          : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99;
+					if (digit >= base) valid = false;
+					else {
+						fits &= number <= (UINT64_MAX - (uint64_t)digit) / (uint64_t)base;
+						number = number * (uint64_t)base + (uint64_t)digit;
+						any = true;
+					}
+				}
+				advance();
+			}
+			position.endIndex = m_currentSourceIndex;
+			if (!any || !valid || !fits) {
+				const std::string what = kind == 'x' ? "hexadecimal" : kind == 'b' ? "binary" : "octal";
+				m_errorHandler->reportError(Error{ !any && valid ? "Expected " + what + " digits after '0" + kind + "'"
+					: !valid ? "Invalid digit in " + what + " number" : "Integer literal is out of range", position });
+				return Token{ SPECIAL_ERROR, "", position };
+			}
+			return Token{ TYPE_INTEGER, std::to_string((int64_t)number), position };
+		}
+
+		// Make a number from all digits next to eachother in the string.
+		// `1_000_000`: an underscore between digits is skipped. `0..n` is a
+		// range: its first dot isn't the number's.
+		while (isDigit(currentCharacter()) || (currentCharacter() == '.' && peek() != '.')
+		       || (currentCharacter() == '_' && isDigit(peek()) && isDigit(m_sourceCode[m_currentSourceIndex - 1]))) {
+			if (currentCharacter() == '_') { advance(); continue; }
 			if (currentCharacter() == '.') {
 				// If there was already a dot in this number, report an unexpected dot error
 				if (isFloatingPoint) {
@@ -244,6 +284,16 @@ namespace Fractal {
 			else {
 				numberValue += currentCharacter();
 				advance();
+			}
+		}
+
+		// 1e9, 2.5e-3
+		if (currentCharacter() == 'e' || currentCharacter() == 'E') {
+			const bool sign = peek() == '+' || peek() == '-';
+			if (isDigit(peek(sign ? 2 : 1))) {
+				isFloatingPoint = true;
+				for (int i = 0; i < (sign ? 2 : 1); i++) { numberValue += currentCharacter(); advance(); }
+				while (isDigit(currentCharacter())) { numberValue += currentCharacter(); advance(); }
 			}
 		}
 
@@ -270,36 +320,117 @@ namespace Fractal {
 		return keywordType == NO_TYPE ? Token{ IDENTIFIER, nameString, position } : Token{ keywordType, nameString, position };
 	}
 
+	void Lexer::readEscape(std::string& text) {
+		Position escape = m_currentPosition; // the backslash and the character
+		escape.endIndex = escape.startIndex + 2;
+		advance();
+		switch (currentCharacter()) {
+			case 'n':  text += '\n'; break;
+			case 't':  text += '\t'; break;
+			case 'r':  text += '\r'; break;
+			case '\\': text += '\\'; break;
+			case '"':  text += '"';  break;
+			case '\'': text += '\''; break;
+			case '0':  text += '\0'; break;
+			default:
+				m_errorHandler->reportError({"Unknown escape sequence '\\" + std::string(1, currentCharacter()) + "'", escape});
+		}
+		advance();
+	}
+
+	Token Lexer::makeInterpolatedString() {
+		Position start = m_currentPosition;
+		start.endIndex = start.startIndex + 2;
+		advance(2); // $"
+		m_tokens.push_back(Token{ INTERPOLATION_START, "$\"", start });
+
+		std::string text;
+		Position textStart = m_currentPosition;
+		auto unterminated = [&]() {
+			Position all = start;
+			all.endIndex = m_currentSourceIndex;
+			m_errorHandler->reportError({ "Unterminated string", all });
+			return Token{ SPECIAL_ERROR, "", all };
+		};
+		auto pushText = [&]() {
+			textStart.endIndex = m_currentSourceIndex;
+			m_tokens.push_back(Token{ STRING_LITERAL, text, textStart });
+			text.clear();
+		};
+		while (true) {
+			const char c = currentCharacter();
+			if (c == '\0' || c == '\n') return unterminated();
+			if (c == '"') {
+				pushText();
+				Position end = m_currentPosition;
+				end.endIndex = end.startIndex + 1;
+				advance();
+				return Token{ INTERPOLATION_END, "\"", end };
+			}
+			if (c == '\\') { readEscape(text); continue; }
+			// `{{` and `}}` are the braces themselves.
+			if ((c == '{' || c == '}') && peek() == c) { text += c; advance(2); continue; }
+			if (c == '}') {
+				Position brace = m_currentPosition;
+				brace.endIndex = brace.startIndex + 1;
+				m_errorHandler->reportError({ "'}' without a '{' before it; write '}}' for the character", brace });
+				advance();
+				continue;
+			}
+			if (c != '{') { text += c; advance(); continue; }
+
+			// A value: ordinary tokens up to its `}` or `:`.
+			pushText();
+			Position brace = m_currentPosition;
+			brace.endIndex = brace.startIndex + 1;
+			advance();
+			m_tokens.push_back(Token{ INTERPOLATION_VALUE, "{", brace });
+			int depth = 0;
+			std::string spec;
+			Position specStart;
+			const uint32_t line = m_currentLine;
+			while (true) {
+				handleWhitespace();
+				const char v = currentCharacter();
+				if (v == '\0' || m_currentLine != line) return unterminated();
+				if (depth == 0 && v == '}') break;
+				if (depth == 0 && v == ':' && peek() != ':') {
+					advance();
+					specStart = m_currentPosition;
+					while (currentCharacter() != '}' && currentCharacter() != '"' && currentCharacter() != '\n'
+					       && currentCharacter() != '\0') {
+						spec += currentCharacter();
+						advance();
+					}
+					if (currentCharacter() != '}') return unterminated();
+					break;
+				}
+				if (v == ':') { // `::`
+					m_tokens.push_back(lex());
+					m_tokens.push_back(lex());
+					continue;
+				}
+				if (v == '(' || v == '[' || v == '{') depth++;
+				if (v == ')' || v == ']' || v == '}') depth--;
+				m_tokens.push_back(lex());
+			}
+			specStart.endIndex = m_currentSourceIndex;
+			m_tokens.push_back(Token{ INTERPOLATION_SPEC, spec, specStart });
+			advance(); // '}'
+			textStart = m_currentPosition;
+		}
+	}
+
 	Token Lexer::makeStringToken(char character) {
 		std::string string{ "" };
 		// Store position for start index
 		Position position = m_currentPosition;
 
-		// For error reporting if there is an unterminated string
-		Position lastPos = m_currentPosition;
 		advance();
 		// Make name from all characters next to eachother in the string
 		while (currentCharacter() != character && currentCharacter() != '\0' && currentCharacter() != '\n') {
-			lastPos = m_currentPosition;
-
 			if (currentCharacter() == '\\') {
-				advance();
-				switch (currentCharacter()) {
-					case 'n':  string += '\n'; break;
-					case 't':  string += '\t'; break;
-					case 'r':  string += '\r'; break;
-					case '\\': string += '\\'; break;
-					case '"':  string += '"';  break;
-					case '\'': string += '\''; break;
-					case '0':  string += '\0'; break;
-					default:
-					{
-						Position escape = lastPos; // underline the backslash and the character
-						escape.endIndex = lastPos.startIndex + 2;
-						m_errorHandler->reportError({"Unknown escape sequence '\\" + std::string(1, currentCharacter()) + "'", escape});
-					}
-				}
-				advance();
+				readEscape(string);
 				continue;
 			}
 

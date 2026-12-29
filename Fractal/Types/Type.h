@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <deque>
 #include <vector>
 #include <functional>
 #include "Common.h"
@@ -146,7 +147,8 @@ namespace Fractal {
 		// object (a tag field, then room for the largest value).
 		const EnumInfo* enumInfo = nullptr;
 		std::vector<StructField> fields;
-		std::vector<StructMethod> methods;
+		std::deque<StructMethod> methods; // stay where they are as generic methods add instances
+		std::vector<StructMethod> genericMethods; // with type parameters of their own (no symbol)
 		int64_t size = 0;
 		int64_t alignment = 1;
 		State state = State::Pending;
@@ -155,6 +157,11 @@ namespace Fractal {
 			for (const auto& field : fields)
 				if (field.name == fieldName) return &field;
 			return nullptr;
+		}
+		bool hasMethod(const std::string& methodName) const {
+			for (const auto& method : genericMethods)
+				if (method.name == methodName) return true;
+			return findMethod(methodName) != nullptr;
 		}
 		const StructMethod* findMethod(const std::string& methodName) const {
 			for (const auto& method : methods)
@@ -226,16 +233,17 @@ namespace Fractal {
 
 	class FunctionType : public Type {
 	public:
-		FunctionType(TypePtr returnType, std::vector<TypePtr>& parameterTypes, bool variadic = false)
+		FunctionType(TypePtr returnType, const std::vector<TypePtr>& parameterTypes, bool variadic = false)
 			: returnType{ returnType }, parameterTypes{ parameterTypes }, variadic{ variadic } {}
 
 		TypeInfo typeInfo() const override { return TypeInfo::Function; }
 		std::string typeName() const override {
-			std::string toReturn = "func<" + returnType->typeName() + "(";
-			for (auto type : parameterTypes)
-				toReturn += type->typeName() + ", ";
-			toReturn += ")>";
-			return toReturn;
+			std::string text = "fn(";
+			for (size_t i = 0; i < parameterTypes.size(); i++) text += (i ? ", " : "") + parameterTypes[i]->typeName();
+			if (variadic) text += parameterTypes.empty() ? "..." : ", ...";
+			text += ")";
+			bool nothing = returnType->typeInfo() == TypeInfo::Fundamental && returnType->typeName() == "null";
+			return nothing ? text : text + ": " + returnType->typeName();
 		}
 	public:
 		TypePtr returnType;
@@ -258,17 +266,21 @@ namespace Fractal {
 
 	class ArrayType : public Type {
 	public:
-		ArrayType(TypePtr arrayType, size_t size) : arrayType{ arrayType }, size{ size } {}
+		ArrayType(TypePtr arrayType, size_t size, const std::string& sizeName = "")
+			: arrayType{ arrayType }, size{ size }, sizeName{ sizeName } {}
 		
 		TypeInfo typeInfo() const override { return TypeInfo::Array; }
 		std::string typeName() const override {
 			// Size 0 is an array parameter of any length: [T].
+			if (!sizeName.empty()) return "[" + arrayType->typeName() + ", " + sizeName + "]";
 			return size ? "[" + arrayType->typeName() + ", " + std::to_string(size) + "]"
 			            : "[" + arrayType->typeName() + "]";
 		}
 	public:
 		TypePtr arrayType;
 		size_t size;
+		// `[T, LIMIT]`: the constant's name, until the analyzer looks it up.
+		std::string sizeName;
 	};
 
 	class EmptyType : public Type {
@@ -362,9 +374,15 @@ namespace Fractal {
 		return isFundamental(type, BasicType::Bool);
 	}
 
-	// A value usable as a condition: a bool, any integer or any pointer.
+	// A function value (a pointer to its code and what it captured).
+	inline bool isFunctionType(TypePtr type) {
+		return type && type->typeInfo() == TypeInfo::Function;
+	}
+
+	// A value usable as a condition: a bool, any integer, any pointer or a
+	// function value (true when it isn't &null).
 	inline bool isScalarType(TypePtr type) {
-		return type && ((bool)isNumType(type) || isPointerType(type) || isBoolType(type));
+		return type && ((bool)isNumType(type) || isPointerType(type) || isBoolType(type) || isFunctionType(type));
 	}
 
 	inline bool isArrayType(TypePtr type) {

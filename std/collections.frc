@@ -49,6 +49,14 @@ fn expect<T>(option: Option<T>, message: str): T {
     return option.extract(Some);
 }
 
+// What `f` returns for the value; None stays None.
+fn mapOption<T, U>(option: Option<T>, f: fn(T): U): Option<U> {
+    match option {
+        Some(value) => return Option.Some(f(value));
+        None => return Option::<U>.None;
+    }
+}
+
 // -- Result<T, E>: a value, or an error ---------------------------------------
 
 enum Result<T, E> {
@@ -92,6 +100,14 @@ fn okValue<T, E>(result: Result<T, E>): Option<T> {
     match result {
         Ok => return Option.Some(result.extract(Ok));
         Err => return Option::<T>.None;
+    }
+}
+
+// What `f` returns for the value; an error stays as it is.
+fn mapResult<T, U, E>(result: Result<T, E>, f: fn(T): U): Result<U, E> {
+    match result {
+        Ok(value) => return Result::<U, E>.Ok(f(value));
+        Err(error) => return Result::<U, E>.Err(error);
     }
 }
 
@@ -155,6 +171,93 @@ class List<T> {
     public set(index: i64, value: T) {
         check(index);
         items[index] = value;
+    }
+
+    // `list[i]` and `list[i] = value`.
+    public operator [](index: i64): T {
+        return get(index);
+    }
+
+    public operator []=(index: i64, value: T) {
+        set(index, value);
+    }
+
+    // Calls `f` with each value in turn.
+    public each(f: fn(T)) {
+        for i in 0..count => f(items[i]);
+    }
+
+    // A new list of what `f` returns for each value.
+    public map<U>(f: fn(T): U): List<U> {
+        let result: List<U>;
+        result.reserve(count);
+        for i in 0..count => result.push(f(items[i]));
+        return result;
+    }
+
+    // A new list of the values `keep` returns true for.
+    public filter(keep: fn(T): bool): List<T> {
+        let result: List<T>;
+        for i in 0..count => if keep(items[i]) => result.push(items[i]);
+        return result;
+    }
+
+    // Combines the values into one: `list.reduce(0, fn(sum, x) => sum + x)`.
+    public reduce<A>(start: A, combine: fn(A, T): A): A {
+        let result = start;
+        for i in 0..count => result = combine(result, items[i]);
+        return result;
+    }
+
+    // The first value `test` returns true for, or None.
+    public find(test: fn(T): bool): Option<T> {
+        for i in 0..count => if test(items[i]) => return Option.Some(items[i]);
+        return Option::<T>.None;
+    }
+
+    public any(test: fn(T): bool): bool {
+        for i in 0..count => if test(items[i]) => return true;
+        return false;
+    }
+
+    public all(test: fn(T): bool): bool {
+        for i in 0..count => if !test(items[i]) => return false;
+        return true;
+    }
+
+    // Sorts by your own order: `less(a, b)` says whether a comes before b.
+    // Equal values keep their order (a merge sort).
+    public sortBy(less: fn(T, T): bool) {
+        if count < 2 => return;
+        let other: (T) = malloc(count * sizeOf::<T>());
+        let from = items;
+        let to = other;
+        let width: i64 = 1;
+        while width < count => {
+            let start: i64 = 0;
+            while start < count => {
+                let middle = min(start + width, count);
+                let end = min(start + width * 2, count);
+                let left = start;
+                let right = middle;
+                for k in start..end => {
+                    if left < middle and (right >= end or !less(from[right], from[left])) => {
+                        to[k] = from[left];
+                        left += 1;
+                    } else {
+                        to[k] = from[right];
+                        right += 1;
+                    }
+                }
+                start = end;
+            }
+            let swapped = from;
+            from = to;
+            to = swapped;
+            width *= 2;
+        }
+        if from == other => for i in 0..count => items[i] = other[i];
+        free(other);
     }
 
     // The address of an element (to change an object in place). It moves
@@ -579,6 +682,11 @@ class Deque<T> {
         return items[(start + index) % capacity];
     }
 
+    // `deque[i]`, counting from the front.
+    public operator [](index: i64): T {
+        return get(index);
+    }
+
     public size(): i64 {
         return count;
     }
@@ -728,6 +836,22 @@ class Map<K, V> {
         values[i] = initial;
         count += 1;
         return values + i;
+    }
+
+    // `map[key]` (panics if the key is missing) and `map[key] = value`.
+    public operator [](key: K): V {
+        let slot = find(key);
+        if slot < 0 => panic("no such key in the map");
+        return values[slot];
+    }
+
+    public operator []=(key: K, value: V) {
+        set(key, value);
+    }
+
+    // Calls `f` with each key and its value (in no particular order).
+    public each(f: fn(K, V)) {
+        for i in 0..capacity => if states[i] == 1 => f(keys[i], values[i]);
     }
 
     public has(key: K): bool {
@@ -940,6 +1064,22 @@ class StrMap<V> {
         return values + i;
     }
 
+    // `map[key]` (panics if the key is missing) and `map[key] = value`.
+    public operator [](key: str): V {
+        let slot = find(key);
+        if slot < 0 => panic("no such key in the map");
+        return values[slot];
+    }
+
+    public operator []=(key: str, value: V) {
+        set(key, value);
+    }
+
+    // Calls `f` with each key and its value (in no particular order).
+    public each(f: fn(str, V)) {
+        for i in 0..capacity => if states[i] == 1 => f(keys[i], values[i]);
+    }
+
     public has(key: str): bool {
         return find(key) >= 0;
     }
@@ -1129,6 +1269,15 @@ class I64List {
     public set(index: i64, value: i64) {
         check(index);
         items[index] = value;
+    }
+
+    // `list[i]` and `list[i] = value`.
+    public operator [](index: i64): i64 {
+        return get(index);
+    }
+
+    public operator []=(index: i64, value: i64) {
+        set(index, value);
     }
 
     public size(): i64 {

@@ -41,6 +41,10 @@ namespace Fractal {
 		// True at `<define>` / `<external>`; sets `external` to which.
 		bool atSectionStart(bool& external) const;
 
+		bool atRange() const;
+		bool atWord(const char* word) const;
+		std::string textFrom(int32_t start) const;
+
 		// Return if current token is of the given type
 		bool match(TokenType type);
 
@@ -73,6 +77,8 @@ namespace Fractal {
 		ExpressionPtr expressionAddressOf(const Token& token);
 		bool parseInteger(const Token& token, int64_t& out);
 		ExpressionPtr expressionArray(const Token& token);
+		ExpressionPtr expressionLambda(const Token& token);
+		ExpressionPtr expressionInterpolated(const Token& token);
 
 		// -- STATEMENTS --
 
@@ -87,6 +93,8 @@ namespace Fractal {
 		StatementPtr statementLoop();
 		StatementPtr statementBreak();
 		StatementPtr statementContinue();
+		StatementPtr statementFor();
+		StatementPtr statementDefer();
 
 		// -- DEFINITIONS --
 
@@ -100,7 +108,12 @@ namespace Fractal {
 		DefinitionPtr parseDefinitionAt();
 		DefinitionPtr parseDecoratedDefinition();
 		DefinitionPtr definitionFunction();
-		DefinitionPtr functionAfterKeyword(bool method = false);
+		DefinitionPtr functionAfterKeyword(const Token* operatorName = nullptr);
+		DefinitionPtr genericMethod();
+		ParameterList parseParameters(const std::string& expectedName, bool* variadic = nullptr,
+		                              bool typesOptional = false);
+		DefinitionPtr classOperator();
+		DefinitionPtr definitionExample();
 		void genericParameters(Token& name, GenericDefinition::Kind kind);
 		std::vector<TypePtr> typeArguments();
 		DefinitionPtr definitionEnum();

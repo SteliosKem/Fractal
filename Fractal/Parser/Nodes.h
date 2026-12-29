@@ -7,6 +7,7 @@
 #include "Lexer/Token.h"
 #include "Visitor.h"
 #include <iostream>
+#include <unordered_map>
 
 namespace Fractal {
 
@@ -29,6 +30,9 @@ namespace Fractal {
 		virtual void accept(ExpressionVisitor& v) = 0;
 		virtual void print() const {}
 		TypePtr expressionType;
+		// Set once the SemanticAnalyzer has checked it, so code it builds from
+		// checked expressions isn't checked twice.
+		bool analyzed{ false };
 	};
 
 	class Statement {
@@ -282,6 +286,10 @@ namespace Fractal {
 		Token idToken;
 		// `Option::<i64>` (before `.None`): explicit type arguments.
 		std::vector<TypePtr> typeArgs;
+		// The name of a function, used as a value. `codeAddress`: passed to a
+		// C function, which takes the bare address of the code.
+		bool isFunction{ false };
+		bool codeAddress{ false };
 	};
 
 	class Assignment : public Expression {
@@ -350,6 +358,84 @@ namespace Fractal {
 		bool provenInBounds{ false };
 	};
 
+	// `a[from..to]`: a view of some of an array's elements (its address and
+	// size; nothing is copied). Either end may be left out for an array.
+	class SliceExpression : public Expression {
+	public:
+		SliceExpression(ExpressionPtr base, const Token& bracketToken, ExpressionPtr from, ExpressionPtr to, bool inclusive)
+			: base{ std::move(base) }, bracketToken{ bracketToken }, from{ std::move(from) }, to{ std::move(to) },
+			  inclusive{ inclusive } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << "Slice ";
+			base->print();
+			std::cout << "[";
+			if (from) from->print();
+			std::cout << (inclusive ? "..=" : "..");
+			if (to) to->print();
+			std::cout << "]";
+		}
+	public:
+		ExpressionPtr base;
+		Token bracketToken;
+		ExpressionPtr from;
+		ExpressionPtr to;
+		bool inclusive;
+	};
+
+	// `value?`: the value a Some / Ok carries; None and Err leave the function,
+	// returning them.
+	class TryExpression : public Expression {
+	public:
+		TryExpression(ExpressionPtr expr, const Token& token) : expr{ std::move(expr) }, token{ token } {}
+		EXPR_ACCEPT()
+		void print() const override { expr->print(); std::cout << '?'; }
+	public:
+		ExpressionPtr expr;
+		Token token;
+		// Set by the SemanticAnalyzer: the variants of the value's enum, and
+		// the function's own enum with the variant to return on failure.
+		const EnumInfo* info{ nullptr };
+		size_t success{ 0 }, failure{ 0 };
+		const EnumInfo* returnInfo{ nullptr };
+		size_t returnFailure{ 0 };
+	};
+
+	// `$"x = {x}, y = {y:.2}"`: a new string.
+	struct InterpolatedPart {
+		std::string text;        // the text before the value
+		ExpressionPtr value;     // null in the last part
+		std::string spec;        // what follows ':' in the braces, or empty
+		Position specPosition;
+		std::string conversion;  // the printf conversion, set by the analyzer
+	};
+
+	class InterpolatedString : public Expression {
+	public:
+		InterpolatedString(std::vector<InterpolatedPart> parts, const Position& position)
+			: parts{ std::move(parts) }, position{ position } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << "$\"";
+			for (auto& part : parts) {
+				std::cout << part.text;
+				if (!part.value) continue;
+				std::cout << '{';
+				part.value->print();
+				std::cout << '}';
+			}
+			std::cout << '"';
+		}
+	public:
+		std::vector<InterpolatedPart> parts;
+		Position position;
+		// The compiler frees it after the call it is an argument of (one that
+		// only reads it, such as println).
+		bool temporary{ false };
+		// Printed instead of made into a string (code the compiler writes).
+		bool printed{ false };
+	};
+
 	class CastExpression : public Expression {
 	public:
 		CastExpression(ExpressionPtr expr, TypePtr target) : expr{ std::move(expr) }, target{ target } {}
@@ -407,8 +493,9 @@ namespace Fractal {
 			if (expression) expression->print();
 		}
 	public:
-		std::string name;
+		std::string name;         // `name: value`, or empty
 		ExpressionPtr expression;
+		Position position;        // its first token
 	};
 
 	using ArgumentPtr = std::unique_ptr<Argument>;
@@ -440,6 +527,9 @@ namespace Fractal {
 		std::shared_ptr<const FunctionType> calleeType;
 		// The callee is a C function (@external): objects follow C's rules.
 		bool calleeExternal{ false };
+		// A call of a function value (a variable, field or element); null for
+		// a call of a named function.
+		ExpressionPtr callee;
 	};
 
 	//
@@ -477,6 +567,9 @@ namespace Fractal {
 		StatementPtr body;
 		Position position;                 // the arm's first token
 		std::vector<int64_t> constants;    // the values, set by the analyzer
+		// `Variant(name) =>`: the variable holding what the variant carries
+		// (a VariableDefinition), set by the analyzer.
+		StatementPtr binding;
 	};
 
 	class MatchStatement : public Statement {
@@ -564,6 +657,68 @@ namespace Fractal {
 	public:
 		ExpressionPtr condition;
 		StatementPtr loopBody;
+		// Runs after the body and on `continue` (loops made from `for`).
+		StatementPtr step;
+	};
+
+	// `for i in 0..n => body`, `for x in values => body`,
+	// `for i, x in values => body`.
+	class ForStatement : public Statement {
+	public:
+		ForStatement(const Token& name, ExpressionPtr from, ExpressionPtr to, bool inclusive, StatementPtr body)
+			: name{ name }, from{ std::move(from) }, to{ std::move(to) }, inclusive{ inclusive }, body{ std::move(body) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "->  For '" << name.value << "' in ";
+			if (from) from->print();
+			if (to) { std::cout << (inclusive ? "..=" : ".."); to->print(); }
+			std::cout << " do ";
+			if (body) body->print();
+			else if (lowered) lowered->print();
+		}
+	public:
+		Token name;
+		Token indexName;        // `for i, x`: i (empty value: not given)
+		ExpressionPtr from;     // the range's start, or what to loop over
+		ExpressionPtr to;       // the range's end; null when looping over elements
+		bool inclusive;
+		StatementPtr body;
+		// The `while` loop the analyzer made of it (it takes the parts above).
+		StatementPtr lowered;
+	};
+
+	// `defer statement`: runs when the block it's in ends, however it ends.
+	class DeferStatement : public Statement {
+	public:
+		DeferStatement(const Token& token, StatementPtr body) : token{ token }, body{ std::move(body) } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "->  Defer ";
+			if (body) body->print();
+		}
+	public:
+		Token token;
+		StatementPtr body;
+	};
+
+	// A parameter's `where condition`, checked when the function starts.
+	class ContractStatement : public Statement {
+	public:
+		ContractStatement(ExpressionPtr condition, const std::string& message, const Position& position)
+			: condition{ std::move(condition) }, message{ message }, position{ position } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "->  Contract ";
+			if (condition) condition->print();
+			std::cout << '\n';
+		}
+	public:
+		ExpressionPtr condition;
+		std::string message;
+		Position position;
 	};
 
 	class BreakStatement : public Statement {
@@ -643,6 +798,11 @@ namespace Fractal {
 		Token nameToken;
 		TypePtr type;
 		ExpressionPtr defaultValue;
+		std::string defaultText;   // as written, for signatures
+		// `where condition`: what callers must make true.
+		ExpressionPtr contract;
+		std::string contractText;
+		Position contractPosition;
 	};
 
 	using ParameterPtr = std::unique_ptr<Parameter>;
@@ -652,6 +812,14 @@ namespace Fractal {
 	// DEFINITIONS
 	//
 
+	// A variable of the enclosing function that a lambda uses: copied when the
+	// lambda is made.
+	struct Capture {
+		std::string outerName;  // the variable's name in the enclosing function
+		std::string innerName;  // and in the lambda's
+		TypePtr type;
+		int64_t offset{ 0 };    // where it is in the function value's record
+	};
 	class FunctionDefinition : public Definition {
 	public:
 		FunctionDefinition(const Token& nameToken, ParameterList parameterList, TypePtr returnType, StatementPtr functionBody)
@@ -690,6 +858,36 @@ namespace Fractal {
 		bool analyzed{ false };
 		// Defined in a standard library file (unused ones are left out).
 		bool fromLibrary{ false };
+		// The function of a lambda: takes the function value's record as a
+		// hidden last parameter, which holds these.
+		std::vector<Capture> captures;
+	};
+
+	// `fn(x: i32): i32 { ... }` / `fn(x: i32) => x * 2` as an expression.
+	class LambdaExpression : public Expression {
+	public:
+		LambdaExpression(const Token& token, ParameterList parameters, TypePtr returnType, StatementPtr body)
+			: token{ token }, parameters{ std::move(parameters) }, returnType{ returnType }, body{ std::move(body) } {}
+		EXPR_ACCEPT()
+		void print() const override {
+			std::cout << "fn(";
+			for (auto& parameter : parameters) std::cout << parameter->nameToken.value << ", ";
+			std::cout << ") ";
+			if (body) body->print();
+			if (value) value->print();
+		}
+	public:
+		Token token;
+		ParameterList parameters;  // a null type: taken from where it's used
+		TypePtr returnType;        // null: none given
+		StatementPtr body;         // `{ ... }`, or
+		ExpressionPtr value;       // `=> value`
+		// Set by the SemanticAnalyzer: the function made of it, and what it
+		// captures.
+		std::string functionName;
+		std::vector<Capture> captures;
+		int64_t recordSize{ 0 };
+		bool codeAddress{ false }; // see Identifier::codeAddress
 	};
 
 	class VariableDefinition : public Definition {
@@ -774,7 +972,27 @@ namespace Fractal {
 		std::vector<Token> parameters;
 		std::vector<Token> tokens;            // the whole definition, ending in EOF
 		DefinitionPtr templateDefinition;     // parsed once with the parameters as names
+		// A method with type parameters of its own: its class, and what the
+		// class's type parameters are in this instance.
+		std::string owner{};
+		std::unordered_map<std::string, TypePtr> outerSubstitution{};
 		bool fromLibrary{ false };
+	};
+
+	// `example square(3) == 9;`: checked by `Fractal test`.
+	class ExampleDefinition : public Definition {
+	public:
+		ExampleDefinition(const Token& token, ExpressionPtr expression, const std::string& text)
+			: token{ token }, expression{ std::move(expression) }, text{ text } {}
+		STMT_ACCEPT()
+		void print(uint8_t indent = 0) const override {
+			(void)indent;
+			std::cout << "=>  Example " << text << '\n';
+		}
+	public:
+		Token token;
+		ExpressionPtr expression;
+		std::string text;
 	};
 
 	enum class ClassDecoration {

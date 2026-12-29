@@ -109,6 +109,10 @@ namespace Fractal {
         if (codeGenObjects.globals) {
             for (const auto& global : *codeGenObjects.globals) {
                 writeLine("align 8");
+                if (!global.function.empty()) { // a function value's record
+                    writeLine(mangle(global.name) + ": dq " + mangle(global.function));
+                    continue;
+                }
                 if (global.values.empty()) {
                     // Zero-initialized array.
                     writeLine(mangle(global.name) + ": times " + std::to_string(global.zeroBytes)
@@ -546,7 +550,7 @@ namespace Fractal {
 
     void IntelCodeEmission::emitCall(const Instruction* instruction) {
         auto* call = static_cast<const CallInstruction*>(instruction);
-        writeILine("call " + mangle(call->func));
+        writeILine(call->func.empty() ? "call rax" : "call " + mangle(call->func)); // rax: a function value
     }
 
     void IntelCodeEmission::emitPush(const Instruction* instruction) {

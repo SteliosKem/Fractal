@@ -10,6 +10,8 @@ uint8_t tokenBindingPower(const Token& token) {
     switch (token.type) {
         case DOT:
         case LEFT_BRACKET:
+        case LEFT_PARENTHESIS: // a call of a function value: `handlers[i](x)`
+        case QUESTION:
         case ARROW:           return 110;
         // Unary `@` and `&` parse their operand at 100 (see the nud); as
         // binary operators the bitwise ones bind tighter than comparisons
@@ -81,7 +83,7 @@ void Parser::synchronize() {
         if (match(SEMICOLON)) { advance(); break; }
         if (match(RIGHT_BRACE) || match(FUNCTION) || match(LET) || match(CONST)
             || match(CLASS) || match(ENUM) || match(RETURN) || match(IF) || match(WHILE)
-            || match(MATCH)
+            || match(MATCH) || match(FOR)
             || match(LOOP) || match(AT) || match(EXPECTS))
             break;
         // `<define>` / `<external>` and their `<!...>` ends delimit sections.
@@ -124,6 +126,28 @@ const Token& Parser::previous() const {
     return m_tokenList[m_currentIndex > 0 ? m_currentIndex - 1 : 0];
 }
 
+// The source text of the tokens from `start` up to the current one, for
+// messages (`n > 0`).
+std::string Parser::textFrom(int32_t start) const {
+    std::string text;
+    for (int32_t i = start; i < m_currentIndex; i++) {
+        const Token& token = m_tokenList[i];
+        if (i > start && token.position.startIndex > m_tokenList[i - 1].position.endIndex) text += ' ';
+        text += token.type == STRING_LITERAL ? "\"" + token.value + "\""
+              : token.type == CHARACTER_LITERAL ? "'" + token.value + "'" : token.value;
+    }
+    return text;
+}
+
+// `..`, which is lexed as two dots.
+bool Parser::atRange() const { return currentToken().type == DOT && peek().type == DOT; }
+
+// A word that is only special in one place (`in`, `where`, `defer`, ...), so
+// programs can still use it as a name.
+bool Parser::atWord(const char* word) const {
+    return currentToken().type == IDENTIFIER && currentToken().value == word;
+}
+
 static bool isSectionName(const Token& token) {
     return token.value == "define" || token.value == "external";
 }
@@ -157,6 +181,13 @@ TypePtr Parser::parseType() {
             size_t size = 0;
             advance();
             TypePtr type = parseType();
+            if (match(COMMA) && peek().type == IDENTIFIER) { // [T, LIMIT]
+                advance();
+                std::string name = currentToken().value;
+                advance();
+                consume(RIGHT_BRACKET, "Expected ']'");
+                return std::make_shared<ArrayType>(type, 0, name);
+            }
             if (match(COMMA)) {
                 advance();
                 const Token& sizeToken = currentToken();
@@ -169,6 +200,22 @@ TypePtr Parser::parseType() {
             }
             consume(RIGHT_BRACKET, "Expected ']'");
             return std::make_shared<ArrayType>(type, size);
+        }
+        case FUNCTION: { // fn(i32, str): bool
+            advance();
+            consume(LEFT_PARENTHESIS, "Expected '(' after 'fn' in a function type");
+            std::vector<TypePtr> parameters;
+            while (!m_panicMode && !match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
+                // A parameter may be named, for the reader: fn(index: i64).
+                if (match(IDENTIFIER) && peek().type == COLON) { advance(); advance(); }
+                parameters.push_back(parseType());
+                if (match(COMMA)) advance();
+                else if (!match(RIGHT_PARENTHESIS)) break;
+            }
+            consume(RIGHT_PARENTHESIS, "Expected ')' after the parameter types");
+            TypePtr returnType = fundamental(BasicType::Null);
+            if (match(COLON)) { advance(); returnType = parseType(); }
+            return std::make_shared<FunctionType>(returnType, parameters);
         }
         default: {
             if (!isTypeToken(currentToken())) {
@@ -196,7 +243,7 @@ ExpressionPtr Parser::parseExpression(BindingPower bindingPower) {
     advance();
     ExpressionPtr left = nud(*token);
     if (!left) return nullptr;
-    while (tokenBindingPower(currentToken()) > bindingPower) {
+    while (left && !atRange() && tokenBindingPower(currentToken()) > bindingPower) {
         token = m_currentToken;
         advance();
         // led consumes ownership of `left` and returns a new node wrapping it.
@@ -239,6 +286,10 @@ ExpressionPtr Parser::nud(const Token& token) {
             return expressionDereference(token);
         case AMPERSAND:
             return expressionAddressOf(token);
+        case FUNCTION:
+            return expressionLambda(token);
+        case INTERPOLATION_START:
+            return expressionInterpolated(token);
         default:
             // `token` was already consumed: report at it, not at the next one.
             reportError({ "Expected an expression, found " + describe(token), token.position });
@@ -398,7 +449,16 @@ ExpressionPtr Parser::expressionCall(const Token& token) {
     bool saved = m_noObjectLiteral;
     m_noObjectLiteral = false;
     while (!match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
-        argList.push_back(std::make_unique<Argument>("", parseExpression()));
+        // `name: value`, for the parameter `name`.
+        std::string name;
+        Position at = currentToken().position;
+        if (match(IDENTIFIER) && peek().type == COLON && peek(2).type != COLON) {
+            name = currentToken().value;
+            advance();
+            advance();
+        }
+        argList.push_back(std::make_unique<Argument>(name, parseExpression()));
+        argList.back()->position = at;
         if (match(COMMA)) advance();
         else if (!match(RIGHT_PARENTHESIS)) break;
     }
@@ -406,6 +466,72 @@ ExpressionPtr Parser::expressionCall(const Token& token) {
 
     consume(RIGHT_PARENTHESIS, "Expected ')'");
     return std::make_unique<Call>(token, std::move(argList));
+}
+
+// `fn(x: i32): i32 { ... }` or `fn(x: i32) => x * 2`. Types may be left out
+// where the function is passed to a parameter that gives them.
+ExpressionPtr Parser::expressionLambda(const Token& token) {
+    Token keyword = token;
+    if (!match(LEFT_PARENTHESIS)) {
+        reportError({ match(IDENTIFIER) ? "A function inside an expression has no name: write fn(...) { ... }"
+                                        : "Expected '(' after 'fn', found " + describe(currentToken()),
+                      currentToken().position });
+        return nullptr;
+    }
+    ParameterList parameters = parseParameters("Expected a parameter name", nullptr, true);
+    TypePtr returnType = nullptr;
+    if (match(COLON)) {
+        advance();
+        returnType = parseType();
+    }
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false;
+    auto lambda = std::make_unique<LambdaExpression>(keyword, std::move(parameters), returnType, nullptr);
+    if (match(DOUBLE_ARROW)) {
+        advance();
+        lambda->value = parseExpression();
+        if (!lambda->value) return nullptr;
+    } else if (match(LEFT_BRACE)) {
+        lambda->body = parseStatement();
+    } else {
+        reportError({ "Expected '{' or '=>' before the function's code, found " + describe(currentToken()),
+                      currentToken().position });
+        return nullptr;
+    }
+    m_noObjectLiteral = saved;
+    return lambda;
+}
+
+// `$"text {value:spec} text"` (see INTERPOLATION_START for its tokens).
+ExpressionPtr Parser::expressionInterpolated(const Token& token) {
+    Position start = token.position;
+    bool saved = m_noObjectLiteral;
+    m_noObjectLiteral = false;
+    std::vector<InterpolatedPart> parts;
+    while (true) {
+        InterpolatedPart part;
+        if (match(STRING_LITERAL)) { part.text = currentToken().value; advance(); }
+        if (!match(INTERPOLATION_VALUE)) {
+            parts.push_back(std::move(part));
+            break;
+        }
+        advance();
+        if (match(INTERPOLATION_SPEC)) {
+            reportError({ "Expected a value between '{' and '}'; write '{{' for the character", previous().position });
+            return nullptr;
+        }
+        part.value = parseExpression();
+        if (!part.value) return nullptr;
+        part.spec = currentToken().value;
+        part.specPosition = currentToken().position;
+        consume(INTERPOLATION_SPEC, "Expected '}' after the value");
+        if (m_panicMode) return nullptr;
+        parts.push_back(std::move(part));
+    }
+    m_noObjectLiteral = saved;
+    start.endIndex = currentToken().position.endIndex;
+    consume(INTERPOLATION_END, "Expected the end of the string");
+    return std::make_unique<InterpolatedString>(std::move(parts), start);
 }
 
 ExpressionPtr Parser::expressionArray(const Token& token) {
@@ -473,10 +599,34 @@ ExpressionPtr Parser::led(const Token& token, ExpressionPtr left) {
         case LEFT_BRACKET: {
             // The brackets delimit the index, so parse a full expression
             // inside them (`a[i + 1]`), not one at '['s binding power.
-            ExpressionPtr index = parseExpression();
+            bool saved = m_noObjectLiteral;
+            m_noObjectLiteral = false;
+            ExpressionPtr index = atRange() ? nullptr : parseExpression();
+            if (atRange()) { // `a[from..to]`, `a[from..]`, `a[..to]`, `a[..]`
+                advance();
+                advance();
+                bool inclusive = match(EQUAL);
+                if (inclusive) advance();
+                ExpressionPtr to = match(RIGHT_BRACKET) && !inclusive ? nullptr : parseExpression();
+                m_noObjectLiteral = saved;
+                consume(RIGHT_BRACKET, "Expected ']' to close the slice");
+                return std::make_unique<SliceExpression>(std::move(left), token, std::move(index), std::move(to), inclusive);
+            }
+            m_noObjectLiteral = saved;
             consume(RIGHT_BRACKET, "Expected ']' to close the index");
             return std::make_unique<IndexExpression>(std::move(left), token, std::move(index));
         }
+        case LEFT_PARENTHESIS: { // a call of a function value
+            m_currentIndex--; // expressionCall() skips the '('
+            m_currentToken = &m_tokenList[m_currentIndex];
+            Token at = token;
+            at.value = "the function value";
+            ExpressionPtr call = expressionCall(at);
+            if (auto* c = dynamic_cast<Call*>(call.get())) c->callee = std::move(left);
+            return call;
+        }
+        case QUESTION:
+            return std::make_unique<TryExpression>(std::move(left), token);
         default:
             return nullptr;
     }
@@ -504,6 +654,7 @@ StatementPtr Parser::parseStatementAt() {
         case MATCH:       return statementMatch();
         case LOOP:        return statementLoop();
         case WHILE:       return statementWhile();
+        case FOR:         return statementFor();
         case BREAK:       return statementBreak();
         case CONTINUE:    return statementContinue();
         case EXPECTS: {
@@ -530,6 +681,14 @@ StatementPtr Parser::parseStatementAt() {
             return std::make_unique<NullStatement>();
         }
         default: break;
+    }
+    // `defer` is an ordinary name unless a statement follows it.
+    if (atWord("defer")) {
+        switch (peek().type) {
+            case IDENTIFIER: case THIS: case LEFT_BRACE: case AT: case IF: case MATCH: case WHILE: case FOR: case LOOP:
+                return statementDefer();
+            default: break;
+        }
     }
     return statementExpression();
 }
@@ -643,6 +802,46 @@ StatementPtr Parser::statementWhile() {
     return std::make_unique<WhileStatement>(std::move(condition), std::move(loopBody));
 }
 
+StatementPtr Parser::statementFor() {
+    advance();
+    Token name = currentToken(), index;
+    consume(IDENTIFIER, "Expected a variable name after 'for'");
+    if (match(COMMA)) { // `for i, x in values`
+        advance();
+        index = name;
+        name = currentToken();
+        consume(IDENTIFIER, "Expected a second variable name after ','");
+    }
+    if (!m_panicMode && !atWord("in"))
+        reportError({ "Expected 'in' after the loop's variable, found " + describe(currentToken()),
+                      currentToken().position });
+    if (m_panicMode) return std::make_unique<NullStatement>();
+    advance();
+    ExpressionPtr from = parseExpression(), to;
+    bool inclusive = false;
+    if (from && atRange()) {
+        Position range = currentToken().position;
+        advance();
+        advance();
+        if ((inclusive = match(EQUAL))) advance();
+        if (!index.value.empty())
+            reportError({ "A loop over a range has one variable", index.position });
+        else if (match(DOUBLE_ARROW))
+            reportError({ "A loop's range needs an end, like 0..10", range });
+        to = parseExpression();
+    }
+    CONSUME_DOUBLE_ARROW();
+    auto loop = std::make_unique<ForStatement>(name, std::move(from), std::move(to), inclusive, parseStatement());
+    loop->indexName = index;
+    return loop;
+}
+
+StatementPtr Parser::statementDefer() {
+    Token keyword = currentToken();
+    advance();
+    return std::make_unique<DeferStatement>(keyword, parseStatement());
+}
+
 StatementPtr Parser::statementBreak() {
     Token* token = m_currentToken;
     advance();
@@ -726,23 +925,72 @@ std::unique_ptr<ExpectsClause> Parser::parseExpects() {
     clause->keyword = keyword;
     clause->returnType = std::make_shared<FundamentalType>(BasicType::Null);
 
-    consume(LEFT_PARENTHESIS, "Expected '(' after 'expects'");
-    while (!m_panicMode && !match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
-        Token* paramToken = m_currentToken;
-        consume(IDENTIFIER, "Expected a parameter name");
-        consume(COLON, "Expected ':' after parameter name to specify the parameter type");
-        if (m_panicMode) break;
-        clause->parameters.push_back(std::make_unique<Parameter>(*paramToken, parseType(), nullptr));
-        if (match(COMMA)) advance();
-        else if (!match(RIGHT_PARENTHESIS)) break;
-    }
-    consume(RIGHT_PARENTHESIS, "Expected ')' after the expected parameters");
+    if (match(LEFT_PARENTHESIS)) clause->parameters = parseParameters("Expected a parameter name");
+    else consume(LEFT_PARENTHESIS, "Expected '(' after 'expects'");
     if (match(COLON)) {
         advance();
         clause->returnType = parseType();
     }
     CONSUME_SEMICOLON();
     return clause;
+}
+
+// `(name: type [= default] [where condition], ...)`; the `(` is current.
+// `variadic` (if given) allows a last `...` and is set when there is one;
+// `typesOptional`: a lambda's, whose types may come from where it's used.
+ParameterList Parser::parseParameters(const std::string& expectedName, bool* variadic, bool typesOptional) {
+    ParameterList parameters;
+    advance();
+    while (!m_panicMode && !match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
+        // `...`: any number of further arguments (must be last).
+        if (variadic && atRange() && peek(2).type == DOT) {
+            advance(); advance(); advance();
+            *variadic = true;
+            if (!match(RIGHT_PARENTHESIS))
+                reportError({ "'...' must be the last parameter", currentToken().position });
+            break;
+        }
+        Token name = currentToken();
+        consume(IDENTIFIER, expectedName);
+        TypePtr type = nullptr;
+        if (!typesOptional || match(COLON)) {
+            consume(COLON, "Expected ':' after parameter name to specify the parameter type");
+            if (m_panicMode) break;
+            type = parseType();
+        }
+        auto parameter = std::make_unique<Parameter>(name, type, nullptr);
+        if (match(EQUAL)) {
+            advance();
+            int32_t start = m_currentIndex;
+            parameter->defaultValue = parseExpression();
+            parameter->defaultText = textFrom(start);
+        }
+        if (atWord("where")) {
+            advance();
+            int32_t start = m_currentIndex;
+            parameter->contractPosition = currentToken().position;
+            parameter->contract = parseExpression(20); // not an assignment
+            parameter->contractText = textFrom(start);
+            if (m_currentIndex > start) parameter->contractPosition.endIndex = previous().position.endIndex;
+        }
+        parameters.push_back(std::move(parameter));
+        if (match(COMMA)) advance();
+        else if (!match(RIGHT_PARENTHESIS)) break;
+    }
+    consume(RIGHT_PARENTHESIS, "Expected ')' after the parameters");
+    return parameters;
+}
+
+// `example square(3) == 9;`
+DefinitionPtr Parser::definitionExample() {
+    Token keyword = currentToken();
+    advance();
+    int32_t start = m_currentIndex;
+    ExpressionPtr expression = parseExpression();
+    std::string text = textFrom(start);
+    keyword.position.endIndex = previous().position.endIndex;
+    CONSUME_SEMICOLON();
+    return std::make_unique<ExampleDefinition>(keyword, std::move(expression), text);
 }
 
 DefinitionPtr Parser::parseDefinition() {
@@ -846,7 +1094,7 @@ DefinitionPtr Parser::parseDefinitionAt() {
         case CONST:    return definitionVariable(true);
         case CLASS:    return definitionClass();
         case ENUM:     return definitionEnum();
-        default:       return nullptr;
+        default:       return atWord("example") ? definitionExample() : nullptr;
     }
 }
 
@@ -882,12 +1130,14 @@ DefinitionPtr Parser::classMember() {
                       currentToken().position });
         advance(); // parse the rest of the member as if the keyword was not there
     }
+    if (atWord("operator") && peek().type != COLON && peek().type != LEFT_PARENTHESIS) return classOperator();
     if (!match(IDENTIFIER)) {
         reportError({ "Expected a field or method name, found " + describe(currentToken()),
                       currentToken().position });
         return nullptr;
     }
-    if (peek().type == LEFT_PARENTHESIS || peek().type == LESS) return functionAfterKeyword(true);
+    if (peek().type == LESS) return genericMethod();
+    if (peek().type == LEFT_PARENTHESIS) return functionAfterKeyword();
 
     Token* nameToken = m_currentToken;
     advance();
@@ -902,47 +1152,92 @@ DefinitionPtr Parser::classMember() {
     return std::make_unique<VariableDefinition>(*nameToken, fieldType, std::move(initial), false, false);
 }
 
+// `operator +(other: Vec): Vec { ... }`: a method named after the operator.
+DefinitionPtr Parser::classOperator() {
+    Token name = currentToken();
+    advance();
+    std::string symbol;
+    switch (currentToken().type) {
+        case PLUS: case MINUS: case STAR: case SLASH: case PERCENT: case AMPERSAND: case PIPE: case CAP:
+        case LESS_LESS: case GREATER_GREATER: case LESS: case GREATER: case LESS_EQUAL: case GREATER_EQUAL:
+        case EQUAL_EQUAL: case BANG_EQUAL: case BANG: case TILDE:
+            symbol = currentToken().value;
+            break;
+        case LEFT_BRACKET: // `[]` and `[]=`
+            advance();
+            symbol = "[]";
+            if (match(RIGHT_BRACKET) && peek().type == EQUAL) { advance(); symbol = "[]="; }
+            break;
+        default: break;
+    }
+    if (symbol.empty()) {
+        reportError({ "'" + currentToken().value + "' can't be defined for a class (the operators are "
+                      "+ - * / % & | ^ << >> == != < <= > >= ! ~ [] []=)", currentToken().position });
+        return nullptr;
+    }
+    name.position.endIndex = currentToken().position.endIndex;
+    advance();
+    name.value = "operator" + symbol;
+    DefinitionPtr definition = functionAfterKeyword(&name);
+    auto* function = dynamic_cast<FunctionDefinition*>(definition.get());
+    if (!function || m_panicMode) return definition;
+    const size_t count = function->parameterList.size();
+    const bool unary = symbol == "!" || symbol == "~" || (symbol == "-" && count == 0);
+    const size_t expected = unary ? 0 : symbol == "[]=" ? 2 : 1;
+    if (count != expected)
+        reportError({ "'operator " + symbol + "' takes " + (expected == 0 ? "no parameters"
+                          : expected == 1 ? "one parameter" : "two parameters: the index and the new value"),
+                      name.position });
+    if (symbol == "-" && unary) function->nameToken.value = "operator-()"; // `-x`, not `x - y`
+    return definition;
+}
+
 DefinitionPtr Parser::definitionFunction() {
     // Skip 'fn'
     advance();
-    return functionAfterKeyword(false);
+    return functionAfterKeyword();
 }
 
-DefinitionPtr Parser::functionAfterKeyword(bool method) {
+// `public map<U>(f: fn(T): U): List<U> { ... }` (at its name): a template
+// like a generic function's.
+DefinitionPtr Parser::genericMethod() {
+    const int32_t start = m_currentIndex;
+    Token keyword{ FUNCTION, "fn", currentToken().position };
+    auto savedParameters = std::move(m_genericParameters);
+    const Token savedName = m_genericName;
+    const auto savedKind = m_genericKind;
+    const bool savedInstantiating = m_instantiating;
+    m_genericParameters.clear();
+    m_instantiating = false;
+    DefinitionPtr definition = functionAfterKeyword();
+    m_instantiating = savedInstantiating;
+    if (definition && !m_genericParameters.empty()) {
+        std::vector<Token> tokens{ keyword };
+        tokens.insert(tokens.end(), m_tokenList.begin() + start, m_tokenList.begin() + m_currentIndex);
+        tokens.push_back(Token{ SPECIAL_EOF, "EOF", previous().position });
+        auto generic = std::make_unique<GenericDefinition>(m_genericKind, m_genericName, std::move(m_genericParameters),
+                                                           std::move(tokens), std::move(definition));
+        generic->outerSubstitution = m_substitution;
+        definition = std::move(generic);
+    }
+    m_genericParameters = std::move(savedParameters);
+    m_genericName = savedName;
+    m_genericKind = savedKind;
+    return definition;
+}
+
+DefinitionPtr Parser::functionAfterKeyword(const Token* operatorName) {
     TypePtr returnType = std::make_shared<FundamentalType>(BasicType::Null);
 
     Token name = currentToken();
     Token* nameToken = &name;
-    consume(IDENTIFIER, "Expected a function name after 'fn'");
-    if (method && match(LESS)) {
-        reportError({ "Methods can't have their own type parameters; give them to the class",
-                      currentToken().position });
-        return nullptr;
-    }
-    if (!method) genericParameters(name, GenericDefinition::Kind::Function);
+    if (operatorName) name = *operatorName; // already read
+    else consume(IDENTIFIER, "Expected a function name after 'fn'");
+    if (!operatorName) genericParameters(name, GenericDefinition::Kind::Function);
     ParameterList parameterList;
 
     bool variadic = false;
-    if (match(LEFT_PARENTHESIS)) {
-        advance();
-        while (!match(RIGHT_PARENTHESIS) && !match(SPECIAL_EOF)) {
-            // `...`: any number of further arguments (must be last).
-            if (match(DOT) && peek().type == DOT && peek(2).type == DOT) {
-                advance(); advance(); advance();
-                variadic = true;
-                if (!match(RIGHT_PARENTHESIS))
-                    reportError({ "'...' must be the last parameter", currentToken().position });
-                break;
-            }
-            Token* paramToken = m_currentToken;
-            consume(IDENTIFIER, "Expected parameter name");
-            consume(COLON, "Expected ':' after parameter name to specify the parameter type");
-            parameterList.push_back(std::make_unique<Parameter>(*paramToken, parseType(), nullptr));
-            if (match(COMMA)) advance();
-            else if (!match(RIGHT_PARENTHESIS)) break;
-        }
-        consume(RIGHT_PARENTHESIS, "Expected ')' after function arguments");
-    }
+    if (match(LEFT_PARENTHESIS)) parameterList = parseParameters("Expected parameter name", &variadic);
 
     if (match(COLON)) {
         advance();

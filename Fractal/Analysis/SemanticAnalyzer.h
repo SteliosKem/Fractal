@@ -12,6 +12,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include "Error/Error.h"
@@ -24,12 +25,19 @@ namespace Fractal {
         std::string name;
         TypePtr type;
         bool isConst{ false };
-        // An array parameter: the caller's array, passed as (pointer, size).
+        // An array parameter (or a slice): the caller's array, passed as (pointer, size).
         bool isArrayParameter{ false };
         // Where the name was defined, for "first defined here" notes.
         Position position{};
         // Its definition in the symbol index (--symbols), or -1.
         int32_t symbolId{ -1 };
+        // A constant's value, as the bits it is stored as: uses of its name
+        // become the value itself.
+        std::optional<int64_t> constant{};
+        // A variable, not a function (which may have the same type).
+        bool isVariable{ false };
+        // Copied into the current lambda from the function around it.
+        bool isCaptured{ false };
     };
     using SymbolTable = std::unordered_map<std::string, SymbolEntry>;
     using GlobalNames = std::vector<std::string>;
@@ -63,6 +71,10 @@ namespace Fractal {
         void visit(DereferenceExpression& node) override;
         void visit(AddressOfExpression& node) override;
         void visit(IndexExpression& node) override;
+        void visit(SliceExpression& node) override;
+        void visit(LambdaExpression& node) override;
+        void visit(TryExpression& node) override;
+        void visit(InterpolatedString& node) override;
 
         // StatementVisitor — plain statements
         void visit(NullStatement& node) override;
@@ -75,6 +87,9 @@ namespace Fractal {
         void visit(ContinueStatement& node) override;
         void visit(ExpressionStatement& node) override;
         void visit(ReturnStatement& node) override;
+        void visit(ForStatement& node) override;
+        void visit(DeferStatement& node) override;
+        void visit(ContractStatement& node) override;
 
         // StatementVisitor — definitions reachable via Statement dispatch
         void visit(FunctionDefinition& node) override;
@@ -82,6 +97,7 @@ namespace Fractal {
         void visit(ClassDefinition& node) override;
         void visit(EnumDefinition& node) override;
         void visit(DecoratedDefinition& node) override;
+        void visit(ExampleDefinition& node) override;
 
     private:
         // Dispatch helpers. analyze() runs the child's accept() and short-
@@ -114,7 +130,8 @@ namespace Fractal {
         // Scope / symbol-table helpers (unchanged from the enum-dispatch version).
         bool findNameGlobal(const Token& nameToken);
         int32_t findNameLocal(const Token& nameToken);
-        void analyzeArgument(ExpressionPtr& argument);
+        // `expected`: the parameter's type, if it is known.
+        void analyzeArgument(ExpressionPtr& argument, const TypePtr& expected = nullptr);
         bool compareArgsToParams(const std::vector<TypePtr>& paramList, Call& call,
                                  size_t hidden = 0, const std::string& name = "");
         void analyzeMethodCall(MemberAccess& node, const StructLayout& layout);
@@ -129,6 +146,8 @@ namespace Fractal {
         bool unify(const GenericDefinition& g, const TypePtr& pattern, const TypePtr& actual,
                    std::map<std::string, TypePtr>& bound, const Position& at);
         void callGeneric(Call& node, GenericDefinition& g);
+        bool inferTypeArguments(Call& node, GenericDefinition& g, std::vector<TypePtr>& types);
+        static void makeMethod(FunctionDefinition& method, const std::string& className, const std::string& name);
         void analyzeGenericEnumValue(MemberAccess& node, GenericDefinition& g);
         static std::string parameterList(const GenericDefinition& g);
         void analyzeExtract(MemberAccess& node, const EnumInfo& info);
@@ -162,6 +181,55 @@ namespace Fractal {
         const Expression* m_ownedTarget{ nullptr };
         void checkNotTemporary(const Expression* made, const TypePtr& type, const Position& at);
 
+        // -- AnalyzerFeatures.cpp --
+
+        // The value of the global constant `name`, which may not have been
+        // checked yet (array sizes and enum values come first).
+        bool constantNamed(const std::string& name, int64_t& out);
+        bool declareConstant(const std::string& name, const Position& at);
+        bool foldNamed(Expression* e, int64_t& out);
+        // A constant's value as a literal.
+        static ExpressionPtr constantLiteral(const TypePtr& type, int64_t value, const Position& at);
+
+        // Named arguments and defaults: puts `arguments` in the order of
+        // `parameters` (after the first `skip`), adding the defaults.
+        bool arrangeArguments(ArgumentList& arguments, const ParameterList& parameters, size_t skip,
+                              const std::string& callee, const Position& at);
+        // Analyzes a default or a contract, which sees only global names.
+        void analyzeGlobally(ExpressionPtr& e, const TypePtr& expected);
+        void checkDefaults(FunctionDefinition& node);
+        void addContracts(FunctionDefinition& node);
+        // Reports a contract a call's constant arguments break.
+        bool checkContracts(Call& call, const FunctionDefinition& callee, size_t hidden, const std::string& name);
+
+        // A call of a function value.
+        void callValue(Call& node, const std::string& name);
+        // `name::<T>`, or `name` where a function type is expected.
+        bool genericFunctionValue(Identifier& node, GenericDefinition& g);
+        // The parts of `pattern` whose type parameters are bound filled in;
+        // null if a parameter is missing (outside a function's result).
+        TypePtr substitute(const GenericDefinition& g, const TypePtr& pattern,
+                           const std::map<std::string, TypePtr>& bound) const;
+        // A function passed to C is the bare address of its code.
+        bool passCodeAddress(ExpressionPtr& argument);
+        bool captureLocal(const std::string& name);
+        // Marks `$"..."` arguments of functions that only read them.
+        void freeTemporaries(Call& call, const std::string& symbol);
+
+        // Class operators: replaces the node being visited with a method call.
+        bool hasOperator(const TypePtr& type, const std::string& name) const;
+        void callOperator(const Expression* self, ExpressionPtr object, const std::string& name, const Token& at,
+                          std::vector<ExpressionPtr> arguments);
+        StatementPtr hiddenVariable(const std::string& prefix, ExpressionPtr value, ExpressionPtr& use);
+        StatementPtr increment(const VariableDefinition& variable);
+        void loopOverRange(ForStatement& node);
+        // `Variant(name)` in a match arm, or null.
+        static Call* variantCall(ExpressionPtr& value);
+        bool bindVariant(MatchStatement& node, MatchArm& arm, ExpressionPtr& value, Call& call, const EnumInfo& info);
+        // Adds a variable whose type is known to the current scope.
+        void declareLocal(VariableDefinition& node);
+        void loopOverElements(ForStatement& node);
+
         void pushScope();
         void popScope();
         SymbolTable& topScope();
@@ -178,6 +246,30 @@ namespace Fractal {
 
     private:
         ProgramFile* m_program{ nullptr };
+        // Global constants by name, and the ones being evaluated (a constant
+        // can't be made from itself).
+        std::unordered_map<std::string, VariableDefinition*> m_constants{};
+        std::set<std::string> m_constantsInProgress{};
+        std::set<const VariableDefinition*> m_checkedConstants{};
+        // Functions by symbol, for argument names, defaults and contracts.
+        std::unordered_map<std::string, FunctionDefinition*> m_signatures{};
+        // The lambda being analyzed: the scopes around it, and what it uses
+        // from them.
+        struct LambdaContext {
+            LambdaContext* outer{ nullptr };
+            std::vector<SymbolTable> scopes;
+            std::vector<Capture> captures;
+        };
+        LambdaContext* m_lambda{ nullptr };
+        uint32_t m_lambdaIndex{ 0 };
+        FunctionDefinition* m_functionNode{ nullptr };
+        // The current function's return type comes from its first `return`.
+        bool m_inferReturn{ false };
+        bool m_inDefer{ false };
+        // The statement being analyzed is directly inside a block.
+        bool m_deferAllowed{ false };
+        // Analyzing `&name`: keep the name of a constant.
+        bool m_keepName{ false };
         SymbolTable m_globalTable{};
         std::shared_ptr<const FunctionType> m_currentFunction{ nullptr };
         // "Function 'f'", or "The code of 'util.frc'" for a file's top-level code.
@@ -199,6 +291,7 @@ namespace Fractal {
         };
         std::unordered_map<std::string, GenericDefinition*> m_genericTypes{};
         std::unordered_map<std::string, GenericDefinition*> m_genericFunctions{};
+        std::unordered_map<std::string, GenericDefinition*> m_genericMethods{}; // "Class.method"
         std::vector<DefinitionPtr> m_instances{};
         std::unordered_map<std::string, Definition*> m_instanceCache{};
         std::map<std::string, InstanceOrigin> m_instanceOrigins{};

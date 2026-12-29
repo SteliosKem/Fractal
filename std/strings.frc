@@ -271,6 +271,19 @@ class StrList {
         items[index] = value;
     }
 
+    // `list[i]` and `list[i] = value`.
+    public operator [](index: i64): str {
+        return get(index);
+    }
+
+    public operator []=(index: i64, value: str) {
+        set(index, value);
+    }
+
+    public each(f: fn(str)) {
+        for i in 0..size() => f(get(i));
+    }
+
     public size(): i64 {
         return count;
     }

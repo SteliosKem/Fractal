@@ -54,6 +54,7 @@ std::vector<Expression*> children(Expression* e) {
     if (auto* n = dynamic_cast<MemberAccess*>(e)) return {n->left.get()};
     if (auto* n = dynamic_cast<Call*>(e)) {
         std::vector<Expression*> args;
+        if (n->callee) args.push_back(n->callee.get());
         for (auto& arg : n->argumentList) args.push_back(arg->expression.get());
         return args;
     }
@@ -62,6 +63,13 @@ std::vector<Expression*> children(Expression* e) {
         return {};
     }
     if (auto* n = dynamic_cast<EnumExtract*>(e)) return {n->object.get()};
+    if (auto* n = dynamic_cast<TryExpression*>(e)) return {n->expr.get()};
+    if (auto* n = dynamic_cast<SliceExpression*>(e)) return {n->base.get(), n->from.get(), n->to.get()};
+    if (auto* n = dynamic_cast<InterpolatedString*>(e)) {
+        std::vector<Expression*> values;
+        for (auto& part : n->parts) values.push_back(part.value.get());
+        return values;
+    }
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
         std::vector<Expression*> values;
         for (auto& field : n->fields) values.push_back(field.value.get());
@@ -82,6 +90,8 @@ void forEachExpression(Expression* e, const std::function<void(Expression*)>& f)
     for (Expression* child : children(e)) forEachExpression(child, f);
 }
 
+} // namespace
+
 // Every expression in `s` and its nested statements; `def` sees definitions.
 void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
                         const std::function<void(VariableDefinition&)>& def) {
@@ -94,10 +104,20 @@ void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
         forEachInStatement(n->elseBody.get(), f, def);
     } else if (auto* n = dynamic_cast<MatchStatement*>(s)) {
         forEachExpression(n->subject.get(), f);
-        for (auto& arm : n->arms) forEachInStatement(arm.body.get(), f, def);
+        for (auto& arm : n->arms) {
+            forEachInStatement(arm.binding.get(), f, def);
+            forEachInStatement(arm.body.get(), f, def);
+        }
     } else if (auto* n = dynamic_cast<WhileStatement*>(s)) {
         forEachExpression(n->condition.get(), f);
         forEachInStatement(n->loopBody.get(), f, def);
+        forEachInStatement(n->step.get(), f, def);
+    } else if (auto* n = dynamic_cast<ForStatement*>(s)) {
+        forEachInStatement(n->lowered.get(), f, def);
+    } else if (auto* n = dynamic_cast<DeferStatement*>(s)) {
+        forEachInStatement(n->body.get(), f, def);
+    } else if (auto* n = dynamic_cast<ContractStatement*>(s)) {
+        forEachExpression(n->condition.get(), f);
     } else if (auto* n = dynamic_cast<LoopStatement*>(s)) {
         forEachInStatement(n->loopBody.get(), f, def);
     } else if (auto* n = dynamic_cast<ExpressionStatement*>(s)) {
@@ -109,6 +129,8 @@ void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
         forEachExpression(n->initializer.get(), f);
     }
 }
+
+namespace {
 
 // Names of variables assigned (or defined) anywhere in an expression/statement.
 std::set<std::string> assignedIn(Expression* e) {
@@ -168,8 +190,8 @@ struct VariableInfo {
 
 class Eliminator {
 public:
-    Eliminator(FunctionDefinition& function, const std::set<std::string>& globals)
-        : m_function{ function }, m_globals{ globals } {}
+    Eliminator(FunctionDefinition& function, const std::set<std::string>& globals, bool trustContracts)
+        : m_function{ function }, m_globals{ globals }, m_trustContracts{ trustContracts } {}
 
     void run() {
         collectVariables();
@@ -406,7 +428,9 @@ private:
             // More than one assignment to v in one expression: give up.
             bool repeated = ++count[name] > 1;
             if (step == Step::Increment) {
-                bool ok = false;
+                // A `for` loop's step only runs while the variable is below
+                // its end, so it can't wrap.
+                bool ok = m_inLoopStep;
                 for (const Fact& f : facts)
                     if (f.index == name && f.kind == Fact::Upper && f.numeric() >= 0
                         && f.numeric() - 1 + amount <= (int64_t)INT32_MAX)
@@ -452,6 +476,9 @@ private:
         if (!s) return;
         if (auto* n = dynamic_cast<CompoundStatement*>(s)) {
             for (auto& child : n->statements) block(child.get(), facts);
+            // What a `defer` changes, it changes here.
+            for (auto& child : n->statements)
+                if (auto* deferred = dynamic_cast<DeferStatement*>(child.get())) kill(facts, assignedIn(deferred->body.get()));
         } else if (auto* n = dynamic_cast<IfStatement*>(s)) {
             step(n->condition.get(), facts);
             auto thenFacts = guarded(n->condition.get(), facts);
@@ -475,9 +502,24 @@ private:
             // earlier iterations: facts about what the loop assigns are stale.
             kill(facts, assignedIn(n->condition.get()));
             kill(facts, assignedIn(n->loopBody.get()));
+            kill(facts, assignedIn(n->step.get()));
             step(n->condition.get(), facts);
             auto bodyFacts = guarded(n->condition.get(), facts);
             block(n->loopBody.get(), bodyFacts);
+            if (n->step) {
+                std::vector<Fact> none;
+                m_inLoopStep = true;
+                block(n->step.get(), none);
+                m_inLoopStep = false;
+            }
+        } else if (auto* n = dynamic_cast<ForStatement*>(s)) {
+            block(n->lowered.get(), facts);
+        } else if (auto* n = dynamic_cast<DeferStatement*>(s)) {
+            std::vector<Fact> none; // it runs later
+            block(n->body.get(), none);
+        } else if (auto* n = dynamic_cast<ContractStatement*>(s)) {
+            step(n->condition.get(), facts);
+            if (m_trustContracts) facts = guarded(n->condition.get(), facts);
         } else if (auto* n = dynamic_cast<LoopStatement*>(s)) {
             kill(facts, assignedIn(n->loopBody.get()));
             auto bodyFacts = facts;
@@ -495,14 +537,17 @@ private:
     FunctionDefinition& m_function;
     const std::set<std::string>& m_globals;
     std::map<std::string, VariableInfo> m_variables;
+    bool m_trustContracts;
     bool m_marking{ false };
+    bool m_inLoopStep{ false };
 };
 
 } // namespace
 
-void eliminateBoundsChecks(FunctionDefinition& function, const std::set<std::string>& globalNames) {
+void eliminateBoundsChecks(FunctionDefinition& function, const std::set<std::string>& globalNames,
+                           bool trustContracts) {
     if (!function.functionBody) return;
-    Eliminator(function, globalNames).run();
+    Eliminator(function, globalNames, trustContracts).run();
 }
 
 } // namespace Fractal

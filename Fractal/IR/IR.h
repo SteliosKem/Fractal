@@ -34,6 +34,8 @@ struct GlobalVariable {
     std::vector<int64_t> values;
     int64_t zeroBytes{ 0 };
     std::string type{};   // its source type, for debuggers (-g)
+    // A function value that captures nothing: holds this function's address.
+    std::string function{};
 };
 
 namespace IR {
@@ -115,7 +117,8 @@ enum class Op {
     JumpIfZero,    // if a == 0 goto label
     JumpIfNotZero, // if a != 0 goto label
     Label,         // label:
-    Call,          // dst = label(args...) (dst may be None)
+    Call,          // dst = label(args...) (dst may be None); no label: calls
+                   // the code at address a
     Return,        // return a             (a may be None)
     AddressOf,     // dst = &a             (a: Temp, Global or StackObject)
     StringAddress, // dst = &label         (string literal in the data section)
@@ -161,6 +164,7 @@ template <typename Instr, typename Visit>
 void forEachRead(Instr& in, Visit visit) {
     if (in.op == Op::Call) {
         for (auto& arg : in.args) visit(arg);
+        visit(in.a); // the code's address, in a call of a function value
         return;
     }
     if (in.op == Op::AddressOf) return;

@@ -1034,6 +1034,8 @@ namespace Fractal {
             loads.push_back({operand(in.args[registerArgs[r]]), registers[r], in.args[registerArgs[r]].size});
         for (const auto& [index, number] : xmmArgs)
             loads.push_back({operand(in.args[index]), (Register)((int)Register::XMM0 + number), in.args[index].size});
+        // A function value: its code's address goes in rax.
+        if (in.label.empty()) loads.push_back({operand(in.a), Register::AX, Size::QWord});
         emitParallelMoves(std::move(loads));
 
         // Windows: 32 bytes of shadow space directly above the return address.

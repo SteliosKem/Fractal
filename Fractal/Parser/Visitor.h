@@ -44,6 +44,10 @@ class CastExpression;
 class DereferenceExpression;
 class AddressOfExpression;
 class IndexExpression;
+class SliceExpression;
+class LambdaExpression;
+class TryExpression;
+class InterpolatedString;
 
 // Statements
 class NullStatement;
@@ -56,6 +60,9 @@ class BreakStatement;
 class ContinueStatement;
 class ExpressionStatement;
 class ReturnStatement;
+class ForStatement;
+class DeferStatement;
+class ContractStatement;
 
 // Definitions (also valid as statements when they appear in a local scope)
 class FunctionDefinition;
@@ -64,6 +71,7 @@ class ClassDefinition;
 class EnumDefinition;
 class GenericDefinition;
 class DecoratedDefinition;
+class ExampleDefinition;
 
 class ExpressionVisitor {
 public:
@@ -89,6 +97,10 @@ public:
     virtual void visit(DereferenceExpression &) = 0;
     virtual void visit(AddressOfExpression &) = 0;
     virtual void visit(IndexExpression &) = 0;
+    virtual void visit(SliceExpression &) = 0;
+    virtual void visit(LambdaExpression &) = 0;
+    virtual void visit(TryExpression &) = 0;
+    virtual void visit(InterpolatedString &) = 0;
 };
 
 class StatementVisitor {
@@ -106,6 +118,9 @@ public:
     virtual void visit(ContinueStatement &) = 0;
     virtual void visit(ExpressionStatement &) = 0;
     virtual void visit(ReturnStatement &) = 0;
+    virtual void visit(ForStatement &) = 0;
+    virtual void visit(DeferStatement &) = 0;
+    virtual void visit(ContractStatement &) = 0;
 
     // Definitions (also reachable as local statements)
     virtual void visit(FunctionDefinition &) = 0;
@@ -114,6 +129,7 @@ public:
     virtual void visit(EnumDefinition &) = 0;
     virtual void visit(GenericDefinition &) = 0;
     virtual void visit(DecoratedDefinition &) = 0;
+    virtual void visit(ExampleDefinition &) = 0;
 };
 
 } // namespace Fractal

@@ -31,6 +31,7 @@
 
 #include "Parser/Nodes.h"
 
+#include <functional>
 #include <set>
 #include <string>
 
@@ -39,6 +40,12 @@ namespace Fractal {
 // Marks provably in-bounds array accesses in `function` (see above).
 // `globalNames` are the program's global variables visible to it.
 void eliminateBoundsChecks(FunctionDefinition& function,
-                           const std::set<std::string>& globalNames);
+                           const std::set<std::string>& globalNames,
+                           bool trustContracts = true);
+
+// Calls `f` for every expression in `s` (and inside those), and `def` for
+// every variable defined in it.
+void forEachInStatement(Statement* s, const std::function<void(Expression*)>& f,
+                        const std::function<void(VariableDefinition&)>& def);
 
 } // namespace Fractal

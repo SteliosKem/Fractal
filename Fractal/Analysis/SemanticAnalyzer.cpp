@@ -9,6 +9,8 @@
 #include <map>
 #include <set>
 #include "SemanticAnalyzer.h"
+#include "AnalyzerHelpers.h"
+#include "Parser/Clone.h"
 #include "Parser/Parser.h"
 #include "Parser/Nodes.h"
 
@@ -26,6 +28,13 @@ static bool isLvalue(Expression* e) {
         || dynamic_cast<IndexExpression*>(e);
 }
 
+// What members can be read of, besides l-values: temporaries.
+static bool hasMembers(Expression* e) {
+    return isLvalue(e) || dynamic_cast<ObjectLiteral*>(e) || dynamic_cast<SliceExpression*>(e)
+        || dynamic_cast<TryExpression*>(e) || dynamic_cast<EnumExtract*>(e)
+        || dynamic_cast<BinaryOperation*>(e) || dynamic_cast<UnaryOperation*>(e); // a class's operator
+}
+
 static bool isAddressable(Expression* e) {
     return dynamic_cast<Identifier*>(e) || dynamic_cast<MemberAccess*>(e)
         || dynamic_cast<IndexExpression*>(e);
@@ -37,11 +46,12 @@ static bool isAddressable(Expression* e) {
 static bool isSideEffecting(Expression* e) {
     return dynamic_cast<Call*>(e)
         || dynamic_cast<MemberAccess*>(e)
+        || dynamic_cast<TryExpression*>(e)
         || dynamic_cast<Assignment*>(e);
 }
 
 // Best-effort source position of an expression, for error messages.
-static Position exprPosition(Expression* e) {
+Position exprPosition(Expression* e) {
     if (!e) return {};
     if (auto* n = dynamic_cast<Identifier*>(e)) return n->idToken.position;
     if (auto* n = dynamic_cast<IntegerLiteral*>(e)) return n->position;
@@ -62,6 +72,10 @@ static Position exprPosition(Expression* e) {
     if (auto* n = dynamic_cast<IndexExpression*>(e)) return n->bracketToken.position;
     if (auto* n = dynamic_cast<DereferenceExpression*>(e)) return n->position;
     if (auto* n = dynamic_cast<AddressOfExpression*>(e)) return n->position;
+    if (auto* n = dynamic_cast<SliceExpression*>(e)) return n->bracketToken.position;
+    if (auto* n = dynamic_cast<LambdaExpression*>(e)) return n->token.position;
+    if (auto* n = dynamic_cast<TryExpression*>(e)) return n->token.position;
+    if (auto* n = dynamic_cast<InterpolatedString*>(e)) return n->position;
     if (auto* n = dynamic_cast<CastExpression*>(e))
         return n->isExplicit ? n->position : exprPosition(n->expr.get());
     return {};
@@ -70,8 +84,6 @@ static Position exprPosition(Expression* e) {
 // Folds the constant expressions allowed as global initializers: integer
 // and bool literals, `&null`, unary and binary operators on constants (no
 // division by zero), and analyzer-inserted casts.
-static bool evalConstant(Expression* e, int64_t& out);
-
 // Folds a constant float expression (literals, integers converted to
 // floats, unary minus, + - * /).
 static bool evalFloat(Expression* e, double& out) {
@@ -118,7 +130,7 @@ static int64_t floatBits(double value, const TypePtr& type) {
     return std::bit_cast<int64_t>(value);
 }
 
-static bool evalConstant(Expression* e, int64_t& out) {
+bool evalConstant(Expression* e, int64_t& out) {
     // A float constant is folded as a number, then kept as its bits.
     if (e && e->expressionType && isFloatType(e->expressionType)) {
         double value = 0;
@@ -292,7 +304,7 @@ static bool containsBreak(Statement* s) {
 }
 
 // True if every control-flow path through `s` ends in a `return`.
-static bool alwaysReturns(Statement* s) {
+bool alwaysReturns(Statement* s) {
     if (!s) return false;
     if (dynamic_cast<ReturnStatement*>(s)) return true;
     if (auto* c = dynamic_cast<CompoundStatement*>(s)) {
@@ -341,6 +353,7 @@ const SymbolEntry* SemanticAnalyzer::lookup(const std::string& name) {
         auto it = m_localStack[i].find(name);
         if (it != m_localStack[i].end()) return &it->second;
     }
+    if (captureLocal(name)) return &m_localStack[0][name];
     auto it = m_globalTable.find(name);
     return it != m_globalTable.end() ? &it->second : nullptr;
 }
@@ -411,9 +424,40 @@ bool SemanticAnalyzer::validateType(TypePtr& type, const Position& pos) {
                                          pos});
             return false;
         }
+        size_t size = array->size;
+        if (!array->sizeName.empty()) { // [T, LIMIT]
+            int64_t value = 0;
+            const SymbolEntry* local = lookup(array->sizeName);
+            bool known = local && local->constant && (bool)isNumType(local->type);
+            if (known) value = *local->constant;
+            else known = constantNamed(array->sizeName, value);
+            if (!known || value <= 0) {
+                m_errorHandler->reportError({known ? "The array size '" + array->sizeName + "' is " + std::to_string(value)
+                                                         + "; it must be positive"
+                                                   : "The array size '" + array->sizeName
+                                                         + "' is not the name of an integer constant",
+                                             pos});
+                return false;
+            }
+            size = (size_t)value;
+        }
         TypePtr resolved = element;
         if (!validateType(resolved, pos)) return false;
-        if (resolved != element) type = std::make_shared<ArrayType>(resolved, array->size);
+        if (resolved != element || size != array->size) type = std::make_shared<ArrayType>(resolved, size);
+        return true;
+    }
+    case TypeInfo::Function: {
+        auto function = std::static_pointer_cast<const FunctionType>(type);
+        TypePtr returnType = function->returnType;
+        std::vector<TypePtr> parameters = function->parameterTypes;
+        if (!validateType(returnType, pos)) return false;
+        for (TypePtr& parameter : parameters)
+            if (!validateType(parameter, pos)) return false;
+        if (isArrayType(returnType)) {
+            m_errorHandler->reportError({"Functions cannot return arrays; return a pointer instead", pos});
+            return false;
+        }
+        type = std::make_shared<FunctionType>(returnType, parameters, function->variadic);
         return true;
     }
     default:
@@ -503,6 +547,8 @@ static std::string signatureOf(const std::string& name, const ParameterList& par
         if (!first) out += ", ";
         first = false;
         out += p->nameToken.value + ": " + (p->type ? p->type->typeName() : "?");
+        if (p->defaultValue) out += " = " + p->defaultText;
+        if (p->contract) out += " where " + p->contractText;
     }
     out += ")";
     if (returnType && !isFundamental(returnType, BasicType::Null)) out += ": " + returnType->typeName();
@@ -553,22 +599,25 @@ void SemanticAnalyzer::declareTypes(Definition* d) {
         // function can have) with a hidden first parameter `this: (Class)`.
         for (auto& [definition, access] : c->definitions) {
             auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
-            if (!method || !method->methodOf.empty()) continue;
-            method->methodOf = c->className;
-            method->methodName = method->nameToken.value;
-            method->nameToken.value = c->className + "." + method->methodName;
-            Token thisToken = method->nameToken;
-            thisToken.value = "this";
-            method->parameterList.insert(
-                method->parameterList.begin(),
-                std::make_unique<Parameter>(
-                    thisToken,
-                    std::make_shared<PointerType>(std::make_shared<UserDefinedType>(c->className)),
-                    nullptr));
+            if (auto* generic = dynamic_cast<GenericDefinition*>(definition.get())) generic->owner = c->className;
+            if (method && method->methodOf.empty()) makeMethod(*method, c->className, method->nameToken.value);
         }
     } else if (auto* dec = dynamic_cast<DecoratedDefinition*>(d)) {
         declareTypes(dec->definition.get());
     }
+}
+
+void SemanticAnalyzer::makeMethod(FunctionDefinition& method, const std::string& className, const std::string& name) {
+    method.methodOf = className;
+    method.methodName = name;
+    method.nameToken.value = className + "." + name;
+    Token thisToken = method.nameToken;
+    thisToken.value = "this";
+    method.parameterList.insert(
+        method.parameterList.begin(),
+        std::make_unique<Parameter>(thisToken,
+                                    std::make_shared<PointerType>(std::make_shared<UserDefinedType>(className)),
+                                    nullptr));
 }
 
 static ClassDefinition* asClass(Definition* d) {
@@ -590,26 +639,33 @@ void SemanticAnalyzer::computeLayout(ClassDefinition& cls) {
     int64_t alignment = 1;
     std::vector<std::pair<std::string, Position>> seen;
     for (auto& [definition, access] : cls.definitions) {
-        if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get())) {
-            const std::string& name = method->methodName;
+        auto* generic = dynamic_cast<GenericDefinition*>(definition.get());
+        auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
+        if (method || generic) {
+            const std::string name = method ? method->methodName : generic->nameToken.value;
+            const Position at = method ? method->nameToken.position : generic->nameToken.position;
             auto first = std::find_if(seen.begin(), seen.end(),
                                       [&](const auto& s) { return s.first == name; });
             if (first != seen.end()) {
                 m_errorHandler->reportError(
                     {"'" + name + "' is already defined in class '" + cls.className + "'",
-                     method->nameToken.position,
-                     {{"'" + name + "' was first defined here", first->second}}});
+                     at, {{"'" + name + "' was first defined here", first->second}}});
                 m_ok = false;
                 continue;
             }
-            seen.emplace_back(name, method->nameToken.position);
+            seen.emplace_back(name, at);
+            if (generic) { // its instances are added as calls need them
+                layout.genericMethods.push_back({name, "", access == ClassDecoration::Private});
+                m_genericMethods[cls.className + "." + name] = generic;
+            } else {
             layout.methods.push_back(
                 {name, method->nameToken.value, access == ClassDecoration::Private});
+            }
             SymbolDefinition symbol{"method", name};
             symbol.container = cls.className;
             symbol.isPrivate = access == ClassDecoration::Private;
-            symbol.position = method->nameToken.position;
-            record("g:" + method->nameToken.value, symbol);
+            symbol.position = at;
+            record("g:" + cls.className + "." + name, symbol);
             continue;
         }
         auto* field = dynamic_cast<VariableDefinition*>(definition.get());
@@ -831,7 +887,15 @@ void SemanticAnalyzer::declareFunctions(Definition* d) {
                                         f->parameterList, f->returnType);
         entry.symbolId = id;
     }
+    if (m_declaringExternal)
+        for (const auto& param : f->parameterList)
+            if (param->contract) {
+                m_errorHandler->reportError({"A C function's parameters can't have 'where': nothing would check it",
+                                             param->contractPosition});
+                m_ok = false;
+            }
     m_globalTable[f->nameToken.value] = entry;
+    m_signatures[f->nameToken.value] = f;
     if (m_declaringExternal) m_externalFunctions.insert(f->nameToken.value);
 }
 
@@ -843,7 +907,8 @@ int32_t SemanticAnalyzer::findNameLocal(const Token& nameToken) {
     for (int32_t i = (int32_t)m_localStack.size() - 1; i >= 0; i--) {
         if (m_localStack[i].find(nameToken.value) != m_localStack[i].end()) return i;
     }
-    return -1;
+    // In a lambda: a variable of the function around it.
+    return captureLocal(nameToken.value) ? 0 : -1;
 }
 
 std::string SemanticAnalyzer::createUnique(const std::string& name) {
@@ -865,11 +930,24 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
     m_enums.clear();
     m_genericTypes.clear();
     m_genericFunctions.clear();
+    m_genericMethods.clear();
     m_instances.clear();
     m_instanceCache.clear();
     m_instanceOrigins.clear();
     m_pendingBodies.clear();
     m_lazyMethods.clear();
+    m_constants.clear();
+    m_constantsInProgress.clear();
+    m_checkedConstants.clear();
+    m_deferAllowed = false;
+    m_signatures.clear();
+    m_lambda = nullptr;
+    m_lambdaIndex = 0;
+    m_functionNode = nullptr;
+    m_inferReturn = m_inDefer = m_keepName = false;
+    for (auto& definition : program->definitions)
+        if (auto* v = dynamic_cast<VariableDefinition*>(definition.get()); v && v->isConst)
+            m_constants.emplace(v->nameToken.value, v);
     m_instantiationDepth = 0;
     m_localStack.clear();
     m_loopStack.clear();
@@ -962,11 +1040,12 @@ bool SemanticAnalyzer::analyze(ProgramFile* program) {
 // -- Dispatch helpers --------------------------------------------------------
 
 void SemanticAnalyzer::analyze(ExpressionPtr& e) {
-    if (!m_ok || !e) return;
+    if (!m_ok || !e || e->analyzed) return;
     e->accept(*this);
     // A visit may replace its node (a method call `p.f()` becomes the call
     // `Class.f(&p)`); it does so as its last step, so it is picked up here.
     if (m_replacement) e = std::move(m_replacement);
+    if (m_ok) e->analyzed = true;
 }
 
 void SemanticAnalyzer::analyze(StatementPtr& s) {
@@ -1107,6 +1186,33 @@ void SemanticAnalyzer::visit(BinaryOperation& node) {
         return;
     }
 
+    // A class's own operators.
+    if (isStructType(l)) {
+        const std::string name = "operator" + node.operatorToken.value;
+        std::vector<ExpressionPtr> arguments;
+        if (hasOperator(l, name)) {
+            arguments.push_back(std::move(node.right));
+            callOperator(&node, std::move(node.left), name, node.operatorToken, std::move(arguments));
+            return;
+        }
+        // `a != b` is `!(a == b)` for a class that only defines ==.
+        if (op == BANG_EQUAL && hasOperator(l, "operator==")) {
+            Token equal{EQUAL_EQUAL, "==", node.operatorToken.position}, bang{BANG, "!", node.operatorToken.position};
+            ExpressionPtr test = std::make_unique<UnaryOperation>(
+                bang, std::make_unique<BinaryOperation>(std::move(node.left), equal, std::move(node.right)));
+            analyze(test);
+            if (m_ok) m_replacement = std::move(test);
+            return;
+        }
+    }
+    // Function values only compare with each other and &null.
+    if ((isFunctionType(l) || isFunctionType(r)) && (op == EQUAL_EQUAL || op == BANG_EQUAL)
+        && (sameType(l, r) || tryCast(isFunctionType(l) ? &node.right : &node.left, isFunctionType(l) ? l : r))) {
+        static const TypePtr address = std::make_shared<PointerType>(fundamental(BasicType::Null));
+        cast(&node.left, address);
+        cast(&node.right, address);
+    }
+
     // Enums: values of the same enum compare; nothing else applies to them.
     if (isEnumType(l) || isEnumType(r)) {
         if (!isComparison(op) || !sameType(l, r)) return fail();
@@ -1232,6 +1338,13 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
     analyze(node.expression);
     if (!m_ok) return;
 
+    if (isStructType(node.expression->expressionType)) {
+        const std::string name = "operator" + node.operatorToken.value + (node.operatorToken.type == MINUS ? "()" : "");
+        if (hasOperator(node.expression->expressionType, name)) {
+            callOperator(&node, std::move(node.expression), name, node.operatorToken, {});
+            return;
+        }
+    }
     if (node.operatorToken.type != BANG && isBoolType(node.expression->expressionType))
         cast(&node.expression, fundamental(BasicType::I32)); // `-b`, `~b`: as an integer
     if (node.operatorToken.type != BANG) promoteSmall(&node.expression);
@@ -1261,7 +1374,7 @@ void SemanticAnalyzer::visit(UnaryOperation& node) {
 // class's members, then globals).
 bool SemanticAnalyzer::isImplicitMember(const Token& name) {
     return m_currentClass && findNameLocal(name) < 0
-        && (m_currentClass->find(name.value) || m_currentClass->findMethod(name.value));
+        && (m_currentClass->find(name.value) || m_currentClass->hasMethod(name.value));
 }
 
 // Replaces the node being visited with `this-><member>` (see analyze()).
@@ -1281,6 +1394,10 @@ void SemanticAnalyzer::visit(Identifier& node) {
         node.expressionType = entry.type;
         referTo(node.idToken.position, entry.symbolId);
         typeAt(node.idToken.position, entry.type);
+        if (entry.constant && !m_keepName) {
+            m_replacement = constantLiteral(entry.type, *entry.constant, node.idToken.position);
+            return;
+        }
         node.idToken.value = entry.name;
         return;
     }
@@ -1289,6 +1406,11 @@ void SemanticAnalyzer::visit(Identifier& node) {
         return;
     }
 
+    if (auto g = m_genericFunctions.find(node.idToken.value); g != m_genericFunctions.end()) {
+        if (!genericFunctionValue(node, *g->second)) { m_ok = false; return; }
+    }
+    // A constant defined further down.
+    if (!findNameGlobal(node.idToken) && declareConstant(node.idToken.value, node.idToken.position) && !m_ok) return;
     if (!findNameGlobal(node.idToken)) {
         std::string message = "Undefined name '" + node.idToken.value + "'";
         if (node.idToken.value == "this")
@@ -1300,7 +1422,33 @@ void SemanticAnalyzer::visit(Identifier& node) {
     const SymbolEntry& entry = m_globalTable[node.idToken.value];
     node.expressionType = entry.type;
     referTo(node.idToken.position, entry.symbolId);
-    if (entry.type && entry.type->typeInfo() != TypeInfo::Function) typeAt(node.idToken.position, entry.type);
+    if (entry.constant && !m_keepName) {
+        typeAt(node.idToken.position, entry.type);
+        m_replacement = constantLiteral(entry.type, *entry.constant, node.idToken.position);
+        return;
+    }
+    if (isFunctionType(entry.type) && !entry.isVariable) {
+        node.isFunction = true;
+        if (std::static_pointer_cast<const FunctionType>(entry.type)->variadic) {
+            m_errorHandler->reportError({"'" + node.idToken.value + "' takes any number of arguments, so it can only be called",
+                                         node.idToken.position});
+            m_ok = false;
+            return;
+        }
+        if (m_externalFunctions.count(node.idToken.value)) {
+            auto type = std::static_pointer_cast<const FunctionType>(entry.type);
+            bool plain = !isAggregateType(type->returnType) && !isFloatType(type->returnType);
+            for (const auto& p : type->parameterTypes) plain &= !isAggregateType(p) && !isFloatType(p);
+            if (!plain) {
+                m_errorHandler->reportError({"The C function '" + node.idToken.value + "' takes or returns floats or objects, so it "
+                                                 "can't be used as a value; wrap it in a function of your own",
+                                             node.idToken.position});
+                m_ok = false;
+            }
+        }
+        return;
+    }
+    typeAt(node.idToken.position, entry.type);
 }
 
 // `hidden` leading arguments (a method's `this`) were added by the compiler:
@@ -1309,9 +1457,12 @@ void SemanticAnalyzer::visit(Identifier& node) {
 // A call's argument. An array literal is allowed here (`sum([1, 2, 3])`):
 // its type is inferred now and fitted to the parameter in
 // compareArgsToParams; the caller builds it in a temporary for each call.
-void SemanticAnalyzer::analyzeArgument(ExpressionPtr& argument) {
+void SemanticAnalyzer::analyzeArgument(ExpressionPtr& argument, const TypePtr& expected) {
     if (!dynamic_cast<ArrayList*>(argument.get())) {
+        TypePtr saved = m_expectedType;
+        m_expectedType = expected;
         analyze(argument);
+        m_expectedType = saved;
         return;
     }
     bool saved = m_allowArrayLiteral, savedTarget = m_arrayLiteralHasTarget;
@@ -1383,11 +1534,16 @@ bool SemanticAnalyzer::compareArgsToParams(const std::vector<TypePtr>& paramList
                  argPos});
             return false;
         }
+        if (call.calleeExternal && isFunctionType(paramList[i]) && !passCodeAddress(argList[i]->expression)) return false;
     }
     return true;
 }
 
 void SemanticAnalyzer::visit(Call& node) {
+    if (node.callee) {
+        callValue(node, node.funcToken.value);
+        return;
+    }
     // `P(args)`: a new object of class P (its init() runs). For a generic
     // class, `Box::<i64>(4)`, `Box(4)` where a `Box<i64>` is expected, or
     // `Box(4)` with the type taken from init()'s arguments.
@@ -1453,10 +1609,17 @@ void SemanticAnalyzer::visit(Call& node) {
         }
     }
 
+    // A field holding a function: `onClick(x)` inside a method.
+    if (isImplicitMember(node.funcToken) && m_currentClass->find(node.funcToken.value)) {
+        node.callee = std::make_unique<Identifier>(node.funcToken);
+        callValue(node, node.funcToken.value);
+        return;
+    }
     // `f()` inside a method of a class with a method `f`: `this->f()`.
-    if (isImplicitMember(node.funcToken) && m_currentClass->findMethod(node.funcToken.value)) {
-        replaceWithThisMember(std::make_unique<Call>(node.funcToken, std::move(node.argumentList)),
-                              node.funcToken.position);
+    if (isImplicitMember(node.funcToken) && m_currentClass->hasMethod(node.funcToken.value)) {
+        auto call = std::make_unique<Call>(node.funcToken, std::move(node.argumentList));
+        call->typeArgs = std::move(node.typeArgs);
+        replaceWithThisMember(std::move(call), node.funcToken.position);
         return;
     }
 
@@ -1471,10 +1634,9 @@ void SemanticAnalyzer::visit(Call& node) {
             m_ok = false;
             return;
         }
-        funcType = std::static_pointer_cast<const FunctionType>(symbol.type);
-        referTo(node.funcToken.position, symbol.symbolId);
-        node.funcToken.value = symbol.name;
-        node.expressionType = funcType->returnType;
+        node.callee = std::make_unique<Identifier>(node.funcToken);
+        callValue(node, node.funcToken.value);
+        return;
     } else if (!findNameGlobal(node.funcToken)) {
         m_errorHandler->reportError(
             {"Undefined name '" + node.funcToken.value + "'", node.funcToken.position});
@@ -1488,24 +1650,53 @@ void SemanticAnalyzer::visit(Call& node) {
             m_ok = false;
             return;
         }
+        if (symbol.isVariable) {
+            node.callee = std::make_unique<Identifier>(node.funcToken);
+            callValue(node, node.funcToken.value);
+            return;
+        }
         funcType = std::static_pointer_cast<const FunctionType>(symbol.type);
         referTo(node.funcToken.position, symbol.symbolId);
         node.expressionType = funcType->returnType;
     }
     typeAt(node.funcToken.position, node.expressionType);
 
-    for (auto& arg : node.argumentList) {
-        analyzeArgument(arg->expression);
+    FunctionDefinition* signature = m_signatures.count(node.funcToken.value) ? m_signatures[node.funcToken.value] : nullptr;
+    if (signature && !arrangeArguments(node.argumentList, signature->parameterList, 0, node.funcToken.value,
+                                       node.funcToken.position)) {
+        m_ok = false;
+        return;
+    }
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        analyzeArgument(node.argumentList[i]->expression,
+                        i < funcType->parameterTypes.size() ? funcType->parameterTypes[i] : nullptr);
         if (!m_ok) return;
     }
 
     node.calleeType = funcType;
     node.calleeExternal = m_externalFunctions.count(node.funcToken.value) > 0;
     checkNotTemporary(&node, funcType->returnType, node.funcToken.position);
-    if (!compareArgsToParams(funcType->parameterTypes, node)) {
+    if (!compareArgsToParams(funcType->parameterTypes, node)
+        || (signature && !checkContracts(node, *signature, 0, node.funcToken.value))) {
         m_ok = false;
+        return;
     }
+    freeTemporaries(node, node.funcToken.value);
 }
+
+// Evaluating it again gives the same value and does nothing else.
+static bool repeatable(const Expression* e) {
+    if (auto* member = dynamic_cast<const MemberAccess*>(e))
+        return repeatable(member->left.get()) && repeatable(member->right.get());
+    if (auto* op = dynamic_cast<const BinaryOperation*>(e)) return repeatable(op->left.get()) && repeatable(op->right.get());
+    if (auto* op = dynamic_cast<const UnaryOperation*>(e)) return repeatable(op->expression.get());
+    if (auto* cast = dynamic_cast<const CastExpression*>(e)) return repeatable(cast->expr.get());
+    if (auto* pointer = dynamic_cast<const DereferenceExpression*>(e)) return repeatable(pointer->expr.get());
+    return dynamic_cast<const Identifier*>(e) || dynamic_cast<const IntegerLiteral*>(e)
+        || dynamic_cast<const StringLiteral*>(e) || dynamic_cast<const CharacterLiteral*>(e);
+}
+
+static TokenType compoundOperator(TokenType type);
 
 void SemanticAnalyzer::visit(Assignment& node) {
     // Only lvalues are assignable, and a call's result is a temporary.
@@ -1522,12 +1713,52 @@ void SemanticAnalyzer::visit(Assignment& node) {
         const SymbolEntry* symbol = lookup(id->idToken.value);
         if (symbol && symbol->isConst) {
             m_errorHandler->reportError(
-                {"Cannot assign to constant '" + id->idToken.value + "'", id->idToken.position});
+                {symbol->isCaptured
+                     ? "'" + id->idToken.value + "' was copied into this function, so assigning it wouldn't change the "
+                       "original; use a pointer to it"
+                     : "Cannot assign to constant '" + id->idToken.value + "'",
+                 id->idToken.position});
             m_ok = false;
             return;
         }
     }
 
+    // `list[i] = v` for a class with `operator []=`.
+    if (auto* element = dynamic_cast<IndexExpression*>(node.left.get())) {
+        ExpressionPtr again; // for `x[i] += v`; copied before it's analyzed
+        if (node.isCompound() && repeatable(element->expr.get()) && repeatable(element->index.get()))
+            again = std::make_unique<IndexExpression>(cloneExpression(element->expr.get()), element->bracketToken,
+                                                      cloneExpression(element->index.get()));
+        analyze(element->expr);
+        if (!m_ok) return;
+        if (isStructType(element->expr->expressionType)) {
+            const TypePtr type = element->expr->expressionType;
+            if (!hasOperator(type, "operator[]=")) {
+                m_errorHandler->reportError({"Class '" + type->typeName() + "' has no 'operator []=', so its elements can't be assigned",
+                                             element->bracketToken.position});
+                m_ok = false;
+                return;
+            }
+            if (node.isCompound()) { // `x[i] += v` is `x[i] = x[i] + v`
+                if (!again) {
+                    m_errorHandler->reportError({"'" + node.operatorToken.value + "' on a '" + type->typeName()
+                                                     + "' element needs a plain variable and index; put them in variables first",
+                                                 node.operatorToken.position});
+                    m_ok = false;
+                    return;
+                }
+                Token op = node.operatorToken;
+                op.type = compoundOperator(op.type);
+                op.value.pop_back();
+                node.right = std::make_unique<BinaryOperation>(std::move(again), op, std::move(node.right));
+            }
+            std::vector<ExpressionPtr> arguments;
+            arguments.push_back(std::move(element->index));
+            arguments.push_back(std::move(node.right));
+            callOperator(&node, std::move(element->expr), "operator[]=", element->bracketToken, std::move(arguments));
+            return;
+        }
+    }
     analyze(node.left);
     if (!m_ok) return;
     if (dynamic_cast<IntegerLiteral*>(node.left.get())) { // `Color.Red = ...`
@@ -1673,6 +1904,11 @@ Definition* SemanticAnalyzer::inferConstructed(Call& node, GenericDefinition& g)
                 method && (method->methodName.empty() ? method->nameToken.value : method->methodName) == "init")
                 init = method;
     if (!init) return nullptr;
+    if (!arrangeArguments(node.argumentList, init->parameterList, init->methodOf.empty() ? 0 : 1, g.nameToken.value,
+                          node.funcToken.position)) {
+        m_ok = false;
+        return nullptr;
+    }
     for (auto& arg : node.argumentList) {
         analyzeArgument(arg->expression);
         if (!m_ok) return nullptr;
@@ -1736,12 +1972,17 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool ar
         auto funcType = std::static_pointer_cast<const FunctionType>(symbol->second.type);
         std::vector<TypePtr> params(funcType->parameterTypes.begin() + 1, funcType->parameterTypes.end());
         auto call = std::make_unique<Call>(node.funcToken, std::move(node.argumentList));
-        for (auto& arg : call->argumentList) {
-            if (argsAnalyzed) break; // already, to infer the type arguments
-            analyzeArgument(arg->expression);
+        const FunctionDefinition& signature = *m_signatures[init->symbol];
+        if (!argsAnalyzed // already, to infer the type arguments
+            && !arrangeArguments(call->argumentList, signature.parameterList, 1, name, node.funcToken.position)) {
+            m_ok = false;
+            return;
+        }
+        for (size_t i = 0; i < call->argumentList.size() && !argsAnalyzed; i++) {
+            analyzeArgument(call->argumentList[i]->expression, i < params.size() ? params[i] : nullptr);
             if (!m_ok) return;
         }
-        if (!compareArgsToParams(params, *call, 0, name)) {
+        if (!compareArgsToParams(params, *call, 0, name) || !checkContracts(*call, signature, 0, name)) {
             m_ok = false;
             return;
         }
@@ -1761,7 +2002,7 @@ void SemanticAnalyzer::constructObject(Call& node, ClassDefinition& cls, bool ar
 
 void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout& layout) {
     auto* call = static_cast<Call*>(node.right.get());
-    const std::string name = call->funcToken.value;
+    std::string name = call->funcToken.value;
     if ((name == "init" || name == "destroy") && !layout.enumInfo && layout.findMethod(name)) {
         m_errorHandler->reportError({name == "init"
                                          ? "init() runs when an object is made (" + layout.name + "(...)); it isn't called directly"
@@ -1770,7 +2011,32 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
         m_ok = false;
         return;
     }
+    if (auto generic = m_genericMethods.find(layout.name + "." + name); generic != m_genericMethods.end()) {
+        // The instance for these types becomes one of the class's methods.
+        GenericDefinition& g = *generic->second;
+        std::vector<TypePtr> types = call->typeArgs;
+        if (types.empty() && !inferTypeArguments(*call, g, types)) { m_ok = false; return; }
+        Definition* instance = instantiate(g, types, call->funcToken.position);
+        if (!instance) { m_ok = false; return; }
+        const std::string instanceName = static_cast<FunctionDefinition*>(instance)->methodName;
+        if (!layout.findMethod(instanceName)) {
+            bool isPrivate = false;
+            for (const StructMethod& m : layout.genericMethods)
+                if (m.name == name) isPrivate = m.isPrivate;
+            m_userDefinedTypes[layout.name]->layout.methods.push_back({instanceName, instance->getName(), isPrivate});
+        }
+        call->typeArgs.clear();
+        name = instanceName;
+    }
     const StructMethod* method = layout.findMethod(name);
+    // `button.onClick(x)`: a field holding a function.
+    if (const StructField* field = method ? nullptr : layout.find(name); field && isFunctionType(field->type)) {
+        call->callee = std::make_unique<MemberAccess>(std::move(node.left), node.operatorToken,
+                                                      std::make_unique<Identifier>(call->funcToken));
+        callValue(*call, layout.name + "." + name);
+        if (m_ok) m_replacement = std::move(node.right);
+        return;
+    }
     if (!method) {
         std::string message = layout.find(name)
             ? "'" + name + "' is a field of class '" + layout.name + "', not a method"
@@ -1796,8 +2062,14 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     referTo(call->funcToken.position, symbol->second.symbolId);
     typeAt(call->funcToken.position, funcType->returnType);
 
-    for (auto& arg : call->argumentList) {
-        analyzeArgument(arg->expression);
+    const FunctionDefinition& signature = *m_signatures[method->symbol];
+    if (!arrangeArguments(call->argumentList, signature.parameterList, 1, layout.name + "." + name, call->funcToken.position)) {
+        m_ok = false;
+        return;
+    }
+    for (size_t i = 0; i < call->argumentList.size(); i++) {
+        analyzeArgument(call->argumentList[i]->expression,
+                        i + 1 < funcType->parameterTypes.size() ? funcType->parameterTypes[i + 1] : nullptr);
         if (!m_ok) return;
     }
 
@@ -1818,10 +2090,12 @@ void SemanticAnalyzer::analyzeMethodCall(MemberAccess& node, const StructLayout&
     call->calleeType = funcType;
     call->expressionType = funcType->returnType;
     checkNotTemporary(&node, funcType->returnType, call->funcToken.position);
-    if (!compareArgsToParams(funcType->parameterTypes, *call, 1, layout.name + "." + name)) {
+    if (!compareArgsToParams(funcType->parameterTypes, *call, 1, layout.name + "." + name)
+        || !checkContracts(*call, signature, 1, layout.name + "." + name)) {
         m_ok = false;
         return;
     }
+    freeTemporaries(*call, method->symbol);
     m_replacement = std::move(node.right);
 }
 
@@ -1987,7 +2261,7 @@ void SemanticAnalyzer::visit(MemberAccess& node) {
             return;
         }
     }
-    if (!isLvalue(node.left.get()) && !dynamic_cast<ObjectLiteral*>(node.left.get())) {
+    if (!hasMembers(node.left.get())) {
         m_errorHandler->reportError(
             {"Cannot access member of non-lvalues", node.operatorToken.position});
         m_ok = false;
@@ -2130,16 +2404,24 @@ void SemanticAnalyzer::visit(AddressOfExpression& node) {
         const SymbolEntry* symbol = lookup(id->idToken.value);
         if (symbol && symbol->isArrayParameter) {
             m_errorHandler->reportError(
-                {"Cannot take the address of array parameter '" + id->idToken.value
-                     + "'; use &" + id->idToken.value + "[0] for its first element",
+                {std::string("Cannot take the address of ") + (symbol->isVariable ? "slice '" : "array parameter '")
+                     + id->idToken.value + "'; use &" + id->idToken.value + "[0] for its first element",
                  id->idToken.position});
             m_ok = false;
             return;
         }
     }
 
+    m_keepName = dynamic_cast<Identifier*>(node.expr.get()) != nullptr;
     analyze(node.expr);
+    m_keepName = false;
     if (!m_ok) return;
+    if (auto* id = dynamic_cast<Identifier*>(node.expr.get()); id && id->isFunction) {
+        m_errorHandler->reportError({"A function's name is already its value; write '" + id->idToken.value + "' without '&'",
+                                     node.position});
+        m_ok = false;
+        return;
+    }
 
     if (auto* member = dynamic_cast<MemberAccess*>(node.expr.get());
         member && isArrayType(member->left->expressionType)) {
@@ -2163,6 +2445,12 @@ void SemanticAnalyzer::visit(IndexExpression& node) {
     if (!m_ok) return;
 
     const TypePtr base = node.expr->expressionType;
+    if (hasOperator(base, "operator[]")) {
+        std::vector<ExpressionPtr> arguments;
+        arguments.push_back(std::move(node.index));
+        callOperator(&node, std::move(node.expr), "operator[]", node.bracketToken, std::move(arguments));
+        return;
+    }
     TypePtr element;
     if (isArrayType(base)) {
         element = std::static_pointer_cast<const ArrayType>(base)->arrayType;
@@ -2217,6 +2505,7 @@ void SemanticAnalyzer::visit(NullStatement& node) { (void)node; }
 void SemanticAnalyzer::visit(CompoundStatement& node) {
     pushScope();
     for (auto& s : node.statements) {
+        m_deferAllowed = dynamic_cast<DeferStatement*>(s.get()) != nullptr;
         analyze(s);
         if (!m_ok) {
             popScope();
@@ -2227,7 +2516,7 @@ void SemanticAnalyzer::visit(CompoundStatement& node) {
 }
 
 // Conditions must be numbers or pointers; codegen compares them against 0.
-static bool checkCondition(Expression* condition, ErrorHandler* errorHandler) {
+bool checkCondition(Expression* condition, ErrorHandler* errorHandler) {
     if (isScalarType(condition->expressionType)) return true;
     errorHandler->reportError({"Condition must be a bool, a number or a pointer, got '"
                                    + condition->expressionType->typeName() + "'",
@@ -2278,6 +2567,11 @@ void SemanticAnalyzer::visit(MatchStatement& node) {
             Position at = exprPosition(value.get());
             int64_t constant = 0;
             bool named = false; // a variant's name: no further checks needed
+            // `Some(x) =>`: x is what the variant carries.
+            if (auto* call = node.onTag ? variantCall(value) : nullptr) {
+                if (!bindVariant(node, arm, value, *call, *info)) { m_ok = false; return; }
+                at = exprPosition(value.get());
+            }
             if (int64_t variant = info ? variantOf(value.get(), *info) : -1; variant >= 0) {
                 constant = info->values[(size_t)variant].second;
                 named = true;
@@ -2312,7 +2606,10 @@ void SemanticAnalyzer::visit(MatchStatement& node) {
             seen.emplace(constant, at);
             arm.constants.push_back(constant);
         }
-        analyze(arm.body);
+        pushScope();
+        if (auto* bound = static_cast<VariableDefinition*>(arm.binding.get())) declareLocal(*bound);
+        if (m_ok) analyze(arm.body);
+        popScope();
         if (!m_ok) return;
     }
 
@@ -2384,7 +2681,30 @@ void SemanticAnalyzer::visit(ReturnStatement& node) {
         return;
     }
 
-    const bool returnsNothing = isFundamental(m_currentFunction->returnType, BasicType::Null);
+    if (m_inDefer) {
+        m_errorHandler->reportError({"'return' can't be used in a 'defer': the block is already ending", node.token.position});
+        m_ok = false;
+        return;
+    }
+    // A lambda without a return type gets the type of its first `return`.
+    if (m_inferReturn && node.expression) {
+        const Expression* savedOwned = m_ownedTarget;
+        m_ownedTarget = node.expression.get();
+        analyze(node.expression);
+        m_ownedTarget = savedOwned;
+        if (!m_ok) return;
+        const TypePtr type = node.expression->expressionType;
+        if (isArrayType(type)) {
+            m_errorHandler->reportError({"Functions cannot return arrays; return a pointer instead", node.token.position});
+            m_ok = false;
+            return;
+        }
+        m_currentFunction = std::make_shared<FunctionType>(type, m_currentFunction->parameterTypes);
+        m_inferReturn = false;
+        if (isFundamental(type, BasicType::Null)) return; // `=> println(x)`
+    }
+    const bool returnsNothing = isFundamental(m_currentFunction->returnType, BasicType::Null)
+                             || isFundamental(m_currentFunction->returnType, BasicType::None);
 
     // `return;` is only valid where there is nothing to return.
     if (!node.expression) {
@@ -2490,7 +2810,12 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
         return;
     }
 
+    checkDefaults(node);
+    if (!m_ok) return;
+    addContracts(node);
+    if (!m_ok) return;
     pushScope();
+    m_functionNode = &node;
 
     if (!analyzeParameters(node.parameterList)) {
         m_ok = false;
@@ -2539,7 +2864,14 @@ void SemanticAnalyzer::visit(FunctionDefinition& node) {
     popScope();
 }
 
+// Constants of these types are replaced by their values where they're used.
+static bool holdsConstant(const TypePtr& type) {
+    return isArithmeticType(type) || isBoolType(type) || isEnumType(type);
+}
+
 void SemanticAnalyzer::visit(VariableDefinition& node) {
+    // A constant may have been checked already, where it was first used.
+    if (node.isGlobal && !m_checkedConstants.insert(&node).second) return;
     // Its entry in the symbol index (--symbols), once its type is known.
     auto recordVariable = [&](const std::string& key) -> int32_t {
         SymbolDefinition symbol{node.isGlobal ? (node.isConst ? "constant" : "global") : "local",
@@ -2598,7 +2930,8 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
 
     auto* literal = dynamic_cast<ArrayList*>(node.initializer.get());
 
-    if (isArrayType(node.variableType) && !literal) {
+    auto* slice = dynamic_cast<SliceExpression*>(node.initializer.get());
+    if (isArrayType(node.variableType) && !literal && !slice) {
         auto array = std::static_pointer_cast<const ArrayType>(node.variableType);
         if (array->size == 0) {
             m_errorHandler->reportError(
@@ -2654,7 +2987,7 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
         }
 
         // `let b = a;` copies the array; its size must be known here.
-        if (isArrayType(node.initializer->expressionType) && !isPointerType(node.variableType)
+        if (isArrayType(node.initializer->expressionType) && !isPointerType(node.variableType) && !slice
             && std::static_pointer_cast<const ArrayType>(node.initializer->expressionType)->size == 0) {
             m_errorHandler->reportError(
                 {"Cannot copy an array whose size is only known at run time; give the "
@@ -2723,9 +3056,11 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             return;
         }
         if (classNameClash("Global variable", node.nameToken)) return;
-        m_globalTable[node.nameToken.value] = SymbolEntry{
-            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position,
-            recordVariable("g:" + node.nameToken.value)};
+        SymbolEntry entry{node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position,
+                          recordVariable("g:" + node.nameToken.value)};
+        entry.isVariable = true;
+        if (node.isConst && holdsConstant(node.variableType)) entry.constant = node.constantValue;
+        m_globalTable[node.nameToken.value] = entry;
     } else {
         if (findNameLocal(node.nameToken) > -1) {
             m_errorHandler->reportError(
@@ -2735,9 +3070,13 @@ void SemanticAnalyzer::visit(VariableDefinition& node) {
             m_ok = false;
             return;
         }
-        topScope()[node.nameToken.value] = SymbolEntry{
-            node.nameToken.value, node.variableType, node.isConst, false, node.nameToken.position,
-            recordVariable("")};
+        SymbolEntry entry{node.nameToken.value, node.variableType, node.isConst, slice != nullptr,
+                          node.nameToken.position, recordVariable("")};
+        entry.isVariable = true;
+        int64_t value = 0;
+        if (node.isConst && holdsConstant(node.variableType) && evalConstant(node.initializer.get(), value))
+            entry.constant = value;
+        topScope()[node.nameToken.value] = entry;
     }
 }
 
@@ -2867,13 +3206,16 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
             // Only literals and operators can be constants here; checking
             // first keeps a name or call from being reported as undefined.
             int64_t folded = 0;
-            if (!evalConstant(member.value.get(), folded)) {
+            const bool literals = evalConstant(member.value.get(), folded);
+            if (!literals && foldNamed(member.value.get(), value)) {
+                // Made from a constant's name: nothing more to check.
+            } else if (!literals) {
                 m_errorHandler->reportError({"The value of '" + name + "." + valueName
                                                  + "' must be an integer constant",
                                              exprPosition(member.value.get())});
                 m_ok = false;
                 continue;
-            }
+            } else {
             bool saved = m_ok;
             m_ok = true;
             analyze(member.value);
@@ -2885,6 +3227,7 @@ void SemanticAnalyzer::declareEnum(EnumDefinition& node) {
                                              exprPosition(member.value.get())});
             m_ok = saved && constant;
             if (!constant) continue;
+            }
         }
         if (value < INT32_MIN || value > INT32_MAX) {
             m_errorHandler->reportError({"The value of '" + name + "." + valueName
@@ -3144,7 +3487,7 @@ Definition* SemanticAnalyzer::instantiate(GenericDefinition& g, std::vector<Type
                                      at});
         return nullptr;
     }
-    std::string key = g.nameToken.value + "<";
+    std::string key = (g.owner.empty() ? "" : g.owner + ".") + g.nameToken.value + "<";
     for (size_t i = 0; i < arguments.size(); i++) {
         if (!validateType(arguments[i], at)) return nullptr;
         key += (i ? ", " : "") + arguments[i]->typeName();
@@ -3156,7 +3499,7 @@ Definition* SemanticAnalyzer::instantiate(GenericDefinition& g, std::vector<Type
         m_errorHandler->reportError({"'" + key + "' makes generic instances without end (each needs a deeper one)", at});
         return nullptr;
     }
-    std::unordered_map<std::string, TypePtr> substitution;
+    std::unordered_map<std::string, TypePtr> substitution = g.outerSubstitution;
     for (size_t i = 0; i < arguments.size(); i++) substitution[g.parameters[i].value] = arguments[i];
     Parser parser(m_errorHandler);
     DefinitionPtr definition = parser.instantiate(g.tokens, substitution, key);
@@ -3169,12 +3512,18 @@ Definition* SemanticAnalyzer::instantiate(GenericDefinition& g, std::vector<Type
     auto* cls = dynamic_cast<ClassDefinition*>(instance);
     auto* function = dynamic_cast<FunctionDefinition*>(instance);
     if (function) function->fromLibrary = g.fromLibrary;
-    if (cls)
-        for (auto& [member, access] : cls->definitions)
+    if (function && !g.owner.empty())
+        makeMethod(*function, g.owner, key.substr(g.owner.size() + 1));
+    if (cls) {
+        for (auto& [member, access] : cls->definitions) {
             if (auto* method = dynamic_cast<FunctionDefinition*>(member.get())) {
                 method->fromLibrary = g.fromLibrary;
                 method->lazy = true;
+            } else if (auto* generic = dynamic_cast<GenericDefinition*>(member.get())) {
+                generic->fromLibrary = g.fromLibrary;
             }
+        }
+    }
 
     m_instantiationDepth++;
     bool saved = m_ok;
@@ -3239,6 +3588,12 @@ bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern,
     if (pattern->typeInfo() == TypeInfo::Pointer && isPointerType(actual))
         return unify(g, std::static_pointer_cast<const PointerType>(pattern)->pointingType,
                      std::static_pointer_cast<const PointerType>(actual)->pointingType, bound, at);
+    if (isFunctionType(pattern) && isFunctionType(actual)) {
+        auto a = std::static_pointer_cast<const FunctionType>(pattern), b = std::static_pointer_cast<const FunctionType>(actual);
+        for (size_t i = 0; i < a->parameterTypes.size() && i < b->parameterTypes.size(); i++)
+            if (!unify(g, a->parameterTypes[i], b->parameterTypes[i], bound, at)) return false;
+        return unify(g, a->returnType, b->returnType, bound, at);
+    }
     if (pattern->typeInfo() == TypeInfo::Array && isArrayType(actual))
         return unify(g, std::static_pointer_cast<const ArrayType>(pattern)->arrayType,
                      std::static_pointer_cast<const ArrayType>(actual)->arrayType, bound, at);
@@ -3246,36 +3601,43 @@ bool SemanticAnalyzer::unify(const GenericDefinition& g, const TypePtr& pattern,
 }
 
 // `max(3, 4)` / `max::<i64>(3, 4)`: a call of a generic function's instance.
-void SemanticAnalyzer::callGeneric(Call& node, GenericDefinition& g) {
+// Infers the type arguments from the arguments' types, in order: a lambda's
+// parameters may take theirs from the arguments before it. Analyzes the
+// arguments.
+bool SemanticAnalyzer::inferTypeArguments(Call& node, GenericDefinition& g, std::vector<TypePtr>& types) {
     auto* fn = static_cast<FunctionDefinition*>(g.templateDefinition.get());
+    if (!arrangeArguments(node.argumentList, fn->parameterList, 0, g.nameToken.value, node.funcToken.position))
+        return false;
+    std::map<std::string, TypePtr> bound;
+    for (size_t i = 0; i < node.argumentList.size(); i++) {
+        ExpressionPtr& argument = node.argumentList[i]->expression;
+        const bool declared = i < fn->parameterList.size();
+        Position at = exprPosition(argument.get());
+        analyzeArgument(argument, declared && isFunctionType(fn->parameterList[i]->type)
+                                      ? substitute(g, fn->parameterList[i]->type, bound) : nullptr);
+        if (!m_ok) return false;
+        if (declared && !unify(g, fn->parameterList[i]->type, argument->expressionType, bound, at)) return false;
+    }
+    for (const Token& parameter : g.parameters) {
+        auto it = bound.find(parameter.value);
+        if (it == bound.end()) {
+            m_errorHandler->reportError({"Can't tell what '" + parameter.value + "' is in this call of '"
+                                             + g.nameToken.value + "'; write " + g.nameToken.value
+                                             + "::<" + parameterList(g) + ">(...) with the types",
+                                         node.funcToken.position});
+            return false;
+        }
+        types.push_back(it->second);
+    }
+    return true;
+}
+
+void SemanticAnalyzer::callGeneric(Call& node, GenericDefinition& g) {
     std::vector<TypePtr> arguments = node.typeArgs;
-    bool analyzed = false;
-    if (arguments.empty()) {
-        // Infer the type arguments from the arguments' types.
-        for (auto& arg : node.argumentList) {
-            analyzeArgument(arg->expression);
-            if (!m_ok) return;
-        }
-        analyzed = true;
-        std::map<std::string, TypePtr> bound;
-        for (size_t i = 0; i < fn->parameterList.size() && i < node.argumentList.size(); i++)
-            if (!unify(g, fn->parameterList[i]->type, node.argumentList[i]->expression->expressionType, bound,
-                       exprPosition(node.argumentList[i]->expression.get()))) {
-                m_ok = false;
-                return;
-            }
-        for (const Token& parameter : g.parameters) {
-            auto it = bound.find(parameter.value);
-            if (it == bound.end()) {
-                m_errorHandler->reportError({"Can't tell what '" + parameter.value + "' is in this call of '"
-                                                 + g.nameToken.value + "'; write " + g.nameToken.value
-                                                 + "::<" + parameterList(g) + ">(...) with the types",
-                                             node.funcToken.position});
-                m_ok = false;
-                return;
-            }
-            arguments.push_back(it->second);
-        }
+    const bool analyzed = arguments.empty();
+    if (analyzed && !inferTypeArguments(node, g, arguments)) {
+        m_ok = false;
+        return;
     }
     Definition* instance = instantiate(g, arguments, node.funcToken.position);
     if (!instance) { m_ok = false; return; }
@@ -3293,7 +3655,12 @@ void SemanticAnalyzer::callGeneric(Call& node, GenericDefinition& g) {
     node.calleeType = funcType;
     node.expressionType = funcType->returnType;
     typeAt(node.funcToken.position, funcType->returnType);
-    if (!compareArgsToParams(funcType->parameterTypes, node)) m_ok = false;
+    if (!compareArgsToParams(funcType->parameterTypes, node)
+        || !checkContracts(node, *m_signatures[node.funcToken.value], 0, g.nameToken.value)) {
+        m_ok = false;
+        return;
+    }
+    freeTemporaries(node, g.nameToken.value);
 }
 
 // `Option.Some(5)`, `Option::<i64>.None`, or `Option.None` where the type is
@@ -3547,8 +3914,8 @@ bool SemanticAnalyzer::tryCast(ExpressionPtr* original, TypePtr target) {
             && isFundamental(std::static_pointer_cast<const PointerType>(t)->pointingType, BasicType::Null);
     };
     const TypePtr& from = (*original)->expressionType;
-    if ((voidPointer(target) && (isPointerType(from) || isFundamental(from, BasicType::String)))
-        || (voidPointer(from) && isFundamental(target, BasicType::String))) {
+    if ((voidPointer(target) && (isPointerType(from) || isFundamental(from, BasicType::String) || isFunctionType(from)))
+        || (voidPointer(from) && (isFundamental(target, BasicType::String) || isFunctionType(target)))) {
         cast(original, target);
         return true;
     }

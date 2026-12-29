@@ -179,4 +179,35 @@ fn binarySearchArray<T>(values: [T], value: T): i64 {
     return -1;
 }
 
+// -- With functions ------------------------------------------------------------------
+
+// Calls `f` with each value in turn.
+fn eachOf<T>(values: [T], f: fn(T)) {
+    for value in values => f(value);
+}
+
+// A new List of what `f` returns for each value.
+fn mapArray<T, U>(values: [T], f: fn(T): U): List<U> {
+    let result: List<U>;
+    result.reserve(values.size);
+    for value in values => result.push(f(value));
+    return result;
+}
+
+// Combines the values into one.
+fn reduceArray<T, A>(values: [T], start: A, combine: fn(A, T): A): A {
+    let result = start;
+    for value in values => result = combine(result, value);
+    return result;
+}
+
+// Sorts by your own order: `less(a, b)` says whether a comes before b.
+// Equal values keep their order.
+fn sortArrayBy<T>(values: [T], less: fn(T, T): bool) {
+    let list = listOf(values);
+    list.sortBy(less);
+    for i in 0..values.size => values[i] = list.get(i);
+    list.release();
+}
+
 <!define>
