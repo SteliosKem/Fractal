@@ -65,6 +65,8 @@ public:
     // Turn register allocation off to keep every temp in a stack slot
     // (`Fractal --no-regalloc`); useful for debugging and comparison.
     void setRegisterAllocation(bool enabled) { m_registerAllocation = enabled; }
+    // Optimize the IR (`Fractal --no-optimize` and `-g` turn it off).
+    void setOptimize(bool enabled) { m_optimize = enabled; }
     // Debug builds (`-g`): every parameter gets its slot, even unread ones,
     // so a debugger can show it.
     void setDebugInfo(bool enabled) { m_debugInfo = enabled; }
@@ -85,6 +87,13 @@ private:
     void lowerFunction(const IR::Function& function);
     void lowerInstruction(const IR::Instruction& in);
     void lowerCall(const IR::Instruction& in);
+    void lowerBinary(const IR::Instruction& in);
+    void lowerFloatBinary(const IR::Instruction& in);
+    bool divideByConstant(const IR::Instruction& in);
+    // Set the flags for a comparison; branch on one of floats.
+    void compare(const IR::Value& a, const IR::Value& b);
+    void compareFloats(const IR::Instruction& in);
+    void branchOnFloats(const IR::Instruction& in, const std::string& label, bool whenTrue);
 
     // Restores the callee-saved registers the function used (before `ret`).
     void restoreCalleeSaved();
@@ -118,15 +127,19 @@ private:
     // The register holding an address operand: its own register if the
     // value is already in one, else r10 after loading it there.
     Register addressRegister(const IR::Value& address);
+    // The memory a Load / Store accesses (an index in memory goes in rdx).
+    OperandPtr address(const IR::Instruction& in, Size size);
+    // Like emit(move(...)), but clears a register with xor. Overwrites the
+    // flags, so not between a comparison and its use.
+    void moveValue(OperandPtr source, OperandPtr destination);
+    OperandPtr floatOperand(const IR::Value& value, int scratch, bool allowMemory);
 
     // -- Instruction factories ----------------------------------------------
     InstructionPtr move(OperandPtr source, OperandPtr destination);
     InstructionPtr text(const std::string& mnemonic, std::vector<OperandPtr> operands);
     static std::string floatSuffix(Size size);
     OperandPtr xmm(int n, Size size = Size::QWord);
-    void loadXmm(int n, const IR::Value& value);
     InstructionPtr lea(OperandPtr source, OperandPtr destination);
-    OperandPtr indirect(Register baseReg, Size size);
     InstructionPtr negate(OperandPtr source);
     InstructionPtr bitwiseNot(OperandPtr source);
     InstructionPtr add(OperandPtr destination, OperandPtr other);
@@ -153,7 +166,6 @@ private:
     void validateAdd(InstructionList* instructions, size_t i);
     void validateSub(InstructionList* instructions, size_t i);
     void validateMul(InstructionList* instructions, size_t i);
-    void validateDiv(InstructionList* instructions, size_t i);
     void validateCmp(InstructionList* instructions, size_t i);
     void validatePush(InstructionList* instructions, size_t i);
     OperandPtr validateImmediate(InstructionList* instructions, size_t i, OperandPtr operand);
@@ -168,6 +180,7 @@ private:
     Platform m_platform{};
 
     bool m_registerAllocation{ true };
+    bool m_optimize{ true };
     bool m_boundsChecks{ true };
     std::filesystem::path m_sourceRoot{};
     std::string m_allocationSummary{};
@@ -175,7 +188,9 @@ private:
     // Per-function lowering state.
     const IR::Function* m_function{ nullptr };
     RegisterAllocation m_allocation{};
-    std::vector<std::vector<uint32_t>> m_liveOut{}; // per IR instruction
+    std::vector<bool> m_deadAfterNext{}; // per IR instruction, see lowerFunction
+    bool m_usesRcx{ false };             // some temp lives in rcx
+    int m_labelCount{ 0 };
     // Callee-saved registers this function uses, with their save slots.
     std::vector<std::pair<Register, OperandPtr>> m_savedRegisters{};
     int64_t m_currentStackIndex{};

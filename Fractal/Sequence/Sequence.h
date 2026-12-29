@@ -26,6 +26,7 @@ namespace Fractal {
     struct BuildOptions {
         bool verbose{ false };   // dump tokens, AST, IR, and asm to stdout
         bool keepAsm{ true };    // keep <name>.asm in intermediate/
+        bool optimize{ true };           // false: the IR exactly as built
         bool registerAllocation{ true }; // false: every temp in a stack slot
         bool boundsChecks{ true };       // check array indexes at runtime
         // Print every diagnostic as one JSON document on stdout instead of

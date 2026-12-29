@@ -271,3 +271,22 @@ TEST_CASE("lexer: true and false are keywords") {
     CHECK_EQ((int)tokens[0].type, (int)Fractal::TRUE);
     CHECK_EQ((int)tokens[1].type, (int)Fractal::FALSE);
 }
+
+TEST_CASE("lexer: Windows line ends are whitespace") {
+    bool err;
+    auto tokens = lex("let a\r\n// note\r\nb", err, "crlf");
+    CHECK(!err);
+    REQUIRE(tokens.size() >= 3);
+    CHECK(tokens[2].value == "b");
+    CHECK_EQ(tokens[2].position.line, 3u);
+}
+
+TEST_CASE("lexer: a comment that never ends is an error") {
+    bool err;
+    lex("let a /* b", err, "open_comment");
+    CHECK(err);
+    lex("let a /*/ b", err, "half_comment"); // the '*' of "/*" doesn't close it
+    CHECK(err);
+    lex("let a /**/ b /* c */", err, "closed_comment");
+    CHECK(!err);
+}

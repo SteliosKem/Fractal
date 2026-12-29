@@ -68,9 +68,10 @@ namespace Fractal {
 		R13 = 13,
 		R14 = 14,
 		R15 = 15,
-		// SSE registers: float arithmetic (xmm0, xmm1 as scratch) and float
-		// arguments / results of C calls. Never allocated.
+		// SSE registers: float values, float arguments / results of C calls.
+		// xmm0 and xmm1 are scratch; the others can be allocated.
 		XMM0 = 16, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7,
+		XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, XMM15,
 	};
 
 	enum class ComparisonType {
@@ -82,6 +83,8 @@ namespace Fractal {
 		LessEqual,
 		Below,         // unsigned <
 		AboveEqual,    // unsigned >=
+		Above,         // unsigned >
+		BelowEqual,    // unsigned <=
 		None
 	};
 
@@ -134,18 +137,24 @@ namespace Fractal {
 		const Size size;
 	};
 
-	// Memory through a register: `SIZE [reg]`. Used to lower Dereference. The
-	// register must hold a pointer value at the time the instruction executes;
-	// the operand itself carries no liveness information.
+	// Memory through registers: `SIZE [base + index * scale + disp]` (no
+	// index: just the base). The registers must hold the address when the
+	// instruction executes; the operand carries no liveness information.
 	class IndirectOperand : public Operand {
 	public:
 		IndirectOperand(Register baseReg, Size size) : baseReg{ baseReg }, size{ size } {}
+		IndirectOperand(Register baseReg, bool hasIndex, Register index, int64_t scale, int64_t disp, Size size)
+			: baseReg{ baseReg }, size{ size }, hasIndex{ hasIndex }, index{ index }, scale{ scale }, disp{ disp } {}
 		virtual OperandType getType() const override { return OperandType::Indirect; }
 		void print() const override { std::cout << "[" << (int)baseReg << "]"; }
 		virtual Size getSize() const override { return size; }
 	public:
 		const Register baseReg;
 		const Size size;
+		const bool hasIndex{ false };
+		const Register index{ Register::AX };
+		const int64_t scale{ 1 };
+		const int64_t disp{ 0 };
 	};
 
 	// A global variable, addressed RIP-relative: `SIZE [rel symbol]`. The
@@ -201,6 +210,7 @@ namespace Fractal {
 		std::string name;
 		InstructionList instructions;
 		uint64_t stackAlloc{ 0 };
+		bool frameless{ false };  // uses no stack at all: rbp isn't set up
 		uint32_t line{ 0 };   // source line of the definition (0: generated)
 		std::string file;     // its source file, for line markers
 	};

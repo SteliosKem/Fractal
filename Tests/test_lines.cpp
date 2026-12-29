@@ -58,6 +58,7 @@ Compiled compile(const std::string& source) {
     Compiled out;
     if (lexer.analyze(path) && parser.parse(lexer.getTokenList()) && analyzer.analyze(&parser.program())) {
         Fractal::CodeGenerator generator(&eh);
+    generator.setOptimize(false); // the listing as the IRBuilder made it
         generator.generate(parser.program(), Fractal::Platform::Mac);
         out.program = generator.ir();
         out.ir = Fractal::IR::toString(out.program);
@@ -196,6 +197,7 @@ TEST_CASE("lines: markers name each file relative to the source folder") {
     Fractal::SemanticAnalyzer analyzer(&eh);
     REQUIRE(analyzer.analyze(&program));
     Fractal::CodeGenerator generator(&eh);
+    generator.setOptimize(false); // the listing as the IRBuilder made it
     generator.setSourceRoot(src);
     generator.generate(program, Fractal::Platform::Mac);
     Fractal::IntelCodeEmission emitter{};

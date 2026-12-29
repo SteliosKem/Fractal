@@ -105,6 +105,8 @@ static bool evalFloat(Expression* e, double& out) {
         if (isFundamental(n->expressionType, BasicType::F32)) out = (float)out;
         return true;
     }
+    // evalConstant() would come straight back here for a float.
+    if (e && e->expressionType && isFloatType(e->expressionType)) return false;
     int64_t value = 0;
     if (evalConstant(e, value)) { out = (double)value; return true; }
     return false;
@@ -143,8 +145,11 @@ static bool evalConstant(Expression* e, int64_t& out) {
     }
     if (auto* n = dynamic_cast<UnaryOperation*>(e)) {
         if (!evalConstant(n->expression.get(), out)) return false;
-        if (n->operatorToken.type == MINUS) { out = -out; return true; }
-        if (n->operatorToken.type == TILDE) { out = ~out; return true; }
+        if (n->operatorToken.type == MINUS || n->operatorToken.type == TILDE) {
+            out = n->operatorToken.type == TILDE ? ~out : (int64_t)(0 - (uint64_t)out);
+            if (n->expressionType) out = fitConstant(out, n->expressionType);
+            return true;
+        }
         if (n->operatorToken.type == BANG) { out = out == 0; return true; }
         return false;
     }
@@ -167,28 +172,39 @@ static bool evalConstant(Expression* e, int64_t& out) {
         if (!evalConstant(n->left.get(), a) || !evalConstant(n->right.get(), b)) return false;
         bool wide = typeSize(n->expressionType) == Size::QWord;
         int bits = wide ? 64 : 32;
+        bool isUnsigned = isUnsignedType(n->left->expressionType);
         switch (n->operatorToken.type) {
         case PLUS: out = (int64_t)((uint64_t)a + (uint64_t)b); break;
         case MINUS: out = (int64_t)((uint64_t)a - (uint64_t)b); break;
         case STAR: out = (int64_t)((uint64_t)a * (uint64_t)b); break;
-        case SLASH: if (b == 0) return false; out = a / b; break;
-        case PERCENT: if (b == 0) return false; out = a % b; break;
+        // INT64_MIN / -1 doesn't fit (and stops the program at run time).
+        case SLASH:
+        case PERCENT: {
+            if (b == 0 || (!isUnsigned && a == INT64_MIN && b == -1)) return false;
+            bool divide = n->operatorToken.type == SLASH;
+            if (isUnsigned) out = (int64_t)(divide ? (uint64_t)a / (uint64_t)b : (uint64_t)a % (uint64_t)b);
+            else out = divide ? a / b : a % b;
+            break;
+        }
         case AMPERSAND: out = a & b; break;
         case PIPE: out = a | b; break;
         case CAP: out = a ^ b; break;
         case LESS_LESS: out = (int64_t)((uint64_t)a << (b & (bits - 1))); break;
-        case GREATER_GREATER: out = a >> (b & (bits - 1)); break;
-        case LESS: out = a < b; break;
-        case LESS_EQUAL: out = a <= b; break;
-        case GREATER: out = a > b; break;
-        case GREATER_EQUAL: out = a >= b; break;
+        case GREATER_GREATER:
+            out = isUnsigned ? (int64_t)((uint64_t)a >> (b & (bits - 1))) : a >> (b & (bits - 1));
+            break;
+        case LESS: out = isUnsigned ? (uint64_t)a < (uint64_t)b : a < b; break;
+        case LESS_EQUAL: out = isUnsigned ? (uint64_t)a <= (uint64_t)b : a <= b; break;
+        case GREATER: out = isUnsigned ? (uint64_t)a > (uint64_t)b : a > b; break;
+        case GREATER_EQUAL: out = isUnsigned ? (uint64_t)a >= (uint64_t)b : a >= b; break;
         case EQUAL_EQUAL: out = a == b; break;
         case BANG_EQUAL: out = a != b; break;
         case AND: out = a && b; break;
         case OR: out = a || b; break;
         default: return false;
         }
-        if (!wide) out = (int32_t)out;
+        if (n->expressionType) out = fitConstant(out, n->expressionType);
+        else if (!wide) out = (int32_t)out;
         return true;
     }
     return false;
@@ -3446,7 +3462,9 @@ bool SemanticAnalyzer::handleTypeConversion(ExpressionPtr* a, ExpressionPtr* b) 
     Size x = isNumType((*a)->expressionType);
     Size y = isNumType((*b)->expressionType);
     if ((bool)x && (bool)y) {
-        bool xGreater = (int)x > (int)y;
+        // The wider type wins; between i32 and u32 (or i64 and u64) the
+        // unsigned one does, like in C.
+        bool xGreater = (int)x > (int)y || (x == y && isUnsignedType((*a)->expressionType));
         cast(xGreater ? b : a, xGreater ? (*a)->expressionType : (*b)->expressionType);
         return true;
     }

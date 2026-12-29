@@ -1544,3 +1544,22 @@ TEST_CASE("analyzer: init() and destroy() rules") {
     CHECK(has(error("class E<T> { public x: i32; public init() { } }\n", "let e = E();"),
               "Can't tell what 'T' is from the arguments of 'E(...)'"));
 }
+
+TEST_CASE("analyzer: between equal sizes the unsigned type wins") {
+    auto ok = [](const std::string &code) {
+        return analyze("<define>\nfn f(u: u32, i: i32, w: u64, l: i64, x: f64) { " + code + " }\n<!define>\nreturn 0;\n",
+                       "unsigned")->analyzeOk;
+    };
+    // An (T) pointer only takes the address of exactly a T.
+    CHECK(ok("let r = u + i; let p: (u32) = &r;"));
+    CHECK(ok("let r = i + u; let p: (u32) = &r;"));
+    CHECK(ok("let r = l * w; let p: (u64) = &r;"));
+    CHECK(ok("let r = u + l; let p: (i64) = &r;")); // the wider type still wins
+    CHECK(!ok("let r = u + i; let p: (i32) = &r;"));
+}
+
+// Used to call itself forever.
+TEST_CASE("analyzer: a float comparison inside an array index") {
+    CHECK(analyze("<define>\nfn f(x: f64): i32 { let a = [1, 2]; return a[i32(x < 1.0)]; }\n<!define>\nreturn 0;\n",
+                  "float_index")->analyzeOk);
+}

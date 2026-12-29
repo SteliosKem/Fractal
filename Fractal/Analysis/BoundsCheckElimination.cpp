@@ -65,6 +65,7 @@ std::vector<Expression*> children(Expression* e) {
     if (auto* n = dynamic_cast<ObjectLiteral*>(e)) {
         std::vector<Expression*> values;
         for (auto& field : n->fields) values.push_back(field.value.get());
+        if (n->initCall) values.push_back(n->initCall.get()); // `P(&i)` runs init()
         return values;
     }
     if (auto* n = dynamic_cast<ArrayList*>(e)) {

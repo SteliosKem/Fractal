@@ -144,14 +144,17 @@ fn isqrt(n: i64): i64 {
 }
 
 fn isPrime(n: i64): bool {
-    if n < 2 => return false;
-    let d: i64 = 2;
-    while d * d <= n => {
-        if n % d == 0 => return false;
-        d += 1;
+    if n < 4 => return n > 1;
+    if n % 2 == 0 or n % 3 == 0 => return false;
+    // Every other prime is next to a multiple of 6.
+    let d: i64 = 5;
+    while d <= n / d => {
+        if n % d == 0 or n % (d + 2) == 0 => return false;
+        d += 6;
     }
     return true;
 }
+
 // -- Randomness and time ----------------------------------------------------------
 
 // A random integer from `low` to `high` (inclusive). Call seedRandom() first

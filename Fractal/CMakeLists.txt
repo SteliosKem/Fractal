@@ -33,6 +33,10 @@ set(FRACTAL_CORE_SOURCES
     IR/IR.cpp
     IR/IRBuilder.h
     IR/IRBuilder.cpp
+    IR/Flow.h
+    IR/Flow.cpp
+    IR/Optimizer.h
+    IR/Optimizer.cpp
 
     CodeGeneration/Instructions.h
     CodeGeneration/RegisterAllocator.h

@@ -17,8 +17,8 @@
 
 namespace Fractal {
     struct SymbolField {
-        std::string name;
-        std::string type;
+        std::string name{};
+        std::string type{};
         int64_t offset{ 0 };
         int64_t size{ 0 };
     };
@@ -26,15 +26,15 @@ namespace Fractal {
     struct SymbolDefinition {
         // function, file (a file's top-level code), method, class, field,
         // global, constant, parameter, local
-        std::string kind;
+        std::string kind{};
         // As written: a method's own name, not "Class.method".
-        std::string name;
+        std::string name{};
         // Declared (or inferred) type; for functions and methods the return type.
-        std::string type;
+        std::string type{};
         // Functions and methods: "add(a: i32, b: i32): i32".
-        std::string signature;
+        std::string signature{};
         // The class of a field or method.
-        std::string container;
+        std::string container{};
         Position position{};
         bool isPrivate{ false };
         bool external{ false };
@@ -43,7 +43,7 @@ namespace Fractal {
         bool hasLayout{ false };
         int64_t size{ 0 };
         int64_t alignment{ 1 };
-        std::vector<SymbolField> fields;
+        std::vector<SymbolField> fields{};
     };
 
     struct SymbolReference {
@@ -53,7 +53,7 @@ namespace Fractal {
 
     struct ExpressionTypeEntry {
         Position position{};
-        std::string type;
+        std::string type{};
     };
 
     class SymbolIndex {

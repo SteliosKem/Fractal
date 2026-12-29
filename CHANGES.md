@@ -2376,3 +2376,86 @@ generic library functions, a 2D array, each call in a loop getting a fresh
 array (with and without register allocation and `-g`), and the errors. The
 analyzer test that said `f([1, 2])` is an error now checks it's allowed.
 
+
+---
+
+# Optimizer, faster code generation and fixes from a full review
+
+Every source file was read again. The bugs below were confirmed on the
+previous compiler first; each has a regression test.
+
+## Fixes
+
+| Problem (before) | Fix | Test |
+|---|---|---|
+| An out-of-bounds access after `P(&i)` or `P(i = 9)` crashed instead of stopping with 101: bounds-check elimination didn't look at constructor arguments. | `children()` includes `initCall`. | `bounds_constructor` |
+| An array field of more than 128 bytes that isn't given (`[u8, 133]`) kept garbage in its last bytes, or zeroed bytes after it. | `zeroFill` ends with 4, 2 and 1 byte pieces, as needed. | `number_edges` |
+| Objects compared float fields by their bits: `0.0 == -0.0` was false, NaN equalled itself. | `compareObjects` uses float comparisons. | `number_edges` |
+| `u32` / `u64` division, remainder, `>>` and comparisons were signed, in constants too. | New IR operations (`UDiv`, `UMod`, `UShiftRight`) and conditions; constants fold the same way. | `number_edges`, `optimizer: unsigned constants...` |
+| `u32 op i32` took the type of the right side. | The unsigned type wins when sizes are equal, as in C. | `analyzer: between equal sizes...` |
+| `a == u32(3000000000)` and some `f32` constants didn't assemble. | 32-bit constants are written as signed 32-bit immediates. | `number_edges` |
+| `1099511627776 > 16` was false: two 64-bit constants were compared by their low halves. | The first is loaded at its own size. | `number_edges` |
+| A float comparison inside an array index (`a[i32(x < 1.0)]`) crashed the compiler (endless recursion). | `evalFloat` no longer hands floats back to `evalConstant`. | `analyzer: a float comparison...` |
+| Files with Windows line ends didn't compile. | `\r` is whitespace. | `lexer: Windows line ends...` |
+| An unterminated `/*` silently dropped the rest of the file, and `/*/` counted as a whole comment. | Reported as an error; the opening `*` can't close it. | `lexer: a comment that never ends...` |
+
+Also: folding `INT64_MIN / -1` or `-INT64_MIN` in a constant is no longer
+undefined behaviour in the compiler; six compiler warnings, a duplicate
+include and unused functions are gone; `repeat()` no longer rescans its
+result for every piece, and `isPrime()` tests a third of the divisors.
+
+**Behaviour change:** programs that relied on `u32` / `u64` acting signed give
+different results now.
+
+## Optimizer
+
+New `Fractal/IR/Optimizer.cpp`, with blocks, dominators and liveness in
+`Fractal/IR/Flow.cpp` (shared with the register allocator). The README lists
+what it does. It runs by default; `--no-optimize` or `-g` turn it off.
+
+- **Not SSA:** a variable stays one temp with several definitions. Facts cross
+  blocks only for temps with a single definition that dominates their uses.
+- **What it keeps:** division by a value that may be zero is never removed or
+  moved; loads move out of a loop only when they would run anyway and nothing
+  in the loop writes memory.
+- **`copyObject`** copies small plain objects field by field instead of in
+  8-byte words, so that copies of local objects can be split too.
+
+## Code generation
+
+- `Load` / `Store` take `base + index * scale + disp`.
+- Three-operand `lea` and `imul`, `test` for comparisons with 0, `movzx` for
+  small loads, a load and its widening in one instruction.
+- Division by constants with multiplications and shifts (`u64` by anything but
+  a power of two still uses `div`).
+- Floats live in SSE registers; a float comparison and its branch fuse.
+- No frame for functions that use no stack; `al` is set only for C functions.
+- The allocator prefers a register that makes a copy disappear, and works on
+  blocks instead of single instructions.
+
+## Measurements
+
+User time, best of 5, before and after (macOS, Rosetta):
+
+| Program | Before | After |
+|---|---|---|
+| list: fill a `List<i32>`, 20 passes over 3 million | 0.36 s | 0.06 s |
+| matrix: 300 x 300 `f64` multiplication | 0.16 s | 0.03 s |
+| nbody: small objects of floats, 30 million steps | 2.52 s | 0.58 s |
+| mix: hashing and digit sums (`%`, `/`) | 0.59 s | 0.41 s |
+| sort: 3 million elements in a `List<i32>` | 0.43 s | 0.35 s |
+| sieve: 12 rounds over a `[u8, 5000000]` | 0.33 s | 0.29 s |
+| fib: `fib(40)`, recursive calls | 0.88 s | 0.84 s |
+
+## Tests: 410 → 431
+
+- **`test_optimizer.cpp`:** each optimization, and a check that the optimized
+  IR of every program in `Tests/programs` is well formed.
+- **Register allocator:** the conflict check also runs on optimized programs
+  with float registers.
+- **End to end:** programs with and without the optimizer.
+- **Outside the suite:** about 190 random programs (arithmetic, loops, objects,
+  pointers, calls) gave the same output with and without the optimizer and
+  the register allocator.
+- **Faster runs:** the suite is split into 6 independent parts:
+  `ctest -j 6`. `fractal_tests --filter TEXT` runs matching tests only.

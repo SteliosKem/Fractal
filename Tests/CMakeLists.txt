@@ -9,6 +9,7 @@ add_executable(fractal_tests
     test_analyzer.cpp
     test_e2e.cpp
     test_ir.cpp
+    test_optimizer.cpp
     test_regalloc.cpp
     test_diagnostics.cpp
     test_files.cpp
@@ -30,4 +31,10 @@ target_compile_definitions(fractal_tests PRIVATE
 set_property(TARGET fractal_tests PROPERTY CXX_STANDARD 20)
 set_property(TARGET fractal_tests PROPERTY CXX_STANDARD_REQUIRED ON)
 
-add_test(NAME fractal_tests COMMAND fractal_tests)
+# The suite in independent parts, each with its own temp folder: `ctest -j 6`.
+set(FRACTAL_TEST_SHARDS 6)
+math(EXPR FRACTAL_LAST_SHARD "${FRACTAL_TEST_SHARDS} - 1")
+foreach(shard RANGE ${FRACTAL_LAST_SHARD})
+    add_test(NAME fractal_tests_${shard}
+             COMMAND fractal_tests --shard ${shard}/${FRACTAL_TEST_SHARDS})
+endforeach()

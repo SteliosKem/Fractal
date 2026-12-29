@@ -92,11 +92,14 @@ enum class Op {
     Mul,           // dst = a * b
     Div,           // dst = a / b          (signed)
     Mod,           // dst = a % b          (signed; sign of a, like C)
+    UDiv,          // dst = a / b          (unsigned)
+    UMod,          // dst = a % b          (unsigned)
     BitAnd,        // dst = a & b
     BitOr,         // dst = a | b
     BitXor,        // dst = a ^ b
     ShiftLeft,     // dst = a << b
     ShiftRight,    // dst = a >> b         (arithmetic: keeps the sign)
+    UShiftRight,   // dst = a >> b         (logical: fills with zeros)
     // Floats (f32 / f64 by the operands' size; values are their bits):
     FAdd,          // dst = a + b
     FSub,          // dst = a - b
@@ -120,9 +123,10 @@ enum class Op {
     Store,         // *a = b
 };
 
-// Signed comparisons, plus the unsigned Below (used by bounds checks: one
-// `index <u size` test also rejects negative indexes).
-enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Below };
+// Signed comparisons, then the unsigned ones (for u32 / u64, and for bounds
+// checks: one `index <u size` test also rejects negative indexes).
+enum class Cond { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
+                  Below, BelowEqual, Above, AboveEqual };
 
 struct Instruction {
     Op op;
@@ -144,7 +148,26 @@ struct Instruction {
     bool floatResult{ false };
     bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
     uint32_t line{ 0 };       // source line it came from (0: generated, no line)
+    // Load / Store: the address is a + index * scale + disp. The builder
+    // only uses `a`; the optimizer folds address arithmetic into the rest.
+    Value index;
+    int64_t scale{ 1 };       // 1, 2, 4 or 8
+    int64_t disp{ 0 };
 };
+
+// Calls visit(value) for every operand `in` reads (not the variable whose
+// address an AddressOf takes). `in` may be const.
+template <typename Instr, typename Visit>
+void forEachRead(Instr& in, Visit visit) {
+    if (in.op == Op::Call) {
+        for (auto& arg : in.args) visit(arg);
+        return;
+    }
+    if (in.op == Op::AddressOf) return;
+    visit(in.a);
+    visit(in.b);
+    visit(in.index);
+}
 
 struct TempInfo {
     Size size;

@@ -245,6 +245,8 @@ namespace Fractal {
         if (functionDefinition->line)
             writeSourceLine(functionDefinition->line, functionDefinition->file);
 
+        m_frameless = functionDefinition->frameless;
+        m_stackAlloc = functionDefinition->stackAlloc;
         emitFunctionPrologue(functionDefinition->stackAlloc);
 
         for (const auto& instruction : functionDefinition->instructions)
@@ -402,6 +404,7 @@ namespace Fractal {
     }
 
     void IntelCodeEmission::emitFunctionPrologue(uint64_t stackAlloc) {
+        if (m_frameless) return;
         writeILine("push rbp");
         writeILine("mov rbp, rsp");
         if (stackAlloc)   // leaf functions in registers need no frame space
@@ -409,7 +412,8 @@ namespace Fractal {
     }
 
     void IntelCodeEmission::emitFunctionEpilogue() {
-        writeILine("mov rsp, rbp");
+        if (m_frameless) return;
+        if (m_stackAlloc) writeILine("mov rsp, rbp");
         writeILine("pop rbp");
     }
 
@@ -426,7 +430,9 @@ namespace Fractal {
             // With memory: movsd / movss; with a general register: movq / movd.
             bool memory = !(moveInstruction->destination->getType() == OperandType::Register
                             && moveInstruction->source->getType() == OperandType::Register);
-            const char* mnemonic = memory ? (size == Size::QWord ? "movsd " : "movss ")
+            // Between SSE registers: movaps copies the whole register.
+            const char* mnemonic = isXmm(moveInstruction->destination) && isXmm(moveInstruction->source) ? "movaps "
+                                 : memory ? (size == Size::QWord ? "movsd " : "movss ")
                                           : (size == Size::QWord ? "movq " : "movd ");
             writeILine(std::string(mnemonic)
                        + getOperandStr(moveInstruction->destination, size) + ", "
@@ -636,7 +642,15 @@ namespace Fractal {
         auto* ind = static_cast<const IndirectOperand*>(operand.get());
         Size sz = (bool)externalSize ? externalSize : ind->size;
         auto baseReg = std::make_shared<RegisterOperand>(ind->baseReg, Size::QWord);
-        return getSizeMemory(sz) + " [" + getRegister(baseReg, Size::QWord) + "]";
+        std::string address = getRegister(baseReg, Size::QWord);
+        if (ind->hasIndex) {
+            auto index = std::make_shared<RegisterOperand>(ind->index, Size::QWord);
+            address += " + " + getRegister(index, Size::QWord);
+            if (ind->scale != 1) address += " * " + std::to_string(ind->scale);
+        }
+        if (ind->disp)
+            address += (ind->disp < 0 ? " - " : " + ") + std::to_string(std::llabs(ind->disp));
+        return getSizeMemory(sz) + " [" + address + "]";
     }
 
     std::string IntelCodeEmission::getComparisonType(ComparisonType type) {
@@ -657,6 +671,10 @@ namespace Fractal {
             return "b";
         case ComparisonType::AboveEqual:
             return "ae";
+        case ComparisonType::Above:
+            return "a";
+        case ComparisonType::BelowEqual:
+            return "be";
         case ComparisonType::None:
             return "mp";
         }

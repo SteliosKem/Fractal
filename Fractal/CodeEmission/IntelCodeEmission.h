@@ -98,6 +98,10 @@ namespace Fractal {
 		};
 		std::vector<DebugFunction> m_debugFunctions;
 		uint64_t m_debugLabel{ 0 };
+
+		// The function being written.
+		bool m_frameless{ false };
+		uint64_t m_stackAlloc{ 0 };
 		bool ownDwarf() const;
 		void writeDwarf();
 	};

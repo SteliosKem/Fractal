@@ -9,6 +9,7 @@
 #include "CodeGeneration/RegisterAllocator.h"
 #include "Error/Error.h"
 #include "IR/IRBuilder.h"
+#include "IR/Optimizer.h"
 #include "Lexer/Lexer.h"
 #include "Parser/Parser.h"
 #include "Utilities.h"
@@ -167,6 +168,38 @@ TEST_CASE("regalloc: allocations are valid for every test program and pool size"
         }
     }
     CHECK(programs > 20);
+}
+
+// The same, on what the optimizer makes of the programs, with float registers.
+TEST_CASE("regalloc: no conflicts in any optimized program") {
+    const std::vector<Register> floats{Register::XMM2, Register::XMM3, Register::XMM4};
+    std::vector<Register> callerSaved = callerSavedPool;
+    callerSaved.insert(callerSaved.end(), floats.begin(), floats.end()); // calls overwrite them too
+    for (const auto &entry : std::filesystem::directory_iterator(FRACTAL_TEST_PROGRAMS_DIR)) {
+        if (entry.path().extension() != ".frc") continue;
+        auto program = buildFile(entry.path());
+        Fractal::IR::optimize(program);
+        for (const auto &f : program.functions) {
+            auto a = Fractal::allocateRegisters(f, fullPool, callerSavedPool, {}, floats);
+            CHECK_EQ(checkAllocation(f, a, fullPool.size(), callerSaved), 0);
+        }
+    }
+}
+
+TEST_CASE("regalloc: floats get SSE registers, except across calls") {
+    auto p = buildSource("fn g(x: f64): f64 { return x; } "
+                         "fn f(a: f64, b: f64): f64 { let c = a * b; let d = c + a; return d / g(b) - c; }", "floats");
+    const Fractal::IR::Function *f = nullptr;
+    for (const auto &fn : p.functions)
+        if (fn.name == "f") f = &fn;
+    REQUIRE(f != nullptr);
+    auto a = Fractal::allocateRegisters(*f, fullPool, callerSavedPool, {}, {Register::XMM2, Register::XMM3});
+    int floats = 0;
+    for (const auto &[t, r] : a.registers) {
+        floats += r >= Register::XMM0;
+        if (f->temps[t].name == "c") CHECK(r < Register::XMM0); // needed after g()
+    }
+    CHECK(floats > 0);
 }
 
 TEST_CASE("regalloc: loop variables are preferred over straight-line temps") {

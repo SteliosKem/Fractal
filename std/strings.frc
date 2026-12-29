@@ -36,13 +36,16 @@ fn concat(a: str, b: str): str {
 
 // A new string: `text` `times` times.
 fn repeat(text: str, times: i64): str {
-    let result: str = malloc(strlen(text) * max(times, 0) + 1);
-    memset(result, 0, 1);
+    let length = strlen(text);
+    let result: (u8) = malloc(length * max(times, 0) + 1);
+    let end = result;
     let i: i64 = 0;
     while i < times => {
-        strcat(result, text);
+        memcpy(end, text, length);
+        end += length;
         i += 1;
     }
+    @end = 0;
     return result;
 }
 

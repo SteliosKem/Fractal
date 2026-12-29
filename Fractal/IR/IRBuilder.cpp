@@ -34,6 +34,17 @@ static Cond comparison(TokenType type) {
     }
 }
 
+// The same comparison on unsigned values.
+static Cond unsignedCond(Cond cond) {
+    switch (cond) {
+    case Cond::Less:         return Cond::Below;
+    case Cond::LessEqual:    return Cond::BelowEqual;
+    case Cond::Greater:      return Cond::Above;
+    case Cond::GreaterEqual: return Cond::AboveEqual;
+    default:                 return cond;
+    }
+}
+
 // True if evaluating `e` may assign to a variable: it contains an assignment
 // or a call (which may write globals or through pointers).
 static bool mayWrite(Expression* e) {
@@ -330,7 +341,7 @@ void IRBuilder::visit(VariableDefinition& node) {
                 generate(call);
             } else {
                 copyObject({object, {}}, placeOf(node.initializer.get()),
-                           typeByteSize(node.variableType));
+                           node.variableType);
             }
         } else {
             initializeObject({object, {}}, node.variableType);
@@ -431,7 +442,7 @@ void IRBuilder::visit(ReturnStatement& node) {
             buildEnumValue({{}, m_returnSlot}, *value);
         } else {
             copyObject({{}, m_returnSlot}, placeOf(node.expression.get()),
-                       typeByteSize(node.expression->expressionType));
+                       node.expression->expressionType);
         }
         destroyScopes(0, moved);
         emit(make(Op::Return));
@@ -679,11 +690,15 @@ void IRBuilder::visit(BinaryOperation& node) {
         return;
     }
 
+    // u32 and u64 (smaller ones were promoted to i32) divide, shift and
+    // compare as unsigned numbers; the other operations are the same bits.
+    const bool isUnsigned = isUnsignedType(node.left->expressionType);
+
     switch (op) {
     case LESS: case LESS_EQUAL: case GREATER: case GREATER_EQUAL:
     case EQUAL_EQUAL: case BANG_EQUAL: {
         Instruction in = make(Op::Compare, newTemp(Size::DWord), left, right);
-        in.cond = comparison(op);
+        in.cond = isUnsigned ? unsignedCond(comparison(op)) : comparison(op);
         m_result = in.dst;
         emit(std::move(in));
         return;
@@ -691,8 +706,9 @@ void IRBuilder::visit(BinaryOperation& node) {
     case PLUS: case MINUS: case STAR: case SLASH:
         break;
     case PERCENT: case AMPERSAND: case PIPE: case CAP: case LESS_LESS: case GREATER_GREATER: {
-        Op irOp = op == PERCENT ? Op::Mod : op == AMPERSAND ? Op::BitAnd : op == PIPE ? Op::BitOr
-                : op == CAP ? Op::BitXor : op == LESS_LESS ? Op::ShiftLeft : Op::ShiftRight;
+        Op irOp = op == PERCENT ? (isUnsigned ? Op::UMod : Op::Mod) : op == AMPERSAND ? Op::BitAnd : op == PIPE ? Op::BitOr
+                : op == CAP ? Op::BitXor : op == LESS_LESS ? Op::ShiftLeft
+                : isUnsigned ? Op::UShiftRight : Op::ShiftRight;
         m_result = newTemp(sizeOf(node));
         emit(make(irOp, m_result, left, right));
         return;
@@ -715,7 +731,8 @@ void IRBuilder::visit(BinaryOperation& node) {
 
     // `p - q` is computed in bytes at pointer width, then divided below.
     Size size = node.resultDivisor > 1 ? Size::QWord : sizeOf(node);
-    Op irOp = op == PLUS ? Op::Add : op == MINUS ? Op::Sub : op == STAR ? Op::Mul : Op::Div;
+    Op irOp = op == PLUS ? Op::Add : op == MINUS ? Op::Sub : op == STAR ? Op::Mul
+            : isUnsigned ? Op::UDiv : Op::Div;
     Value result = newTemp(size);
     emit(make(irOp, result, left, right));
 
@@ -770,7 +787,7 @@ void IRBuilder::visit(Assignment& node) {
     if (isAggregateType(node.left->expressionType)) {
         Place src = placeOf(node.right.get());
         Place dst = placeOf(node.left.get());
-        copyObject(dst, src, typeByteSize(node.left->expressionType));
+        copyObject(dst, src, node.left->expressionType);
         m_result = placeAddress(dst);
         return;
     }
@@ -1245,7 +1262,23 @@ Value IRBuilder::placeAddress(const Place& place, int64_t offset) {
     return result;
 }
 
-void IRBuilder::copyObject(const Place& dst, const Place& src, int64_t bytes) {
+// The scalars of a small plain object (no arrays or enum values inside), as
+// {offset, size}; false when it should be copied as 8-byte words instead.
+static bool scalarPieces(const TypePtr& type, int64_t base, std::vector<std::pair<int64_t, Size>>& out) {
+    const StructLayout* layout = structLayout(type);
+    if (!layout) {
+        if (isArrayType(type)) return false;
+        out.push_back({base, typeSize(type)});
+        return out.size() <= 8;
+    }
+    if (layout->enumInfo) return false;
+    for (const auto& field : layout->fields)
+        if (!scalarPieces(field.type, base + field.offset, out)) return false;
+    return true;
+}
+
+void IRBuilder::copyObject(const Place& dst, const Place& src, const TypePtr& type) {
+    const int64_t bytes = typeByteSize(type);
     if ((!dst.stack && !dst.address) || (!src.stack && !src.address)) return;
     if (dst.stack && src.stack && dst.stack.id == src.stack.id && dst.stack.offset == src.stack.offset)
         return; // `p = p`
@@ -1274,6 +1307,13 @@ void IRBuilder::copyObject(const Place& dst, const Place& src, int64_t bytes) {
                 offset += (int64_t)size;
             }
     };
+    // Objects of a few fields: field by field, so the optimizer can keep the
+    // fields of a local one in registers.
+    std::vector<std::pair<int64_t, Size>> pieces;
+    if (isStructType(type) && scalarPieces(type, 0, pieces)) {
+        for (const auto& [offset, size] : pieces) chunk(dst, src, offset, size);
+        return;
+    }
     // Small objects: one load and store per 8 bytes.
     if (bytes <= 128) {
         for (int64_t offset = 0; offset < whole; offset += 8) chunk(dst, src, offset, Size::QWord);
@@ -1362,7 +1402,7 @@ Value IRBuilder::objectArgument(Expression* argument, TypePtr type) {
         || dynamic_cast<ObjectLiteral*>(argument) || dynamic_cast<EnumValue*>(argument))
         return placeAddress(placeOf(argument)); // already a fresh object
     Value copy = newStackObject(typeByteSize(type));
-    copyObject({copy, {}}, placeOf(argument), typeByteSize(type));
+    copyObject({copy, {}}, placeOf(argument), type);
     return placeAddress({copy, {}});
 }
 
@@ -1405,7 +1445,12 @@ void IRBuilder::zeroFill(const Place& place, int64_t bytes) {
     emit(make(Op::Copy, offset, next));
     emit(jump(Op::Jump, loop));
     emit(jump(Op::Label, done));
-    if (bytes % 8) storeConstant({{}, base}, bytes / 8 * 8, Size::DWord, 0);
+    int64_t tail = bytes / 8 * 8;
+    for (Size size : {Size::DWord, Size::Word, Size::Byte})
+        if (bytes - tail >= (int64_t)size) {
+            storeConstant({{}, base}, tail, size, 0);
+            tail += (int64_t)size;
+        }
 }
 
 void IRBuilder::storeValue(const Place& place, Expression* value, TypePtr type) {
@@ -1428,7 +1473,7 @@ void IRBuilder::storeValue(const Place& place, Expression* value, TypePtr type) 
             generate(call);
             return;
         }
-        copyObject(place, placeOf(value), typeByteSize(type));
+        copyObject(place, placeOf(value), type);
         return;
     }
     Value v = generate(value);
@@ -1544,7 +1589,9 @@ void IRBuilder::compareObjects(const Place& a, const Place& b, TypePtr type,
     }
     Size size = typeSize(type);
     Value left = loadAt(a, 0, size), right = loadAt(b, 0, size);
-    Instruction differs = make(Op::Compare, newTemp(Size::DWord), left, right);
+    // Floats compare as numbers, not bits: 0.0 == -0.0, and NaN != NaN.
+    Instruction differs = make(isFloatType(type) ? Op::FCompare : Op::Compare,
+                               newTemp(Size::DWord), left, right);
     differs.cond = Cond::NotEqual;
     emit(differs);
     emit(jump(Op::JumpIfNotZero, notEqual, differs.dst));

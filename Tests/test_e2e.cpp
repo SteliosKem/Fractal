@@ -58,7 +58,7 @@ int extractExitCode(int rawStatus) {
 
 // Compiles `progName.frc` from the programs directory and runs the resulting
 // binary. Returns the exit code, or -2 if compilation itself failed.
-int compileAndRun(const std::string &progName, bool registerAllocation = true) {
+int compileAndRun(const std::string &progName, bool registerAllocation = true, bool optimize = true) {
     auto programDir = std::filesystem::path(FRACTAL_TEST_PROGRAMS_DIR);
     auto sourceFile = programDir / (progName + ".frc");
 
@@ -70,6 +70,7 @@ int compileAndRun(const std::string &progName, bool registerAllocation = true) {
     opts.verbose = false;
     opts.keepAsm = false;
     opts.registerAllocation = registerAllocation;
+    opts.optimize = optimize;
 
     if (!Fractal::buildSingleFile(sourceFile, outDir, opts)) {
         return -2;
@@ -282,6 +283,21 @@ TEST_CASE("e2e: programs give the same results without register allocation") {
     CHECK_EQ(compileAndRun("register_pressure", false), 88);
 }
 
+// ... and so must the unoptimized one (`--no-optimize`).
+TEST_CASE("e2e: programs give the same results without optimization") {
+    if (!toolchainAvailable()) return;
+    for (const char *program : {"stack_arguments", "register_pressure", "methods", "objects_by_value",
+                                "floats", "generics", "match", "bounds_parameter"})
+        CHECK_EQ(compileAndRun(program, true, false), compileAndRun(program));
+}
+
+TEST_CASE("e2e: unsigned numbers, large constants, constant divisors, float equality") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("number_edges"), 0);
+    CHECK_EQ(compileAndRun("number_edges", true, false), 0);
+    CHECK_EQ(compileAndRun("number_edges", false), 0);
+}
+
 // Parameters passed on in another order: the argument registers are filled
 // as a parallel move, including a cycle (rdi <-> rsi) broken through r10.
 TEST_CASE("e2e: arguments passed on in rotated and swapped order") {
@@ -320,6 +336,11 @@ TEST_CASE("e2e: [T] parameter index is checked against its size") {
     if (!toolchainAvailable()) return;
     CHECK_EQ(compileAndRun("bounds_parameter"), 101);
     CHECK_EQ(compileAndRun("bounds_parameter", false), 101);
+}
+
+TEST_CASE("e2e: a constructor's arguments can change a checked index") {
+    if (!toolchainAvailable()) return;
+    CHECK_EQ(compileAndRun("bounds_constructor"), 101);
 }
 
 TEST_CASE("e2e: return; leaves a function without a return type early") {

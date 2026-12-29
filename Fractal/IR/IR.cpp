@@ -45,12 +45,22 @@ static const char* condName(Cond cond) {
     case Cond::Greater:      return ">";
     case Cond::GreaterEqual: return ">=";
     case Cond::Below:        return "<u";
+    case Cond::BelowEqual:   return "<=u";
+    case Cond::Above:        return ">u";
+    case Cond::AboveEqual:   return ">=u";
     }
     return "?";
 }
 
 static std::string instructionString(const Function& f, const Instruction& in) {
     auto v = [&](const Value& value) { return valueName(f, value); };
+    auto address = [&]() {
+        if (!in.index && !in.disp) return "*" + v(in.a);
+        std::string s = "*(" + v(in.a);
+        if (in.index) s += " + " + v(in.index) + (in.scale != 1 ? " * " + std::to_string(in.scale) : "");
+        if (in.disp) s += (in.disp < 0 ? " - " : " + ") + std::to_string(in.disp < 0 ? -in.disp : in.disp);
+        return s + ")";
+    };
     auto dst = [&]() { return v(in.dst) + ":" + sizeName(in.dst.size) + " = "; };
     switch (in.op) {
     case Op::Copy:          return dst() + v(in.a);
@@ -64,12 +74,15 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::Sub:           return dst() + v(in.a) + " - " + v(in.b);
     case Op::Mul:           return dst() + v(in.a) + " * " + v(in.b);
     case Op::Div:           return dst() + v(in.a) + " / " + v(in.b);
+    case Op::UDiv:          return dst() + v(in.a) + " /u " + v(in.b);
     case Op::Mod:           return dst() + v(in.a) + " % " + v(in.b);
+    case Op::UMod:          return dst() + v(in.a) + " %u " + v(in.b);
     case Op::BitAnd:        return dst() + v(in.a) + " & " + v(in.b);
     case Op::BitOr:         return dst() + v(in.a) + " | " + v(in.b);
     case Op::BitXor:        return dst() + v(in.a) + " ^ " + v(in.b);
     case Op::ShiftLeft:     return dst() + v(in.a) + " << " + v(in.b);
     case Op::ShiftRight:    return dst() + v(in.a) + " >> " + v(in.b);
+    case Op::UShiftRight:   return dst() + v(in.a) + " >>u " + v(in.b);
     case Op::FAdd:          return dst() + v(in.a) + " +. " + v(in.b);
     case Op::FSub:          return dst() + v(in.a) + " -. " + v(in.b);
     case Op::FMul:          return dst() + v(in.a) + " *. " + v(in.b);
@@ -98,8 +111,8 @@ static std::string instructionString(const Function& f, const Instruction& in) {
     case Op::Return:        return in.a ? "return " + v(in.a) : "return";
     case Op::AddressOf:     return dst() + "&" + v(in.a);
     case Op::StringAddress: return dst() + "&" + in.label;
-    case Op::Load:          return dst() + "*" + v(in.a);
-    case Op::Store:         return "*" + v(in.a) + " = " + v(in.b);
+    case Op::Load:          return dst() + address();
+    case Op::Store:         return address() + " = " + v(in.b);
     }
     return "?";
 }

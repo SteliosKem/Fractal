@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <cstdlib>
 #include <iostream>
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <sys/wait.h>
@@ -203,6 +202,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation && !options.debugInfo);
+    codeGenerator.setOptimize(options.optimize && !options.debugInfo);
     codeGenerator.setDebugInfo(options.debugInfo);
     codeGenerator.setBoundsChecks(options.boundsChecks);
     codeGenerator.setSourceRoot(sourceRoot);

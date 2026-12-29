@@ -1,0 +1,11 @@
+// init() gets the index's address and changes it: the check on a[i] must stay.
+<define>
+class P { public v: i64; public init(p: (i64)) { @p = 1000000; v = 1; } }
+<!define>
+let a: [i32, 4] = [1, 2, 3, 4];
+let i: i64 = 0;
+while i < a.size => {
+    let q = P(&i);
+    return a[i];
+}
+return 0;

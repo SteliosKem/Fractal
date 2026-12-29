@@ -81,6 +81,7 @@ Fractal -f <file> -o <out>         Compile a single file to a custom output dir
 
 Options:
   -v, --verbose          Print tokens, AST, IR, register assignment and asm
+  --no-optimize          Compile the code exactly as written (debugging)
   --no-regalloc          Keep every value in memory (debugging)
   --no-bounds-checks     Don't check array indexes at runtime
   --diagnostics-format <text|json>
@@ -349,7 +350,7 @@ let n: i32 = square(7);     // 49
 | `u8` / `u16`  | 8/16-bit unsigned integers (a `u8` is a byte or character) | full; widened with zeros; arithmetic in i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | full in memory and widening (zeros); arithmetic is signed |
+| `u32` / `u64` | unsigned integers                | full; `/ % >>` and comparisons are unsigned |
 | `f32` / `f64` | floating-point                   | full: arithmetic, comparisons, conversions, C calls (`sqrt`, `printf("%f")`) |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
@@ -728,6 +729,13 @@ to and returned from C functions in SSE registers (`printf("%f", x)`,
 memory (arrays, fields, globals), but like C they become `i32` in arithmetic
 and comparisons, so `u8(200) + 100` is 300; storing back wraps
 (`let b: u8 = 250; b += 10;` gives 4). Unsigned values widen with zeros.
+
+**Unsigned arithmetic:** `/`, `%`, `>>` and comparisons of `u32` and `u64`
+treat their values as unsigned. When an operator's two sides differ, the
+wider type wins; between `i32` and `u32` (or `i64` and `u64`) the unsigned
+one does, like in C. So with `let u: u32 = 1;`, `u > -1` is false: `-1`
+becomes 4294967295.
+
 A character literal `'a'` is the `u8` of that byte. A string's bytes are
 `s[i]`, and `str` converts to and from `(u8)` (a `[u8, N]` array converts
 to `str`), so text can be read and changed byte by byte.
@@ -848,7 +856,35 @@ needed across a call can use the caller-saved `rcx`, `rsi`, `rdi`, `r8`,
 variable whose address is taken, get stack slots. Run
 `Fractal -v -f file.frc` to see the IR and the register assignment, and
 `Fractal --no-regalloc ...` to compile with every temp in memory (for
-debugging). The IR:
+debugging). Temps holding floats that aren't needed across a call live in
+`xmm2`-`xmm15` (Windows: `xmm2`-`xmm5`).
+
+#### The optimizer
+
+Between the two, `IR::optimize` (`Fractal/IR/Optimizer.cpp`) rewrites the IR:
+
+- **Values:** constants and copies are propagated, expressions folded and
+  simplified (`x * 8` is a shift, `x % 2 == 0` a bit test), repeated
+  computations and loads done once, unused results dropped. Globals nobody
+  writes count as constants.
+- **Control flow:** branches with a known outcome, jumps to jumps and
+  unreachable code disappear.
+- **Objects:** a local object whose address isn't needed becomes one temp per
+  field, so it can live in registers.
+- **Calls:** functions of up to about 24 IR instructions, or 120 when called
+  from one place, are inlined; `return f(...)` inside `f` becomes a loop.
+- **Loops:** the condition is tested at the bottom, and what doesn't change
+  between iterations is computed before the loop.
+- **Addresses:** `base + index * scale + offset` is folded into the load or
+  store. Failed bounds checks move to the end of the function.
+
+The code generator then divides by constants with multiplications and shifts,
+and leaves out the stack frame of functions that don't need one.
+
+`--no-optimize` turns the optimizer off, and so does `-g`. Inlined code
+carries the line of the call it replaced, and a function whose calls were all
+inlined isn't in the output, so use `--no-optimize` to compare the assembly
+with the source line by line. The IR as built, before optimizing:
 
 ```
 fn sum(t0.p:i64, t1.n:i32):

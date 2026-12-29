@@ -1,0 +1,80 @@
+// Numbers at the edges: unsigned arithmetic, large constants, division by
+// constants, float equality in objects, zero-filling odd sizes. Exits with
+// the number of the first check that fails, or 0.
+<define>
+class Bytes { public data: [u8, 133]; public guard: u8; public last: u8; }
+class F { public x: f64; public y: f32; }
+class Two { public a: i32; public b: i32; }
+
+let failed: i32 = 0;
+fn check(id: i32, ok: bool) { if !ok and failed == 0 => failed = id; }
+
+fn udiv(a: u32, b: u32): u32 { return a / b; }
+fn umod(a: u64, b: u64): u64 { return a % b; }
+fn ushr(a: u32, n: u32): u32 { return a >> n; }
+fn above(a: u64, b: u64): bool { return a > b; }
+fn seventh(x: i32): i32 { return x / 7; }
+fn tenth(x: i64): i64 { return x / -10; }
+fn rest(x: i64): i64 { return x % 1000003; }
+fn eighth(x: i32): i32 { return x / 8; }
+fn low(x: i32): i32 { return x % -8; }
+fn even(x: i32): bool { return x % 2 == 0; }
+fn uthird(x: u32): u32 { return x / 3; }
+fn same(a: F, b: F): bool { return a == b; }
+fn less(a: f64, b: f64): bool { return a < b; }
+fn differ(a: f64, b: f64): bool { return a != b; }
+fn from(a: i32, b: i32): i32 { b = a - b; return b; }
+fn count(n: i32, total: i64): i64 { if n == 0 => return total; return count(n - 1, total + n); }
+<!define>
+// Unsigned: 4000000000 is a big number, not a negative one.
+let big: u32 = u32(4000000000);
+check(1, udiv(big, 2) == u32(2000000000));
+check(2, umod(u64(-1), 10) == u64(5));
+check(3, ushr(big, 4) == u32(250000000));
+check(4, above(u64(-2), 5));
+check(5, big > 5 and !(big < 5));
+check(6, big / 2 == u32(2000000000));
+check(7, uthird(big) == u32(1333333333));
+check(8, big != u32(3000000000));
+// 64-bit constants compare whole, not by their low halves.
+check(9, i64(1099511627776) > i64(16));
+
+// Division by constants, both signs, against division by a variable.
+let samples: [i64, 10] = [0, 1, -1, 7, -7, 2147483647, -2147483648, 1000002, -1000004, 123456789];
+let seven: i32 = 7; let ten: i64 = -10; let prime: i64 = 1000003; let eight: i32 = 8;
+let i = 0;
+while i < samples.size => {
+    let x = i32(samples[i]);
+    check(20 + i, seventh(x) == x / seven);
+    check(30 + i, tenth(samples[i]) == samples[i] / ten);
+    check(40 + i, rest(samples[i]) == samples[i] % prime);
+    check(50 + i, eighth(x) == x / eight);
+    check(60 + i, low(x) == x % -eight);
+    check(70 + i, even(x) == ((x & 1) == 0));
+    i += 1;
+}
+
+// Floats in objects compare as numbers.
+let zero = 0.0;
+let nan = zero / zero;
+check(80, same(F { x: zero, y: f32(1.5) }, F { x: -zero, y: f32(1.5) }));
+check(81, !same(F { x: nan }, F { x: nan }));
+check(82, !less(nan, 1.0) and !less(1.0, nan) and differ(nan, nan) and less(-2.5, zero));
+
+// An array field that isn't given is zero up to its last byte, and no further.
+let bytes = Bytes { guard: 7, last: 9 };
+let k = 0;
+while k < 133 => { check(83, bytes.data[k] == 0); k += 1; }
+check(84, bytes.guard == 7 and bytes.last == 9);
+
+check(85, from(3, 10) == -7);
+check(86, count(100000, 0) == i64(5000050000));   // no stack needed per call
+
+// A field used, copied and changed keeps each object's own value.
+let p = Two { a: 1, b: 2 };
+let q = p;
+let addr = &q;
+addr->b = 20;
+p.a += q.b;
+check(87, p.a == 21 and p.b == 2 and q.a == 1 and q.b == 20);
+return failed;

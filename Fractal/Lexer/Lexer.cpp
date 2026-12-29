@@ -83,9 +83,10 @@ namespace Fractal {
 		while (true) {
 			switch (currentCharacter())
 			{
-				// If character is space or tab just advance
+				// Spaces, tabs and carriage returns are just skipped
 			case ' ':
 			case '\t':
+			case '\r': // Windows line ends: "\r\n"
 				advance();
 				break;
 				// In case of a newline, increase the current line index
@@ -104,9 +105,14 @@ namespace Fractal {
 				}
 				// Handle Multi-Line comments
 				else if (peek() == '*') {
+					Position opening = m_currentPosition;
+					opening.endIndex = opening.startIndex + 2;
+					advance(2); // so the '*' of "/*" can't also close it
 					while (true) {
-						if (currentCharacter() == '\0')
+						if ((size_t)m_currentSourceIndex >= m_sourceCode.size()) {
+							m_errorHandler->reportError({ "Unterminated comment: missing '*/'", opening });
 							return;
+						}
 						if (currentCharacter() == '*' && peek() == '/') {
 							advance(2);
 							break;

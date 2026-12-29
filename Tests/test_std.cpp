@@ -404,7 +404,7 @@ TEST_CASE("std: a program only contains the library code it uses") {
     if (!tools()) return;
     auto build = buildWithStd("pruned", "println(\"hi\");\nreturn 0;\n");
     REQUIRE(build.ok);
-    CHECK(build.assembly.find("println:") != std::string::npos);
+    CHECK(build.assembly.find("_printf") != std::string::npos);                // println, inlined
     CHECK(build.assembly.find("I64List") == std::string::npos);
     CHECK(build.assembly.find("readLine") == std::string::npos);
     CHECK(build.assembly.find("__fractal_bounds_error") == std::string::npos); // only used by dropped code

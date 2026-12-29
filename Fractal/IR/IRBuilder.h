@@ -137,7 +137,7 @@ private:
     IR::Value placeAddress(const Place& place, int64_t offset = 0);
     IR::Value newStackObject(int64_t bytes);
     // Copies `bytes` bytes (a multiple of 4) from `src` to `dst`.
-    void copyObject(const Place& dst, const Place& src, int64_t bytes);
+    void copyObject(const Place& dst, const Place& src, const TypePtr& type);
     // Gives every field of an object (or array of objects) of `type` that
     // has an initial value that value.
     void initializeObject(const Place& place, TypePtr type);

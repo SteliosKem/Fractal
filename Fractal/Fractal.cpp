@@ -27,19 +27,6 @@ public:
         return std::find(m_tokens.begin(), m_tokens.end(), option) != m_tokens.end();
     }
 
-    // Returns the first positional argument (one not consumed as a flag value
-    // and not starting with '-'). Used to pick out subcommands like `create`
-    // or `build`.
-    std::string positional(size_t index = 0) const {
-        size_t seen = 0;
-        for (const auto &t : m_tokens) {
-            if (!t.empty() && t[0] == '-') continue;
-            if (seen == index) return t;
-            ++seen;
-        }
-        return {};
-    }
-
 private:
     std::vector<std::string> m_tokens;
 };
@@ -49,6 +36,7 @@ void printUsage() {
         << "Fractal Command Usage:\n"
         << "  -h, --help                        Show this help\n"
         << "  -v, --verbose                     Dump tokens, AST, IR, and asm\n"
+        << "  --no-optimize                     Compile the code exactly as written (debugging)\n"
         << "  --no-regalloc                     Keep every value in memory (debugging)\n"
         << "  --no-bounds-checks                Don't check array indexes at runtime\n"
         << "  --diagnostics-format <text|json>  How errors and warnings are printed\n"
@@ -87,6 +75,7 @@ int main(int argc, char **argv) {
 
     Fractal::BuildOptions options;
     options.verbose = input.cmdOptionExists("-v") || input.cmdOptionExists("--verbose");
+    options.optimize = !input.cmdOptionExists("--no-optimize");
     options.registerAllocation = !input.cmdOptionExists("--no-regalloc");
     options.boundsChecks = !input.cmdOptionExists("--no-bounds-checks");
     options.jsonDiagnostics = input.cmdOptionExists("--json");
