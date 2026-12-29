@@ -79,7 +79,8 @@ ExpressionPtr SemanticAnalyzer::constantLiteral(const TypePtr& type, int64_t val
 // constant; its errors are reported at its definition.
 bool SemanticAnalyzer::declareConstant(const std::string& name, const Position& at) {
     auto it = m_constants.find(name);
-    if (it == m_constants.end() || m_globalTable.count(name) || m_checkedConstants.count(it->second)) return false;
+    if (it == m_constants.end() || m_globalTable.count(name)) return false;
+    if (m_checkedConstants.count(it->second) && !m_constantsInProgress.count(name)) return false;
     if (!m_constantsInProgress.insert(name).second) {
         m_errorHandler->reportError({"The value of constant '" + name + "' depends on itself", at});
         m_ok = false;
@@ -163,8 +164,9 @@ bool SemanticAnalyzer::arrangeArguments(ArgumentList& arguments, const Parameter
     if (!named) {
         if (arguments.size() >= count) return true;
         // Too few, and no defaults: compareArgsToParams() says how many.
+        const bool defaults = std::any_of(parameters.begin(), parameters.end(), [](const auto& p) { return p->defaultValue != nullptr; });
         for (size_t i = arguments.size(); i < count; i++)
-            if (!parameter(i).defaultValue) return true;
+            if (!parameter(i).defaultValue && !defaults) return true;
     }
 
     ArgumentList arranged(count);
@@ -798,11 +800,11 @@ void SemanticAnalyzer::visit(TryExpression& node) {
     const int64_t failure = returned ? returned->indexOf(option ? "None" : "Err") : -1;
     if (failure < 0)
         return fail(std::string("'?' returns ") + (option ? "None" : "the Err") + " to the caller, but "
-                    + m_currentFunctionLabel + " returns '" + returnType->typeName() + "'");
+                    + (m_lambda ? "this function" : "'" + m_functionNode->nameToken.value + "'") + " returns '" + returnType->typeName() + "'");
     const TypePtr &error = info->payloads[node.failure], &returnError = returned->payloads[(size_t)failure];
     if ((error || returnError) && !sameType(error, returnError))
         return fail("'?' would return an error of type '" + (error ? error->typeName() : "nothing") + "', but "
-                    + m_currentFunctionLabel + " returns '" + returnType->typeName() + "'");
+                    + (m_lambda ? "this function" : "'" + m_functionNode->nameToken.value + "'") + " returns '" + returnType->typeName() + "'");
     node.returnInfo = returned;
     node.returnFailure = (size_t)failure;
     node.expressionType = info->payloads[node.success];
@@ -864,6 +866,15 @@ void SemanticAnalyzer::visit(InterpolatedString& node) {
             end = "s";
         } else if (isPointerType(type)) {
             end = "p";
+        } else if (node.lenient) {
+            if (carryingEnum(type)) {
+                end = "s"; // the variant's name
+            } else {
+                part.text += "a " + type->typeName();
+                part.value = nullptr;
+                part.conversion.clear();
+                continue;
+            }
         } else {
             return fail("A '" + type->typeName() + "' can't be put in a string; use its "
                             + (isStructType(type) && !carryingEnum(type) ? "fields" : "parts"), at);

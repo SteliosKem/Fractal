@@ -3,6 +3,7 @@
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #include "Sequence.h"
+#include "Harness.h"
 #include "Utilities.h"
 
 #include "Analysis/SemanticAnalyzer.h"
@@ -13,6 +14,7 @@
 #include "Parser/Parser.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -198,13 +200,16 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             const BuildOptions &options,
                             ErrorHandler &errorHandler,
                             std::filesystem::path &produced,
-                            const std::vector<std::filesystem::path> &libraries = {}) {
+                            const std::vector<std::filesystem::path> &libraries = {},
+                            Harness *harness = nullptr) {
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
     codeGenerator.setRegisterAllocation(options.registerAllocation && !options.debugInfo);
     codeGenerator.setOptimize(options.optimize && !options.debugInfo);
     codeGenerator.setDebugInfo(options.debugInfo);
     codeGenerator.setBoundsChecks(options.boundsChecks);
+    codeGenerator.setContracts(options.contracts);
+    if (options.performanceNotes) codeGenerator.setPerformanceNotes({libraries.begin(), libraries.end()});
     codeGenerator.setSourceRoot(sourceRoot);
     IntelCodeEmission emitter{};
     const std::filesystem::path &sourceFile = sources.front();
@@ -235,7 +240,9 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 
     errorHandler.setStage(Stage::Analyzer);
     ProgramFile program;
-    if (!combineFiles(files, 0, program, &errorHandler)) return false;
+    size_t mainFile = 0;
+    if (harness && !harness->prepare(files, mainFile, errorHandler)) return false;
+    if (!combineFiles(files, mainFile, program, &errorHandler)) return false;
     if (!hasMain(program)) {
         Position start;
         start.sourceFilePath = sourceFile;
@@ -319,7 +326,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 // In JSON mode everything else written to stdout (e.g. -v dumps) goes to
 // stderr, so stdout holds only the JSON.
 template <typename Build>
-static bool runBuild(const BuildOptions &options, Build &&build) {
+static bool runBuild(const BuildOptions &options, Build &&build, std::string *document = nullptr) {
     ErrorHandler errorHandler;
     std::filesystem::path produced;
     if (options.symbols) errorHandler.enableSymbols();
@@ -330,7 +337,9 @@ static bool runBuild(const BuildOptions &options, Build &&build) {
     if (savedStdout) std::cout.rdbuf(savedStdout);
 
     if (options.jsonDiagnostics) {
-        std::cout << errorHandler.toJson(ok ? produced : std::filesystem::path{}) << std::flush;
+        const std::string text = errorHandler.toJson(ok ? produced : std::filesystem::path{});
+        if (document) *document = text; // the caller adds to it
+        else std::cout << text << std::flush;
     } else {
         errorHandler.outputWarnings();
         errorHandler.outputErrors();
@@ -339,7 +348,11 @@ static bool runBuild(const BuildOptions &options, Build &&build) {
     return ok;
 }
 
-bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &options) {
+// buildProject(), or with a harness the program it makes from the project,
+// built into `target`.
+static bool projectBuild(const std::filesystem::path &projectDir, const BuildOptions &options, Harness *harness,
+                         const std::filesystem::path &target, std::filesystem::path &output,
+                         std::string *document = nullptr) {
     return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
         std::filesystem::path configPath = projectDir / "build_config.json";
         if (!std::filesystem::exists(configPath)) {
@@ -402,7 +415,7 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
         std::vector<std::filesystem::path> sources{ mainFile };
         sources.insert(sources.end(), others.begin(), others.end());
 
-        std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
+        std::filesystem::path outDir = target.empty() ? projectDir / project.outPath / "intermediate" : target;
 
         std::vector<std::filesystem::path> libraries;
         if (options.standardLibrary.value_or(project.standardLibrary)) {
@@ -413,14 +426,21 @@ bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &o
                 return false;
             }
         }
-        return compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced,
-                               libraries);
-    });
+        bool ok = compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced,
+                                  libraries, harness);
+        output = produced;
+        return ok;
+    }, document);
 }
 
-bool buildSingleFile(const std::filesystem::path &sourceFile,
-                     const std::filesystem::path &outDir,
-                     const BuildOptions &options) {
+bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &options) {
+    std::filesystem::path output;
+    return projectBuild(projectDir, options, nullptr, {}, output);
+}
+
+static bool fileBuild(const std::filesystem::path &sourceFile, const std::filesystem::path &outDir,
+                      const BuildOptions &options, Harness *harness, std::filesystem::path &output,
+                      std::string *document = nullptr) {
     return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
         if (!std::filesystem::exists(sourceFile)) {
             errorHandler.reportError(
@@ -444,9 +464,78 @@ bool buildSingleFile(const std::filesystem::path &sourceFile,
                 return false;
             }
         }
-        return compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced,
-                               libraries);
-    });
+        bool ok = compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced,
+                                  libraries, harness);
+        output = produced;
+        return ok;
+    }, document);
+}
+
+bool buildSingleFile(const std::filesystem::path &sourceFile,
+                     const std::filesystem::path &outDir,
+                     const BuildOptions &options) {
+    std::filesystem::path output;
+    return fileBuild(sourceFile, outDir, options, nullptr, output);
+}
+
+// -- Fractal run / Fractal test ------------------------------------------------
+
+namespace {
+
+// A folder for a program that is only built to be run, removed afterwards.
+class TemporaryFolder {
+public:
+    TemporaryFolder() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        m_path = std::filesystem::temp_directory_path() / ("fractal-run-" + std::to_string(stamp));
+        std::filesystem::create_directories(m_path);
+    }
+    ~TemporaryFolder() {
+        std::error_code ec;
+        std::filesystem::remove_all(m_path, ec);
+    }
+    const std::filesystem::path &path() const { return m_path; }
+private:
+    std::filesystem::path m_path;
+};
+
+} // namespace
+
+int runProgram(const std::filesystem::path &sourceFile, const std::vector<std::string> &arguments,
+               BuildOptions options) {
+    options.checkOnly = false;
+    TemporaryFolder folder;
+    std::filesystem::path program;
+    if (sourceFile.empty()) {
+        if (!arguments.empty()) {
+            std::cerr << "A project's program takes no arguments; name a file whose 'expects' describes them\n";
+            return EXIT_FAILURE;
+        }
+        if (!projectBuild(std::filesystem::current_path(), options, nullptr, {}, program)) return EXIT_FAILURE;
+    } else {
+        if (!options.standardLibrary) options.standardLibrary = !declaresExternals(sourceFile);
+        RunHarness harness(sourceFile, arguments, folder.path());
+        if (!fileBuild(sourceFile, folder.path(), options, &harness, program)) return EXIT_FAILURE;
+    }
+    std::cout << std::flush;
+    return runExecutable(program);
+}
+
+int testProgram(const std::filesystem::path &sourceFile, BuildOptions options) {
+    options.checkOnly = false;
+    TemporaryFolder folder;
+    std::filesystem::path program;
+    std::string document;
+    TestHarness harness(folder.path());
+    bool built;
+    if (sourceFile.empty()) {
+        built = projectBuild(std::filesystem::current_path(), options, &harness, folder.path(), program, &document);
+    } else {
+        if (!options.standardLibrary) options.standardLibrary = !declaresExternals(sourceFile);
+        built = fileBuild(sourceFile, folder.path(), options, &harness, program, &document);
+    }
+    if (built) harness.run(program);
+    return harness.report(built, options.jsonDiagnostics ? &document : nullptr);
 }
 
 } // namespace Fractal

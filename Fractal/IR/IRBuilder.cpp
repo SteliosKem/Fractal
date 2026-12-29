@@ -6,6 +6,7 @@
 #include <set>
 #include <functional>
 #include "IRBuilder.h"
+#include "Analysis/AnalyzerHelpers.h"
 #include "Analysis/BoundsCheckElimination.h"
 
 #include <algorithm>
@@ -98,7 +99,13 @@ static Instruction jump(Op op, const std::string& label, Value a = {}) {
 
 void IRBuilder::emit(Instruction instruction) {
     instruction.line = m_line;
+    if (!instruction.origin) instruction.origin = m_origin;
     if (m_function) m_function->body.push_back(std::move(instruction));
+}
+
+uint32_t IRBuilder::newOrigin(IR::Origin::Kind kind, const Position& at, const std::string& reason) {
+    m_program.origins.push_back({kind, at, reason});
+    return (uint32_t)m_program.origins.size();
 }
 
 // How line markers name `path`: relative to the source folder when it is
@@ -393,7 +400,7 @@ void IRBuilder::visit(VariableDefinition& node) {
                 generate(call);
             } else {
                 copyObject({object, {}}, placeOf(node.initializer.get()),
-                           node.variableType);
+                           node.variableType, node.nameToken.position);
             }
         } else {
             initializeObject({object, {}}, node.variableType);
@@ -876,7 +883,7 @@ void IRBuilder::visit(Assignment& node) {
     if (isAggregateType(node.left->expressionType)) {
         Place src = placeOf(node.right.get());
         Place dst = placeOf(node.left.get());
-        copyObject(dst, src, node.left->expressionType);
+        copyObject(dst, src, node.left->expressionType, node.operatorToken.position);
         m_result = placeAddress(dst);
         return;
     }
@@ -991,6 +998,8 @@ void IRBuilder::buildCall(Call& node) {
 
     Instruction in = make(Op::Call);
     in.label = node.funcToken.value;
+    if (!node.calleeExternal)
+        in.origin = newOrigin(IR::Origin::Kind::Call, node.funcToken.position, node.funcToken.value);
     // A function value: its record starts with the code's address, and is
     // passed as a last argument (functions that capture nothing ignore it).
     Value record;
@@ -1065,7 +1074,7 @@ void IRBuilder::addExternal(const std::string& name) {
         externals.push_back(name);
 }
 
-void IRBuilder::emitBoundsCheck(const Value& index, const Value& size, const Position& pos) {
+void IRBuilder::emitBoundsCheck(const Value& index, const Value& size, const Position& pos, const std::string& reason) {
     std::string ok = newLabel("InBounds");
 
     // One unsigned comparison also rejects negative indexes. The compare and
@@ -1089,6 +1098,7 @@ void IRBuilder::emitBoundsCheck(const Value& index, const Value& size, const Pos
     // Never returns, so values live at `ok` are not considered live across
     // this call (they keep their caller-saved registers).
     call.noReturn = true;
+    call.origin = newOrigin(IR::Origin::Kind::Check, pos, reason);
     emit(std::move(call));
     emit(jump(Op::Label, ok));
 }
@@ -1251,7 +1261,7 @@ Value IRBuilder::address(Expression* lvalue) {
             Value size = arraySize(index->expr.get());
             if (!size) return {};
             if (!(offset.isConstant() && size.isConstant()))
-                emitBoundsCheck(offset, size, index->bracketToken.position);
+                emitBoundsCheck(offset, size, index->bracketToken.position, index->checkReason);
         }
 
         int64_t elementBytes = typeByteSize(index->expressionType);
@@ -1415,8 +1425,16 @@ static bool scalarPieces(const TypePtr& type, int64_t base, std::vector<std::pai
     return true;
 }
 
-void IRBuilder::copyObject(const Place& dst, const Place& src, const TypePtr& type) {
+void IRBuilder::copyObject(const Place& dst, const Place& src, const TypePtr& type, const Position& at) {
     const int64_t bytes = typeByteSize(type);
+    struct RestoreOrigin {
+        uint32_t &origin, saved;
+        ~RestoreOrigin() { origin = saved; }
+    } restore{m_origin, m_origin};
+    if (bytes >= 64 && at.line)
+        m_origin = newOrigin(IR::Origin::Kind::Copy, at,
+                             "This copies " + std::to_string(bytes) + " bytes on every turn of a loop"
+                                 + (isStructType(type) ? "; a pointer '(" + type->typeName() + ")' would copy 8" : ""));
     if ((!dst.stack && !dst.address) || (!src.stack && !src.address)) return;
     if (dst.stack && src.stack && dst.stack.id == src.stack.id && dst.stack.offset == src.stack.offset)
         return; // `p = p`
@@ -1540,7 +1558,7 @@ Value IRBuilder::objectArgument(Expression* argument, TypePtr type) {
         || dynamic_cast<ObjectLiteral*>(argument) || dynamic_cast<EnumValue*>(argument))
         return placeAddress(placeOf(argument)); // already a fresh object
     Value copy = newStackObject(typeByteSize(type));
-    copyObject({copy, {}}, placeOf(argument), type);
+    copyObject({copy, {}}, placeOf(argument), type, exprPosition(argument));
     return placeAddress({copy, {}});
 }
 
@@ -1611,7 +1629,7 @@ void IRBuilder::storeValue(const Place& place, Expression* value, TypePtr type) 
             generate(call);
             return;
         }
-        copyObject(place, placeOf(value), type);
+        copyObject(place, placeOf(value), type, exprPosition(value));
         return;
     }
     Value v = generate(value);

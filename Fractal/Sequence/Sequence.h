@@ -29,6 +29,10 @@ namespace Fractal {
         bool optimize{ true };           // false: the IR exactly as built
         bool registerAllocation{ true }; // false: every temp in a stack slot
         bool boundsChecks{ true };       // check array indexes at runtime
+        bool contracts{ true };          // check `where` conditions at runtime
+        // Report what costs time in the program's loops, and why (as
+        // warnings-like "hints"); needs `optimize`.
+        bool performanceNotes{ false };
         // Print every diagnostic as one JSON document on stdout instead of
         // text on stderr (all other stdout output moves to stderr).
         bool jsonDiagnostics{ false };
@@ -65,4 +69,14 @@ namespace Fractal {
     bool buildSingleFile(const std::filesystem::path& sourceFile,
                          const std::filesystem::path& outDir,
                          const BuildOptions& options = {});
+
+    // `Fractal run`: builds and runs `sourceFile` (empty: the project in the
+    // current folder), passing `arguments` to its `expects`, and prints what
+    // its code returns. Returns the program's exit code.
+    int runProgram(const std::filesystem::path& sourceFile, const std::vector<std::string>& arguments,
+                   BuildOptions options);
+
+    // `Fractal test`: runs every `example` in the file (empty: the project)
+    // and prints which hold. Returns 0 if all do.
+    int testProgram(const std::filesystem::path& sourceFile, BuildOptions options);
 }

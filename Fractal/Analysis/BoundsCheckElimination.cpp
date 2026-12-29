@@ -411,6 +411,23 @@ private:
         return lower && upper;
     }
 
+    // Why proven() is false, in the source's terms.
+    std::string whyNot(IndexExpression& access, const std::vector<Fact>& facts) const {
+        const std::string index = nameOf(access.index.get());
+        const std::string shown = "'" + index.substr(0, index.find('.')) + "'";
+        auto* base = dynamic_cast<Identifier*>(access.expr.get());
+        const std::string size = base ? base->idToken.value.substr(0, base->idToken.value.find('.')) + ".size" : "the array's size";
+        if (index.empty())
+            return "the index is computed here, and only a variable's range is followed; with `let k = ...;`, a test "
+                   "`k >= 0 and k < " + size + "` before it lets the check go";
+        if (m_globals.count(index)) return shown + " is a global, which other functions may change; copy it to a local variable";
+        if (!trackable(index)) return shown + " can change through its address";
+        bool lower = neverNegative(index);
+        for (const Fact& f : facts) lower |= f.index == index && f.kind == Fact::Lower;
+        if (!lower) return "nothing shows that " + shown + " isn't negative; start it at 0 or test `>= 0`";
+        return "nothing shows that " + shown + " stays below " + size + "; loop with `for i in 0.." + size + "`, or test `< " + size + "`";
+    }
+
     // Walk 1: an i32 step is guarded if the facts at that point keep its
     // result within 32 bits.
     void noteSteps(Expression* e, const std::vector<Fact>& facts) {
@@ -456,7 +473,10 @@ private:
             return;
         }
         if (auto* access = dynamic_cast<IndexExpression*>(e))
-            if (proven(*access, facts)) access->provenInBounds = true;
+            if (isArrayType(access->expr->expressionType)) {
+                if (proven(*access, facts)) access->provenInBounds = true;
+                else access->checkReason = whyNot(*access, facts);
+            }
         for (Expression* child : children(e)) expression(child, facts);
     }
 

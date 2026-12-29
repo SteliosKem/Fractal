@@ -17,6 +17,9 @@
 #include "Error/Error.h"
 #include "IR/IR.h"
 #include "Instructions.h"
+#include <filesystem>
+#include <optional>
+#include <set>
 #include "Parser/Nodes.h"
 #include "RegisterAllocator.h"
 
@@ -72,6 +75,9 @@ public:
     void setDebugInfo(bool enabled) { m_debugInfo = enabled; }
     // Runtime array bounds checks (`Fractal --no-bounds-checks` turns off).
     void setBoundsChecks(bool enabled) { m_boundsChecks = enabled; }
+    void setContracts(bool enabled) { m_contracts = enabled; }
+    // Report what costs time in loops, except in `library` files.
+    void setPerformanceNotes(std::set<std::filesystem::path> library) { m_performanceNotes = std::move(library); }
     // Line markers name files relative to this folder; empty: by file name.
     void setSourceRoot(const std::filesystem::path& root) { m_sourceRoot = root; }
     // Each function's variables and where they live (`Fractal -g`).
@@ -182,6 +188,8 @@ private:
     bool m_registerAllocation{ true };
     bool m_optimize{ true };
     bool m_boundsChecks{ true };
+    bool m_contracts{ true };
+    std::optional<std::set<std::filesystem::path>> m_performanceNotes;
     std::filesystem::path m_sourceRoot{};
     std::string m_allocationSummary{};
 

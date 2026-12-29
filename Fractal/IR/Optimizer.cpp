@@ -1541,6 +1541,25 @@ bool loopTailCalls(Function& f, Labels& labels) {
     return true;
 }
 
+struct CalleeCost {
+    size_t size{ 0 };     // instructions
+    int64_t objects{ 0 }; // bytes of local objects
+    bool recursive{ false };
+};
+
+CalleeCost costOf(const Function& callee) {
+    CalleeCost cost;
+    for (const auto& in : callee.body) {
+        cost.recursive |= in.op == Op::Call && in.label == callee.name;
+        if (in.op != Op::Label && in.op != Op::StringAddress && !(in.op == Op::Call && in.noReturn)) cost.size++;
+    }
+    for (int64_t bytes : callee.stackObjects) cost.objects += bytes;
+    return cost;
+}
+
+constexpr int64_t MaxInlinedObjects = 512;
+size_t inlineLimit(int sites) { return sites == 1 ? 120 : 24; }
+
 class Inliner {
 public:
     Inliner(Program& program, Labels& labels) : program{ program }, labels{ labels } {
@@ -1572,16 +1591,10 @@ private:
     // Small enough that the call itself costs about as much, or called from
     // one place only.
     bool worthIt(const Function& callee) const {
-        size_t size = 0;
-        int64_t objects = 0;
-        for (const auto& in : callee.body) {
-            if (in.op == Op::Call && in.label == callee.name) return false; // recursive
-            if (in.op != Op::Label && in.op != Op::StringAddress && !(in.op == Op::Call && in.noReturn)) size++;
-        }
-        for (int64_t bytes : callee.stackObjects) objects += bytes;
-        if (objects > 512) return false;
+        const CalleeCost cost = costOf(callee);
         auto sites = callSites.find(callee.name);
-        return size <= (sites != callSites.end() && sites->second == 1 ? 120u : 24u);
+        return !cost.recursive && cost.objects <= MaxInlinedObjects
+            && cost.size <= inlineLimit(sites == callSites.end() ? 0 : sites->second);
     }
 
     static bool matches(const Instruction& call, const Function& callee) {
@@ -1761,6 +1774,18 @@ void dropUnused(Program& program) {
 }
 
 } // namespace
+
+std::string whyNotInlined(const Function& callee, int sites) {
+    const CalleeCost cost = costOf(callee);
+    if (cost.recursive) return "it calls itself, so its code can't be put in place of the call";
+    if (cost.objects > MaxInlinedObjects)
+        return "its local arrays and objects (" + std::to_string(cost.objects) + " bytes) are too large to put its code in place of the call";
+    if (cost.size > inlineLimit(sites))
+        return "it is too long (" + std::to_string(cost.size) + " instructions; up to " + std::to_string(inlineLimit(sites))
+            + (sites == 1 ? " for a function called in one place)" : " for a function called in several places)")
+            + " to put its code in place of the call";
+    return "its code couldn't be put in place of the call";
+}
 
 void optimize(Program& program) {
     Labels labels;

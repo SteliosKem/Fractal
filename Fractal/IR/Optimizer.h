@@ -32,6 +32,9 @@ namespace Fractal::IR {
 
 void optimize(Program& program);
 
+// Why calls of `callee`, called in `sites` places, stay calls.
+std::string whyNotInlined(const Function& callee, int sites);
+
 // Arithmetic shared with the CodeGenerator: `value`'s low `size` bytes,
 // sign- or zero-extended.
 int64_t signExtended(int64_t value, Size size);

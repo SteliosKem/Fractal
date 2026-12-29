@@ -6,6 +6,7 @@
 #include "IR/Flow.h"
 #include "IR/IRBuilder.h"
 #include "IR/Optimizer.h"
+#include "IR/PerformanceNotes.h"
 
 #include <algorithm>
 #include <bit>
@@ -111,6 +112,7 @@ namespace Fractal {
         // AST -> IR.
         IRBuilder::Options options;
         options.boundsChecks = m_boundsChecks;
+        options.contracts = m_contracts;
         options.reportWithDprintf = platform != Platform::Win;
         options.windowsABI = platform == Platform::Win;
         options.sourceRoot = m_sourceRoot;
@@ -118,6 +120,7 @@ namespace Fractal {
         m_ir = builder.build(program);
 
         if (m_optimize) IR::optimize(m_ir);
+        if (m_performanceNotes && m_errorHandler) IR::reportPerformance(m_ir, *m_performanceNotes, *m_errorHandler);
 
         // IR -> x86, one function at a time.
         for (const auto& function : m_ir.functions)

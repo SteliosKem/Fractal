@@ -47,6 +47,9 @@ std::vector<Value> IRBuilder::locationArguments(const Position& pos) {
 void IRBuilder::failWithMessage(const char* handler, const std::string& message, const Position& pos) {
     Instruction in = make(Op::Call);
     in.label = handler;
+    in.origin = newOrigin(IR::Origin::Kind::Check, pos, handler == ExtractErrorHandler
+        ? "extract() makes sure the value is that variant; a match arm that names the value (`Some(x) =>`) doesn't need to"
+        : "the condition isn't known to hold when the program is compiled");
     in.args = locationArguments(pos);
     in.args.push_back(stringAddress(message));
     in.noReturn = true;
@@ -191,6 +194,7 @@ Value IRBuilder::evaluateSlice(SliceExpression& node) {
             emit(jump(Op::Label, fail));
             Instruction in = make(Op::Call);
             in.label = SliceErrorHandler;
+            in.origin = newOrigin(IR::Origin::Kind::Check, node.bracketToken.position, "a slice must be inside its array");
             in.args = locationArguments(node.bracketToken.position);
             for (const Value& v : {from, to, size ? size : to}) in.args.push_back(v);
             in.noReturn = true;
@@ -282,8 +286,9 @@ Value IRBuilder::valueName(const Value& value, const TypePtr& type) {
         names = {{0, "false"}};
         otherwise = "true";
     } else {
-        for (const auto& [name, constant] : std::static_pointer_cast<const EnumType>(type)->info->values)
-            names.emplace_back(constant, name);
+        const EnumInfo* info = isEnumType(type) ? std::static_pointer_cast<const EnumType>(type)->info
+                                                : structLayout(type)->enumInfo;
+        for (const auto& [name, constant] : info->values) names.emplace_back(constant, name);
     }
     if (value.isConstant()) {
         for (const auto& [constant, name] : names)
@@ -319,9 +324,10 @@ void IRBuilder::interpolationArguments(InterpolatedString& node, std::string& fo
         if (!part.value) continue;
         format += part.conversion;
         const TypePtr& type = part.value->expressionType;
-        Value value = generate(part.value.get());
+        const bool variant = isStructType(type); // an enum carrying values: its tag
+        Value value = variant ? loadAt(placeOf(part.value.get()), 0, Size::DWord) : generate(part.value.get());
         if (!value) return;
-        if ((isBoolType(type) || isEnumType(type))) {
+        if (variant || isBoolType(type) || isEnumType(type)) {
             value = valueName(value, type);
         } else if (k + 2 < node.parts.size() && !value.isConstant()) { // a later part may change the variable
             Value copy = newTemp(value.size);
@@ -359,7 +365,11 @@ void IRBuilder::visit(InterpolatedString& node) {
     Value wide = newTemp(Size::QWord), bytes = newTemp(Size::QWord);
     emit(make(Op::SignExtend, wide, length));
     emit(make(Op::Add, bytes, wide, number(1)));
+    m_origin = newOrigin(IR::Origin::Kind::Allocation, node.position,
+                         "This makes a new string on every turn of a loop, which allocates memory; print it directly, "
+                         "or build the text with a StringBuilder");
     Value text = call("malloc", {bytes}, Size::QWord);
+    m_origin = 0;
     args[0] = text;
     args[1] = bytes;
     call("snprintf", args, Size::None, argFloat);
@@ -397,7 +407,13 @@ void IRBuilder::visit(LambdaExpression& node) {
 Value IRBuilder::closure(LambdaExpression& node, bool onStack) {
     Place record;
     if (onStack) record.stack = newStackObject(node.recordSize);
-    else record.address = call("malloc", {number(node.recordSize)}, Size::QWord);
+    else {
+        m_origin = newOrigin(IR::Origin::Kind::Allocation, node.token.position,
+                             "This allocates memory on every turn of a loop, to keep the variables this function uses "
+                             "from around it; make the function before the loop");
+        record.address = call("malloc", {number(node.recordSize)}, Size::QWord);
+        m_origin = 0;
+    }
     auto store = [&](int64_t offset, const Value& value) {
         if (record.stack) emit(make(Op::Copy, Value::makeStackObject(record.stack.id, offset, value.size), value));
         else emit(make(Op::Store, {}, placeAddress(record, offset), value));

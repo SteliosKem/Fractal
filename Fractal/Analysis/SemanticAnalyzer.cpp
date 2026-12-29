@@ -47,6 +47,7 @@ static bool isSideEffecting(Expression* e) {
     return dynamic_cast<Call*>(e)
         || dynamic_cast<MemberAccess*>(e)
         || dynamic_cast<TryExpression*>(e)
+        || (dynamic_cast<InterpolatedString*>(e) && static_cast<InterpolatedString*>(e)->printed)
         || dynamic_cast<Assignment*>(e);
 }
 
@@ -2771,7 +2772,7 @@ bool SemanticAnalyzer::analyzeParameters(const ParameterList& paramList) {
     // Source names and positions (nameToken.value is renamed below).
     std::vector<std::pair<std::string, Position>> seen;
     for (const auto& parameter : paramList) {
-        if (findNameGlobal(parameter->nameToken))
+        if (findNameGlobal(parameter->nameToken) && !m_libraryFiles.count(parameter->nameToken.position.sourceFilePath))
             m_errorHandler->reportWarning(
                 {"Parameter '" + parameter->nameToken.value + "' shadows a global name",
                  parameter->nameToken.position});

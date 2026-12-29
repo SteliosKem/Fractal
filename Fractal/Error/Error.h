@@ -58,7 +58,8 @@ namespace Fractal {
 
 	enum class ErrorType {
 		Error,
-		Warning
+		Warning,
+		Hint
 	};
 
 	class SymbolIndex;
@@ -73,6 +74,8 @@ namespace Fractal {
 
 		void reportError(const Error& error);
 		void reportWarning(const Error& error);
+		// Not a problem: what `--performance-notes` found.
+		void reportHint(const Error& error);
 		// Stage stamped on every diagnostic reported from now on.
 		void setStage(Stage stage) { m_stage = stage; }
 		void outputErrors() const;
@@ -100,6 +103,7 @@ namespace Fractal {
 	private:
 		std::vector<Error> m_errorList{};
 		std::vector<Error> m_warningList{};
+		std::vector<Error> m_hintList{};
 		Stage m_stage{ Stage::Build };
 		std::shared_ptr<SymbolIndex> m_symbols{};
 	};

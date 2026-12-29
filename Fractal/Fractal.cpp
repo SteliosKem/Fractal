@@ -31,6 +31,11 @@ private:
     std::vector<std::string> m_tokens;
 };
 
+// Options followed by a value.
+bool takesValue(const std::string &option) {
+    return option == "-f" || option == "-o" || option == "--std-path" || option == "--diagnostics-format" || option == "create";
+}
+
 void printUsage() {
     std::cout
         << "Fractal Command Usage:\n"
@@ -44,6 +49,8 @@ void printUsage() {
         << "  --json                            Same as --diagnostics-format json\n"
         << "  --check                           Only report errors and warnings: write\n"
         << "                                    no files, don't assemble or link\n"
+        << "  --no-contracts                    Don't check 'where' conditions at runtime\n"
+        << "  --performance-notes               Say what costs time in loops, and why\n"
         << "  -g                                Debug build: DWARF line table, every\n"
         << "                                    variable in memory, <name>.debug.json\n"
         << "  --symbols                         Add definitions, references and types\n"
@@ -54,6 +61,10 @@ void printUsage() {
         << "  --std-files                       Print the standard library's files, one per line\n"
         << "  create <project_name>             Create a project in the cwd\n"
         << "  build                             Build the project in the cwd\n"
+        << "  run                               Build and run the project in the cwd\n"
+        << "  run <file> [args...]              Run a file, with values for its 'expects'\n"
+        << "                                    (in order, or as --name value)\n"
+        << "  test [file]                       Check every 'example' (--json for editors)\n"
         << "  -f <file>                         Compile a single .frc file\n"
         << "  -f <file> -o <out_dir>            Compile to a custom output dir\n";
 }
@@ -64,6 +75,23 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         printUsage();
         return EXIT_SUCCESS;
+    }
+
+    // `run <file> args...`: what follows the file belongs to the program.
+    // Compiler options go before the file.
+    std::vector<std::string> programArguments;
+    std::string runFile;
+    bool running = false;
+    for (int i = 1; i < argc && !running; i++) {
+        if (std::string(argv[i]) != "run" || (i > 1 && std::string(argv[i - 1])[0] == '-' && takesValue(argv[i - 1]))) continue;
+        running = true;
+        int k = i + 1;
+        while (k < argc && argv[k][0] == '-') k += takesValue(argv[k]) ? 2 : 1;
+        if (k < argc) {
+            runFile = argv[k];
+            programArguments.assign(argv + k + 1, argv + argc);
+            argc = k;
+        }
     }
 
     InputParser input(argc, argv);
@@ -78,6 +106,8 @@ int main(int argc, char **argv) {
     options.optimize = !input.cmdOptionExists("--no-optimize");
     options.registerAllocation = !input.cmdOptionExists("--no-regalloc");
     options.boundsChecks = !input.cmdOptionExists("--no-bounds-checks");
+    options.contracts = !input.cmdOptionExists("--no-contracts");
+    options.performanceNotes = input.cmdOptionExists("--performance-notes");
     options.jsonDiagnostics = input.cmdOptionExists("--json");
     options.checkOnly = input.cmdOptionExists("--check");
     options.symbols = input.cmdOptionExists("--symbols");
@@ -110,6 +140,13 @@ int main(int argc, char **argv) {
         }
         for (const auto &file : files) std::cout << std::filesystem::absolute(file).string() << "\n";
         return EXIT_SUCCESS;
+    }
+
+    if (running) return Fractal::runProgram(runFile, programArguments, options);
+    if (input.cmdOptionExists("test")) {
+        std::string file = input.getCmdOption("test");
+        if (!file.empty() && file[0] == '-') file.clear();
+        return Fractal::testProgram(file, options);
     }
 
     const std::string projectName = input.getCmdOption("create");

@@ -87,6 +87,11 @@ namespace Fractal {
 		m_warningList.back().stage = m_stage;
 	}
 
+	void ErrorHandler::reportHint(const Error& error) {
+		m_hintList.push_back(error);
+		m_hintList.back().stage = m_stage;
+	}
+
 	void ErrorHandler::outputErrors() const {
 		for (const auto& error : m_errorList)
 			print(error, ErrorType::Error);
@@ -95,6 +100,8 @@ namespace Fractal {
 	void ErrorHandler::outputWarnings() const {
 		for (const auto& warning : m_warningList)
 			print(warning, ErrorType::Warning);
+		for (const auto& hint : m_hintList)
+			print(hint, ErrorType::Hint);
 	}
 
 	void ErrorHandler::outputSummary() const {
@@ -116,6 +123,7 @@ namespace Fractal {
 	void ErrorHandler::clearErrors() {
 		m_errorList.clear();
 		m_warningList.clear();
+		m_hintList.clear();
 	}
 
 	// Output format (file:line:column is 1-based, so editors can jump to it):
@@ -133,7 +141,7 @@ namespace Fractal {
 
 		std::string _color = type == ErrorType::Error ? color(Color::Red) : color(Color::LightBlue);
 		out << _color << attribute(Attribute::Underlined)
-			<< (type == ErrorType::Error ? "Error" : "Warning")
+			<< (type == ErrorType::Error ? "Error" : type == ErrorType::Warning ? "Warning" : "Performance")
 			<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
 		out << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
 		printSnippet(out, error.position, _color);
@@ -384,6 +392,7 @@ namespace Fractal {
 		std::vector<Entry> entries;
 		for (const Error& e : m_errorList) entries.push_back({ &e, "error" });
 		for (const Error& w : m_warningList) entries.push_back({ &w, "warning" });
+		for (const Error& h : m_hintList) entries.push_back({ &h, "hint" });
 		// Source order: diagnostics without a file first, then by file and offset.
 		std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
 			const Position& pa = a.error->position;

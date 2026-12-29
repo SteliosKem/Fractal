@@ -356,6 +356,8 @@ namespace Fractal {
 		// Set by eliminateBoundsChecks() when the access cannot be out of
 		// bounds; the IRBuilder then emits no runtime check.
 		bool provenInBounds{ false };
+		// Why it isn't, for --performance-notes.
+		std::string checkReason;
 	};
 
 	// `a[from..to]`: a view of some of an array's elements (its address and
@@ -434,6 +436,9 @@ namespace Fractal {
 		bool temporary{ false };
 		// Printed instead of made into a string (code the compiler writes).
 		bool printed{ false };
+		// A value that has no text is shown as its variant's or type's name
+		// instead of being an error (code the compiler writes).
+		bool lenient{ false };
 	};
 
 	class CastExpression : public Expression {

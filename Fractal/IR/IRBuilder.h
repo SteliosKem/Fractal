@@ -128,7 +128,7 @@ private:
     IR::Value arraySize(Expression* array);
 
     // `if index <u size goto ok; call handler(...) noreturn; ok:`
-    void emitBoundsCheck(const IR::Value& index, const IR::Value& size, const Position& pos);
+    void emitBoundsCheck(const IR::Value& index, const IR::Value& size, const Position& pos, const std::string& reason);
     // Adds the handler function (once, if any check was emitted).
     void addBoundsErrorHandler();
     void addExternal(const std::string& name);
@@ -153,7 +153,10 @@ private:
     IR::Value placeAddress(const Place& place, int64_t offset = 0);
     IR::Value newStackObject(int64_t bytes);
     // Copies `bytes` bytes (a multiple of 4) from `src` to `dst`.
-    void copyObject(const Place& dst, const Place& src, const TypePtr& type);
+    // `at`: where the source copies it (for --performance-notes).
+    void copyObject(const Place& dst, const Place& src, const TypePtr& type, const Position& at = {});
+    uint32_t newOrigin(IR::Origin::Kind kind, const Position& at, const std::string& reason);
+    uint32_t m_origin{ 0 }; // given to the instructions emitted
     // Gives every field of an object (or array of objects) of `type` that
     // has an initial value that value.
     void initializeObject(const Place& place, TypePtr type);

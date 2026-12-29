@@ -18,6 +18,7 @@
 #pragma once
 
 #include "Common.h"
+#include "Error/Position.h"
 
 #include <string>
 #include <unordered_map>
@@ -151,6 +152,7 @@ struct Instruction {
     bool floatResult{ false };
     bool noReturn{ false };   // Call: never returns (e.g. exit); ends the path
     uint32_t line{ 0 };       // source line it came from (0: generated, no line)
+    uint32_t origin{ 0 };     // 1 + an index into Program::origins (0: none)
     // Load / Store: the address is a + index * scale + disp. The builder
     // only uses `a`; the optimizer folds address arithmetic into the rest.
     Value index;
@@ -204,11 +206,19 @@ struct Function {
     std::vector<Instruction> body;
 };
 
+// Something in the source whose cost `--performance-notes` may report.
+struct Origin {
+    enum class Kind { Check, Call, Copy, Allocation } kind;
+    Position position;
+    std::string reason; // why it is there; for a Call, the function's name
+};
+
 struct Program {
     std::vector<Function> functions;
     std::vector<GlobalVariable> globals;
     std::unordered_map<std::string, std::string> strings; // contents -> label
     std::vector<std::string> externals;
+    std::vector<Origin> origins;
 };
 
 // Human-readable listing, printed by `Fractal -v`.
