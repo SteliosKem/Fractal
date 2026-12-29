@@ -15,9 +15,7 @@ and Intel assembly emitter are all in place. Currently targets:
 - `x86_64-intel-win` — Windows x86_64
 - `x86_64-intel-mac` — macOS x86_64
 
-Several language features are parsed but not yet fully lowered (e.g.
-floating-point arithmetic). See [Language Reference](#language-reference)
-for the current support matrix.
+See [Language Reference](#language-reference) for what the language has.
 
 ---
 
@@ -76,6 +74,10 @@ Use them with `cmake --preset <name>`.
 Fractal -h | --help                Show usage
 Fractal create <project_name>      Create a new Fractal project in the cwd
 Fractal build                      Build the project in the cwd
+Fractal run                        Build and run the project in the cwd
+Fractal run <file> [args...]       Run a file; the args are the values its `expects`
+                                   asks for, in order or as --name value
+Fractal test [file]                Run every `example` of the project or file
 Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
 
@@ -84,6 +86,8 @@ Options:
   --no-optimize          Compile the code exactly as written (debugging)
   --no-regalloc          Keep every value in memory (debugging)
   --no-bounds-checks     Don't check array indexes at runtime
+  --no-contracts         Don't check `where` conditions at runtime
+  --performance-notes    Say what still costs time in loops, and why
   --diagnostics-format <text|json>
                          How errors and warnings are reported (default text)
   --json                 Same as --diagnostics-format json
@@ -96,6 +100,20 @@ Options:
                          (default: the project's "Std"; off for -f)
   --std-path <dir>       Where the standard library is (also FRACTAL_STD_PATH)
 ```
+
+**`Fractal run`** prints what the file's code returns: with `expects(n: i32): i32;
+return n * n;` in `square.frc`, `Fractal run square.frc 5` prints 25. Arguments
+can be numbers, bools, text and enum values; a wrong or missing one shows the
+usage. Compiler options go before the file. `run <file>` and `test <file>` use
+the standard library unless the file declares C functions itself.
+
+**`Fractal test --json`** adds an `examples` array to the diagnostics document:
+`file`, `line`, `column`, `text`, `ran`, `passed`, and for failures `got` and
+`expected` (for `a == b`), `output` and `exitCode`.
+
+**`--performance-notes`** reports, for each loop of the optimized program, the
+index checks, large copies, allocations and function calls that remain, why, and
+what would remove them (in JSON: diagnostics with severity `hint`).
 
 ### Diagnostics
 
@@ -151,7 +169,7 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
 | `success` | `true` if an executable was produced. |
 | `output` | Absolute path of the produced executable, or `null`. |
 | `diagnostics` | Sorted: diagnostics without a file first, then by file and position. |
-| `severity` | `"error"` or `"warning"`. |
+| `severity` | `"error"`, `"warning"`, or `"hint"` (only with `--performance-notes`). |
 | `stage` | Which pass reported it: `lexer`, `parser`, `analyzer`, `codegen` or `build` (configuration, missing files, `nasm`/`gcc`). |
 | `file` | Absolute path, or `null` when the diagnostic has no location. Usually the source file; configuration errors point into `build_config.json`. |
 | `range` | `null` or `start`/`end`. `line` and `column` are 1-based; `offset` is a 0-based byte offset into the file. `end` is exclusive, so the range covers bytes `[start.offset, end.offset)`; it can be empty (e.g. "expected ';'" at end of file). Columns count bytes, and a tab counts as one. |
@@ -187,7 +205,7 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter, local and `example` (its text is the name). `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
@@ -507,8 +525,7 @@ let p = Box::<f64> { value: 2.5 };
   called on it. Errors inside a template's code name the instance: "In
   'largest<P>', made here".
 - Nesting works (`Box<Box<i32>>`: the `>>` closes both lists).
-- **Limitations:** methods can't have their own type parameters, and
-  generic definitions can't be `@external`.
+- Generic definitions can't be `@external`.
 
 ### Classes
 
@@ -661,6 +678,7 @@ To C functions, the platform's rules:
 // Control flow — note the `=>` after if/while conditions
 if cond => stmt else stmt
 while cond => stmt
+for i in 0..n => stmt       // also `for x in values`
 loop stmt                   // infinite loop
 break;
 continue;
@@ -757,14 +775,163 @@ error. Built-in types: `i8` … `u64`, `bool`, `f32`, `f64`.
 Constant expressions (global initializers, field initial values) can use
 every operator on literals, and conversions: `const FLAGS: i32 = 1 << 4 | 3;`.
 
+### Loops over ranges and values
+
+```frc
+for i in 0..n => total += i;        // 0 to n - 1; 0..=n includes n
+for x in values => println($"{x}"); // an array, a slice, or an object
+```
+
+The variable is an `i64` (a range) or a copy of each element, and can't be
+assigned. The ends of a range are evaluated once. An object works if its
+class has `size(): i64` and `operator [](index: i64)`, as `List`, `Deque` and
+`StrList` do. `break` and `continue` work as in `while`. Looping over an
+array needs no bounds checks.
+
+### Strings with values
+
+`$"{name} is {age}"` makes a string. `{{` and `}}` are the characters.
+A plain `"..."` never changes: braces are only special after `$`.
+
+| In braces | Shows |
+|---|---|
+| `{x}` | a number, `true` / `false`, a string, an enum value's name, a pointer |
+| `{x:.2}` | 2 decimals |
+| `{x:8}` `{x:<8}` `{x:05}` | at least 8 wide; aligned left; filled with zeros |
+| `{n:x}` `{b:c}` `{e:d}` | hexadecimal; a byte as a character; an enum's number |
+
+Written directly in `print` / `println` nothing is allocated, and a string
+passed to a library function that only reads it (`streq`, `writeFile`, ...) is
+freed after the call. Anywhere else the new string is yours: `free()` it.
+
+### Function values
+
+```frc
+fn apply(f: fn(i32): i32, x: i32): i32 { return f(x); }
+
+apply(triple, 5);                          // a function's name
+apply(fn(x: i32): i32 { return x + k; }, 5);
+list.map(fn(x) => x * 2);                  // types and result known from the call
+```
+
+- The type is `fn(i32, str): bool`; without `: T` it returns nothing.
+- `fn(x) => value` leaves out parameter types where the call gives them.
+- Variables from around it are **copied** when the function is made, and can't
+  be assigned inside; to change one, use a pointer to it. Inside a method,
+  `this` is a pointer, so fields can change. Objects with `destroy()` and
+  `[T]` parameters can't be copied in.
+- A function that uses such variables allocates memory for them, unless it's
+  only called, or passed to a function that only calls it. That memory isn't
+  freed; make such functions outside hot loops.
+- C functions take functions that use no variables from around them
+  (`qsort(&a[0], 4, 4, compare)`), without floats or objects as parameters.
+- Methods can have type parameters too: `public map<U>(f: fn(T): U): List<U>`.
+
+### Slices
+
+`a[1..3]`, `a[..n]`, `a[n..]` and `a[1..=3]` are parts of an array, a slice, a
+pointer or a string (a pointer needs an end). A slice is an array argument of any
+length (`sum(a[1..3])`), can be looped over, indexed, sliced and asked for its
+`.size`, and shares the original's memory. It can't be stored in a variable. A
+slice outside its array is an error, at compile time when known, else at run
+time (exit code 101).
+
+### `value?`
+
+In a function returning an `Option` or `Result`, `parse(text)?` is the value
+inside, or returns the `None` / `Err` to the caller:
+
+```frc
+fn sum(a: str, b: str): Option<i64> {
+    return Option.Some(tryParseInt(a)? + tryParseInt(b)?);
+}
+```
+
+It works on any enum with two variants of which one fails: `None`, or one
+named `Err`, whose type must be the same in both. It can't be used in the main
+file's code or in `defer`.
+
+### `defer`
+
+`defer free(p);` or `defer { ... }` runs at the end of the block it is in,
+however the block is left, last one first, together with `destroy()` calls. It
+must stand directly in a block and can't `return`, `break` out of it or use `?`.
+
+### Naming the value in `match`
+
+```frc
+match shape {
+    Circle(r) => println($"radius {r}");
+    Empty => ;
+}
+```
+
+### Operators for classes
+
+```frc
+class Vec {
+    public x: f64;
+    public init(x: f64) { this->x = x; }
+    public operator +(o: Vec): Vec { return Vec(x + o.x); }
+    public operator -(): Vec { return Vec(-x); }
+}
+```
+
+`+ - * / % & | ^ << >> == != < <= > >=` (one parameter), `- ! ~` (none),
+`[]` (the index) and `[]=` (the index and the value). `!=` uses `==` if it isn't
+defined, and `a += b` uses `+`.
+
+### Default and named arguments
+
+`fn box(width: i32, height: i32 = 1, label: str = "")` can be called as
+`box(4)` or `box(4, label: "x")`. Arguments run in the order of the parameters.
+Defaults can use global names only.
+
+### Contracts
+
+`fn half(n: i32 where n > 0): i32`, also in `expects`. A call that breaks the
+condition with values known at compile time is an error. Otherwise it is
+checked when the function starts: `main.frc:2:22: 'half' requires n > 0 (for
+'n')`, exit code 103. The compiler relies on it: with `where i >= 0 and i <
+a.size`, `a[i]` needs no check of its own. `--no-contracts` leaves the checks out.
+
+### Units
+
+```frc
+let d: f64<m> = 100.0;
+let t: f64<s> = 9.58;
+let v = d / t;                 // f64<m/s>
+let g: f64<m/s^2> = 9.81;
+```
+
+Any name is a unit. `+ -` and comparisons need the same unit, `*` and `/`
+combine them, and a number written out takes the unit that is needed.
+`f64<m>(x)` gives a plain value a unit, `f64(d)` removes it. A conversion
+between units doesn't scale: divide by a constant, `const KM: f64<m/km> = 1000.0;`.
+Units exist only while compiling; they cost nothing at run time.
+
+### Constants and number literals
+
+Constants can use other constants, in any order, also as array sizes
+(`const SIZE: i32 = ROWS * COLS; let a: [i32, SIZE];`). Numbers can be written
+`0xFF` and `1_000_000`.
+
+### Examples
+
+`example square(3) == 9;` inside `<define>` states something that must hold.
+`Fractal test` runs them all and shows what didn't; other builds only check
+that they compile. Each one that ends the program (a failed bounds check, a
+`panic`) counts as failed and the rest still run.
+
 ### Semantic rules
 
 - Functions and classes may be used before they are defined.
-- Variables (local and global) must be defined before use.
+- Variables must be defined before use (global constants in any order).
 - `const` variables must be initialized and cannot be assigned to.
 - A function with a return type must `return` on every path; falling off the
   end is an error. (`loop` without a `break` counts as never ending.)
-- Global variables are initialized with an integer constant (or `&null`).
+- Global variables are initialized with a constant: a number, bool, enum value
+  or `&null`, or an expression of constants. Strings aren't possible.
 - `if` / `while` conditions, `and`, `or` and `!` take numbers or pointers.
 - Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
   Pointers allow only the pointer arithmetic listed above.
@@ -909,6 +1076,10 @@ fn sum(t0.p:i64, t1.n:i32):
 Temps named after a variable (`t2.total`) are that variable; `stack0[8]` is
 byte 8 of a local array; `@name` is a global.
 
+A function value is the address of a record: the function's code address, then
+the variables it copied. Calling one is a `call` through that address, with the
+record as a hidden argument.
+
 #### Source line markers
 
 Every IR instruction records the line of the statement it came from. The IR
@@ -953,6 +1124,10 @@ source line (the bounds-check error handler) has no markers.
    output becomes the error's `detail`), and prints them once at the end as
    text or JSON
 
+`Fractal run` and `Fractal test` (`Harness.cpp`) add a generated file to the
+program, which reads the arguments and calls the file's code, or runs the
+examples, and build it in a temporary folder.
+
 ---
 
 ## Standard library
@@ -984,12 +1159,12 @@ the files in [`std/`](std) are compiled with the program:
 | Printing | `print`, `println`, `printInt`, `printlnInt`, `printFloat`, `printlnFloat`, `printBool`, `printlnBool`, `printChar`, `newline`; `eprint`, `eprintln` (standard error) |
 | Errors | `panic(message)` (prints `panic: …` to stderr, exits with 1), `assert(condition, message)` |
 | Math | `min`, `max`, `clamp`, `absolute`, `between`, `swap(&a, &b)` (generic: any number type); `sign`, `power`, `gcd`, `lcm`, `isqrt`, `isPrime`, `isEven`, `isOdd`, `factorial`, `fibonacci`, `digitCount`; `pi`, `toRadians`, `toDegrees`, `lerp`, `approxEqual`, `roundTo`; `sizeOf::<T>()` |
-| `Option<T>` | `enum Option<T> { Some(T), None }` with `isSome`, `isNone`, `unwrap`, `unwrapOr`, `expect` |
-| `Result<T, E>` | `enum Result<T, E> { Ok(T), Err(E) }` with `isOk`, `isErr`, `unwrapOk`, `unwrapErr`, `okOr`, `okValue` |
+| `Option<T>` | `enum Option<T> { Some(T), None }` with `isSome`, `isNone`, `unwrap`, `unwrapOr`, `expect`, `mapOption` |
+| `Result<T, E>` | `enum Result<T, E> { Ok(T), Err(E) }` with `isOk`, `isErr`, `unwrapOk`, `unwrapErr`, `okOr`, `okValue`, `mapResult` |
 | `Pair<A, B>`, `Triple<A, B, C>` | `Pair(1, "one")`: fields `first`, `second` (`third`); `swapped()` |
-| `List<T>` | a growable list: `push`, `pop`, `get`, `set`, `at` (an element's address), `first`, `last`, `insert`, `removeAt`, `remove`, `swap`, `indexOf`, `lastIndexOf`, `contains`, `countOf`, `sum`, `smallest`, `largest`, `reverse`, `sort` (quicksort), `isSorted`, `binarySearch`, `shuffle`, `fill`, `extend`, `copy`, `slice`, `dedup`, `equals`, `truncate`, `reserve`, `data`, `size`, `isEmpty`, `clear`, `release`; `listOf(array)`, `range(start, end)` |
+| `List<T>` | a growable list: `push`, `pop`, `get`, `set`, `at` (an element's address), `first`, `last`, `insert`, `removeAt`, `remove`, `swap`, `indexOf`, `lastIndexOf`, `contains`, `countOf`, `sum`, `smallest`, `largest`, `reverse`, `sort` (quicksort), `isSorted`, `binarySearch`, `shuffle`, `fill`, `extend`, `copy`, `slice`, `dedup`, `equals`, `truncate`, `reserve`, `data`, `list[i]`; with a function: `each`, `map`, `filter`, `reduce`, `find`, `any`, `all`, `sortBy` (keeps the order of equal values), `size`, `isEmpty`, `clear`, `release`; `listOf(array)`, `range(start, end)` |
 | `Stack<T>`, `Queue<T>`, `Deque<T>` | `push` / `pop` / `peek`; a deque: `pushFront`, `pushBack`, `popFront`, `popBack`, `front`, `back`, `get` (a ring buffer) |
-| `Map<K, V>`, `Set<T>` | hash tables for keys that are numbers, bools, characters, enums or pointers: `set`, `get` (an `Option`), `getOr`, `entry(key, initial)` (the value's address: `@counts.entry(k, 0) += 1;`), `has`, `remove`, `keyList`, `valueList`, `entries` (pairs); a set: `add`, `has`, `remove`, `items` |
+| `Map<K, V>`, `Set<T>` | hash tables for keys that are numbers, bools, characters, enums or pointers: `set`, `get` (an `Option`), `getOr`, `entry(key, initial)` (the value's address: `@counts.entry(k, 0) += 1;`), `map[key]` (panics if missing), `map[key] = value`, `each(fn(key, value))`, `has`, `remove`, `keyList`, `valueList`, `entries` (pairs); a set: `add`, `has`, `remove`, `items` |
 | `StrMap<V>`, `StrSet` | the same with text keys (compared by their text; the map keeps its own copies) |
 | Strings | `streq`, `startsWith`, `endsWith`, `contains`, `indexOf`, `lastIndexOf`, `indexOfChar`, `lastIndexOfChar`, `countOf`, `concat`, `repeat`, `prefix`, `substring`, `replace`, `split`, `lines`, `words`, `toUpper`, `toLower`, `capitalize`, `trim`, `trimStart`, `trimEnd`, `padLeft`, `padRight`, `reverseStr`, `isBlank`, `equalsIgnoreCase`; `intToStr`, `floatToStr`, `boolToStr`, `charToStr`, `parseInt`, `parseFloat`, `tryParseInt` / `tryParseFloat` (an `Option`); new strings: `free()` them |
 | Characters | `isDigit`, `isLetter`, `isAlphanumeric`, `isWhitespace`, `isUpper`, `isLower`, `toUpperChar`, `toLowerChar` |
@@ -999,15 +1174,14 @@ the files in [`std/`](std) are compiled with the program:
 | Input | `readLine(): Line` (`enum Line { Text(str), End }`), `readInt()`, `prompt(message)` |
 | Files | `readFile` (an `Option<str>`), `readLines`, `writeFile`, `appendFile`, `fileExists`, `deleteFile` |
 | Random, time | `randomInt(low, high)`, `randomFloat()`, `randomBool()`, `seedRandom()`, `seedRandomWith(seed)`, `now()`, `millis()`, `Stopwatch` |
-| Arrays | `arraySum`, `arrayMin`, `arrayMax`, `arrayIndexOf`, `arrayContains`, `reverseArray`, `fillArray`, `sortArray`, `isSortedArray`, `binarySearchArray` (any element type); `sumI32`, `sumI64`, `sortI32`, `sortI64` |
+| Arrays | `arraySum`, `arrayMin`, `arrayMax`, `arrayIndexOf`, `arrayContains`, `reverseArray`, `fillArray`, `sortArray`, `isSortedArray`, `binarySearchArray` (any element type); `eachOf`, `mapArray`, `reduceArray`, `sortArrayBy`; `sumI32`, `sumI64`, `sortI32`, `sortI64` |
 | C types | `class File { }`, C's `FILE`, used as `(File)` |
 
 ```frc
 let counts: StrMap<i64>;
 let ws = words("the cat and the dog");
-let i: i64 = 0;
-while i < ws.size() => { @counts.entry(ws.get(i), 0) += 1; i += 1; }
-printlnInt(counts.getOr("the", 0));        // 2
+for w in ws => @counts.entry(w, 0) += 1;
+println($"{counts["the"]}");              // 2
 
 let scores = listOf(values);               // values: an array
 scores.sort();
@@ -1057,17 +1231,20 @@ Fractal-1/
 ├── CMakePresets.json
 ├── std/                          # the standard library (--std)
 │   ├── c.frc                     # C functions, as <external> declarations
-│   └── std.frc                   # Fractal code built on them
+│   └── *.frc                     # Fractal code built on them
 ├── Fractal/                      # compiler source
 │   ├── Fractal.cpp               # CLI entry point
 │   ├── Common.h, Utilities.*     # shared helpers
 │   ├── Lexer/                    # tokens, lexer, language types
-│   ├── Parser/                   # AST nodes, Pratt parser
-│   ├── Analysis/                 # semantic analyzer
-│   ├── CodeGeneration/           # IR + code generator
+│   ├── Parser/                   # AST nodes, Pratt parser, merging files
+│   ├── Types/                    # language types
+│   ├── Analysis/                 # semantic analyzer, bounds-check elimination
+│   ├── IR/                       # three-address IR, optimizer, performance notes
+│   ├── CodeGeneration/           # x86-64 code generator, register allocator
 │   ├── CodeEmission/             # NASM assembly emitter
-│   ├── Sequence/                 # project / build orchestration
+│   ├── Sequence/                 # project / build orchestration, run and test
 │   └── Error/                    # error reporting
+├── Tests/                        # test suite: ctest -j 6
 └── Test/
     ├── build_config.json         # example project config
     └── src/test.frc              # example source

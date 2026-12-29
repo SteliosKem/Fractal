@@ -1,0 +1,27 @@
+16 16000 16001 {braces} 100%
+0 1 2 1 2 3 
+1,2,3,4,5,
+9 3 9 5
+4 6 true 6 true
+[4][6]
+9 1024 125
+4
+deferred in twice
+ok 22
+err negative
+err negative
+15 4
+50
+8
+work body
+defer B
+defer A 1
+destroy 1
+defer B
+defer A 9
+destroy 1
+Green 3.14    3.142| a 00010 10   | true
+owned 10
+g
+12
+exit 103

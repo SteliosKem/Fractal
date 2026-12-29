@@ -17,6 +17,7 @@ add_executable(fractal_tests
     test_symbols.cpp
     test_debug.cpp
     test_std.cpp
+    test_features.cpp
 )
 
 target_link_libraries(fractal_tests PRIVATE FractalCore)
@@ -26,6 +27,7 @@ target_include_directories(fractal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # regardless of where CTest is invoked from.
 target_compile_definitions(fractal_tests PRIVATE
     FRACTAL_TEST_PROGRAMS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/programs"
+    FRACTAL_TEST_FEATURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/features"
 )
 
 set_property(TARGET fractal_tests PROPERTY CXX_STANDARD 20)

@@ -482,6 +482,7 @@ std::vector<Note> SemanticAnalyzer::firstDefinedHere(const std::string& name, co
 // -- Symbols for editors (--symbols) ------------------------------------------
 
 int32_t SemanticAnalyzer::record(const std::string& key, SymbolDefinition definition) {
+    if (!definition.name.empty() && definition.name[0] == '$') return -1; // the compiler's own
     SymbolIndex* symbols = index();
     return symbols ? symbols->define(key, std::move(definition)) : -1;
 }
@@ -2947,6 +2948,14 @@ static bool holdsConstant(const TypePtr& type) {
 void SemanticAnalyzer::visit(VariableDefinition& node) {
     // A constant may have been checked already, where it was first used.
     if (node.isGlobal && !m_checkedConstants.insert(&node).second) return;
+    // While it is being checked, using it again is a cycle (declareConstant).
+    struct InProgress {
+        std::set<std::string>& names;
+        const std::string* name;
+        ~InProgress() { if (name) names.erase(*name); }
+    } inProgress{m_constantsInProgress, nullptr};
+    if (node.isGlobal && node.isConst && m_constantsInProgress.insert(node.nameToken.value).second)
+        inProgress.name = &node.nameToken.value;
     // Its entry in the symbol index (--symbols), once its type is known.
     auto recordVariable = [&](const std::string& key) -> int32_t {
         SymbolDefinition symbol{node.isGlobal ? (node.isConst ? "constant" : "global") : "local",

@@ -2459,3 +2459,70 @@ User time, best of 5, before and after (macOS, Rosetta):
   the register allocator.
 - **Faster runs:** the suite is split into 6 independent parts:
   `ctest -j 6`. `fractal_tests --filter TEXT` runs matching tests only.
+
+---
+
+# Loops, function values, slices, contracts, units and more
+
+The README's language reference describes each feature. This entry is about the
+decisions behind them, and how they're built.
+
+## Language
+
+| Feature | Decision |
+|---|---|
+| `for i in 0..n`, `for x in values` | The variable is constant and a copy. Works on classes with `size()` and `operator []`. |
+| `$"{x:.2}"` | Written with `$`, because existing strings (JSON, `printf`) contain braces. |
+| `fn(i32): bool`, `fn(x) => x * 2` | Outside variables are copied in, and assigning one is an error, since it wouldn't change the original. |
+| `a[1..3]` | Only an argument, loop or operand, never a variable: it can't outlive what it points into. |
+| `value?` | Works on any two-variant enum with `None`, or with `Ok` and `Err`, not only the library's. |
+| `defer` | Runs with `destroy()` calls, last first, after the returned value is computed. |
+| `Circle(r) =>` in `match` | Replaces `extract`, and needs no runtime check. |
+| `operator +`, `[]`, `[]=`, ... | `a += b` uses `+`, `!=` uses `==`. |
+| Default and named arguments | Defaults see global names only. |
+| `where` conditions | Checked by the function, not the caller, so every call is covered. Exit code 103. |
+| `f64<m/s>` | Units don't scale; a conversion is a division by a constant with a unit. |
+| Constants from constants | In any order, also as array sizes and enum values. A cycle is an error. |
+| `0xFF`, `1_000_000` | |
+| `example f(1) == 2;` | Compiled in every build, run by `Fractal test`. |
+| Methods with type parameters | `list.map(...)` needs them. |
+
+**Behaviour changes:** `for` and `defer` are statements now, `where`, `example`
+and `operator` have a meaning where they can appear, and new exit code 103.
+
+## Commands
+
+- **`Fractal run file.frc 5`** builds a command line from `expects`.
+- **`Fractal test`** runs the examples. One that ends the program counts as
+  failed; the rest run in a new process.
+- **`--performance-notes`** lists the checks, copies, allocations and calls
+  left in loops, and why.
+- **`--no-contracts`** leaves out `where` checks.
+
+## Standard library
+
+`List` has `each`, `map`, `filter`, `reduce`, `find`, `any`, `all`, `sortBy` and
+`[]`; `Deque`, `Map`, `StrMap`, `I64List` and `StrList` have `[]`. New:
+`mapOption`, `mapResult`, `eachOf`, `mapArray`, `reduceArray`, `sortArrayBy`.
+
+## How it's built
+
+- **Mostly in the analyzer** (`AnalyzerFeatures.cpp`): new syntax becomes
+  existing AST nodes, so the optimizer handles it like any other code. Variables
+  the compiler makes start with `$`, and `--symbols` leaves them out.
+- **Function values** are addresses of records. The back end gained calls
+  through an address; everything else about them is in `IRFeatures.cpp`.
+- **Contracts and `for`** feed bounds-check elimination.
+- **Units** are part of the number types and are gone before the IR.
+- **`run` and `test`** generate a file and compile it with the program
+  (`Harness.cpp`).
+
+## Tests: 431 → 445
+
+- **`test_features.cpp`** and `Tests/features/`: five programs with expected
+  output, each with and without the optimizer and the register allocator; the
+  errors; exit codes; `run`, `test`, notes and symbols.
+- **Outside the suite:** 76 random programs using the new syntax gave the same
+  output in four build variants; the compiler ran clean under the address and
+  undefined-behaviour sanitizers.
+- Not run on Windows.

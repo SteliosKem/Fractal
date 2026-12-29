@@ -1,0 +1,24 @@
+<define>
+const G: f64<m/s^2> = 9.81;
+const KM: f64<m/km> = 1000.0;
+class Car { public speed: f64<m/s>; public init(v: f64<m/s>) { speed = v; } public after(t: f64<s>): f64<m> { return speed * t; } }
+fn fall(t: f64<s>): f64<m> { return 0.5 * G * t * t; }
+fn total<T>(values: [T]): T { let r = T(0); for v in values => r += v; return r; }
+<!define>
+let d: f64<m> = 5.0;
+let t: f64<s> = 2.0;
+let v = d / t;
+let a: f64<m/s/s> = v / t;
+println($"{v} {a:.3} {fall(t)} {v * t == d} {d / d}");
+d += 10; d = d * 2 - 1.0; d *= 2;
+println($"{d} {d / KM} {max(d, 3.0)} {f64(d) + 1.0}");
+let n: i64<items> = 3;
+let price: f64<eur/items> = 2.5;
+let cost: f64<eur> = n * price;
+println($"{cost} {Car(3.0).after(t)}");
+let l: List<f64<m>>; l.push(1.5); l.push(2); l.push(d);
+let arr: [f64<s>, 2] = [1.0, 2.5];
+println($"{l.reduce(f64<m>(0), fn(a, x) => a + x)} {total(arr)} {-d < 0.0} {sqrt(f64(d))}");
+let f: f64<1/s> = 1.0 / t;
+println($"{f}");
+return 0;

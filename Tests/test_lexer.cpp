@@ -189,7 +189,7 @@ TEST_CASE("lexer: line numbers advance on newlines") {
 
 TEST_CASE("lexer: unknown character reports an error") {
     bool err;
-    auto tokens = lex("?", err, "unknown");
+    auto tokens = lex("`", err, "unknown");
     CHECK(err);
     (void)tokens;
 }

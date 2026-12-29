@@ -1,0 +1,34 @@
+<define>
+class P { public name: str; public age: i32; public init(n: str, a: i32) { name = n; age = a; } }
+class V { public x: i32; public init(x: i32) { this->x = x; } public operator +(o: V): V { return V(x + o.x); } }
+fn check(a: Option<i32>): Option<i32> { return Option.Some(a? + 1); }
+<!define>
+let l = listOf([5, 3, 8, 1]);
+l[0] += 10; l[1] = l[0] * 2;
+for x in l => print($"{x} ");
+println("");
+println($"{l.map(fn(x) => x * 10).reduce(0, fn(a, x) => a + x)} {l.filter(fn(x) => x > 5).size()}");
+match l.find(fn(x) => x % 2 == 0) { Some(v) => println($"{v}"); None => println("none"); }
+l.each(fn(x) { print($"<{x}>"); }); println("");
+let people: List<P>;
+people.push(P("Bo", 30)); people.push(P("Al", 25)); people.push(P("Cy", 30)); people.push(P("Di", 9)); people.push(P("Ed", 25));
+people.sortBy(fn(a, b) => a.age < b.age);
+for p in people => print($"{p.name}:{p.age} ");
+println($"{people.any(fn(p) => p.age > 29)} {people.all(fn(p) => p.age > 29)}");
+let m: StrMap<i64>;
+for w in split("a b a c b a", " ") => { if !m.has(w) => m[w] = 0; m[w] += 1; }
+println($"{m["a"]} {m["b"]} {m["c"]}");
+let total: i64 = 0;
+m.each(fn(k: str, v: i64) { print("."); });
+println("");
+let n: Map<i32, f64>;
+n[4] = 2.5; n[4] *= 2.0;
+println($"{n[4]}");
+let v = V(1); v += V(4); println($"{v.x}");
+println($"{unwrap(mapOption(check(Option.Some(4)), fn(x) => f64(x) / 2.0))} {isNone(check(Option.None))}");
+let arr: [i32, 4] = [4, 2, 9, 7];
+sortArrayBy(arr, fn(a, b) => a > b);
+for x in arr => print($"{x} ");
+println($"{reduceArray(arr, 0, fn(a, x) => a + x)}");
+println($"{l[99]}");
+return 0;

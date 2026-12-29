@@ -1,0 +1,28 @@
+<define>
+class Bag<T> {
+    private items: List<T>;
+    public add(v: T) { items.push(v); }
+    public size(): i64 { return items.size(); }
+    public operator [](i: i64): T { return items.get(i); }
+    public map<U>(f: fn(T): U): Bag<U> {
+        let r: Bag<U>;
+        for v in items.data()[..size()] => r.add(f(v));
+        return r;
+    }
+    public fold<A>(start: A, f: fn(A, T): A): A {
+        let a = start;
+        for i in 0..size() => a = f(a, items.get(i));
+        return a;
+    }
+    public total(): f64 { return fold(0.0, fn(a, b) => a + f64(b)); }
+}
+class Plain { public x: i32; public init(x: i32) { this->x = x; } public with<T>(v: T): Pair<i32, T> { return Pair(x, v); } }
+<!define>
+let b: Bag<i32>;
+for i in 1..=4 => b.add(i32(i));
+let c = b.map(fn(x) => x * 2).map(fn(x) => f64(x) / 4.0);
+for v in c => print($"{v} ");
+println("");
+println($"{b.fold(0, fn(a, x) => a + x)} {b.total()} {b.fold(1.5, fn(a, x) => a * f64(x))}");
+println($"{Plain(3).with("hi").second} {Plain(4).with::<f64>(2.5).second}");
+return 0;

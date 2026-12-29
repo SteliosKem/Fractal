@@ -1158,6 +1158,9 @@ void SemanticAnalyzer::visit(LambdaExpression& node) {
 // -- Examples ---------------------------------------------------------------------------------
 
 void SemanticAnalyzer::visit(ExampleDefinition& node) {
+    SymbolDefinition symbol{"example", node.text};
+    symbol.position = node.token.position;
+    record("", symbol);
     m_localStack.clear();
     pushScope();
     analyze(node.expression);

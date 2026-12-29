@@ -1,0 +1,116 @@
+<define>
+class Box {
+    public v: i64;
+    public name: str;
+    public init(v: i64) { this->v = v; name = "box"; }
+    public adder(): fn(i64): i64 { return fn(n: i64): i64 { return n + v; }; }
+}
+class Big { public a: [i64, 12]; public n: i64 = 7; }
+class Table {
+    private cells: [i32, 4];
+    public init() { for i in 0..4 => cells[i] = i32(i); }
+    public operator [](i: i64): i32 { return cells[i]; }
+    public operator []=(i: i64, v: i32) { cells[i] = v; }
+    public size(): i64 { return 4; }
+}
+class V { 
+    public x: f64;
+    public init(x: f64) { this->x = x; }
+    public operator -(): V { return V(-x); }
+    public operator *(k: f64): V { return V(x * k); }
+    public operator +(o: V): V { return V(x + o.x); }
+}
+enum Shape { Circle(f64), Square(Box), Empty }
+enum Err2 { Io(i32), Bad }
+fn each<T>(items: [T], f: fn(T)) { for i in items => f(i); }
+fn mapInto<T, U>(from: [T], to: [U], f: fn(T): U) { for i in 0..from.size => to[i] = f(from[i]); }
+fn sortBy<T>(items: [T], less: fn(T, T): bool) {
+    for i in 1..items.size => {
+        let j = i;
+        while j > 0 and less(items[j], items[j - 1]) => {
+            let t = items[j]; items[j] = items[j - 1]; items[j - 1] = t;
+            j -= 1;
+        }
+    }
+}
+fn big(n: i32): Result<Big, Err2> {
+    if n == 0 => return Result.Err(Err2.Io(42));
+    let b: Big;
+    for i in 0..12 => b.a[i] = i * n;
+    return Result.Ok(b);
+}
+fn useBig(n: i32): Result<i64, Err2> {
+    let total: i64 = big(n)?.n;
+    for v in big(n)?.a => total += v;
+    return Result.Ok(total);
+}
+fn firstOdd(a: [i64]): Option<i64> {
+    for v in a => if v % 2 != 0 => return Option.Some(v);
+    return Option.None;
+}
+fn plusOne(a: [i64]): Option<i64> { return Option.Some(firstOdd(a)? + 1); }
+fn describe(s: Shape): str {
+    match s {
+        Circle(r) => return $"circle {r:.1}";
+        Square(b) => return $"square {b.v} {b.name}";
+        Empty => return "empty";
+    }
+}
+fn compose(f: fn(i64): i64, g: fn(i64): i64): fn(i64): i64 { return fn(x: i64): i64 { return g(f(x)); }; }
+fn loops() {
+    for i in 0..3 => {
+        defer println($"end {i}");
+        if i == 1 => continue;
+        if i == 2 => break;
+        println($"body {i}");
+    }
+}
+fn fact(n: i64): i64 { if n < 2 => return 1; return n * fact(n - 1); }
+fn cmpI32(a: (null), b: (null)): i32 { let x: (i32) = a; let y: (i32) = b; return @x - @y; }
+@external
+fn qsort(base: (null), n: i64, size: i64, f: fn((null), (null)): i32);
+let counter: i32 = 0;
+fn bump(): i32 { counter += 1; return counter; }
+fn opt(a: i32, b: i32 = 5, c: str = "c"): i32 { println($"{a} {b} {c}"); return a; }
+<!define>
+let xs: [i64, 5] = [5, 2, 9, 1, 7];
+sortBy(xs, fn(a: i64, b: i64): bool { return a > b; });
+each(xs, fn(x: i64) { print($"{x} "); });
+println("");
+let strs: [f64, 5];
+mapInto(xs, strs, fn(x: i64): f64 { return f64(x) / 2.0; });
+for s in strs => print($"{s} ");
+println("");
+let offset: i64 = 100;
+each(xs[1..3], fn(x: i64) { print($"{x + offset} "); });
+println("");
+let b = Box(5);
+let f = b.adder();
+let g = compose(f, fact);
+println($"{f(1)} {g(-1)} {compose(fact, fact)(3)}");
+for n in 0..2 => match useBig(i32(n)) { Ok(t) => println($"big {t}"); Err(e) => match e { Io(c) => println($"io {c}"); Bad => println("bad"); } }
+match plusOne(xs[0..3]) { Some(x) => println($"some {x}"); None => println("none"); }
+let evens: [i64, 2] = [2, 4];
+match plusOne(evens) { Some(x) => println($"some {x}"); None => println("none"); }
+println(describe(Shape.Circle(2.5)));
+println(describe(Shape.Square(b)));
+println(describe(Shape.Empty));
+loops();
+let t: Table;
+t[2] = 40; t[2] = t[2] + 2; t[0] = t[2] - 1;
+for e in t => print($"{e} ");
+println("");
+let v = -(V(1.5) * 2.0) + V(1.0);
+println($"{v.x}");
+let q: [i32, 4] = [4, 1, 3, 2];
+qsort(&q[0], 4, 4, cmpI32);
+for e in q => print($"{e}");
+println("");
+opt(bump(), c: "z"); opt(c: "q", b: bump(), a: bump()); opt(1, 2);
+let p = &xs[0];
+println($"{p[1..3].size} {p[1..3][1]} {xs[1..4][1..].size}");
+let nested = fn(a: i64): fn(i64): i64 { return fn(c: i64): i64 { return a * c + offset; }; };
+println($"{nested(3)(4)}");
+let half: f32 = 0.5;
+println($"{half} {'x'} {'x':c} {u8(200)} {-1:x}");
+return 0;

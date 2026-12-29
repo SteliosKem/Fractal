@@ -178,8 +178,8 @@ TEST_CASE("parser: integer literal too large for 64 bits is an error, not a cras
     CHECK(!r.ok);
 }
 
-TEST_CASE("parser: array size must be an integer") {
-    auto r = parse("<define> fn main(): i32 { let a: [i32, x]; return 0; } <!define>",
+TEST_CASE("parser: array size must be an integer or a name") {
+    auto r = parse("<define> fn main(): i32 { let a: [i32, 1.5]; return 0; } <!define>",
                    "array_size");
     CHECK(!r.ok);
 }
@@ -580,8 +580,14 @@ TEST_CASE("parser: type arguments in types and expressions, and >> closing two l
     CHECK(object->typeArgs.size() == 1);
 }
 
-TEST_CASE("parser: methods can't have their own type parameters") {
+TEST_CASE("parser: a method with its own type parameters is a template") {
     auto r = parse("<define> class C { public f<T>(x: T) { } } <!define>", "generic_method");
-    CHECK(!r.ok);
-    CHECK(r.errors[0].message == "Methods can't have their own type parameters; give them to the class");
+    REQUIRE(r.ok);
+    auto *c = dynamic_cast<Fractal::ClassDefinition *>(r.program.definitions[0].get());
+    REQUIRE(c != nullptr);
+    REQUIRE(c->definitions.size() == (size_t)1);
+    auto *g = dynamic_cast<Fractal::GenericDefinition *>(c->definitions[0].first.get());
+    REQUIRE(g != nullptr);
+    CHECK_EQ(g->nameToken.value, "f");
+    CHECK_EQ(g->parameters.size(), (size_t)1);
 }
