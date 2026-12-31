@@ -153,14 +153,19 @@ private:
     IR::Value placeAddress(const Place& place, int64_t offset = 0);
     IR::Value newStackObject(int64_t bytes);
     // Copies `bytes` bytes (a multiple of 4) from `src` to `dst`.
+    // Its vtable pointer is its class's again (the source, reached through a
+    // pointer, may be an object of a class inheriting it).
     // `at`: where the source copies it (for --performance-notes).
     void copyObject(const Place& dst, const Place& src, const TypePtr& type, const Position& at = {});
     uint32_t newOrigin(IR::Origin::Kind kind, const Position& at, const std::string& reason);
     uint32_t m_origin{ 0 }; // given to the instructions emitted
+    void resetVtable(const Place& place, TypePtr type);
     // Gives every field of an object (or array of objects) of `type` that
     // has an initial value that value.
     void initializeObject(const Place& place, TypePtr type);
-    void storeConstant(const Place& place, int64_t offset, Size size, int64_t value);
+    // `symbol` not empty: stores that symbol's address (a vtable pointer).
+    void storeConstant(const Place& place, int64_t offset, Size size, int64_t value,
+                       const std::string& symbol = "");
     // Passes an object argument: a fresh copy's address (a call's result
     // is already a fresh object).
     IR::Value objectArgument(Expression* argument, TypePtr type);
@@ -245,7 +250,8 @@ private:
     // reverse order when the block ends, and by return / break / continue.
     struct Destructible {
         Place place;
-        std::string destroy; // "Class.destroy"
+        // "Class.destroy", then its ancestors' (StructLayout::destroyChain).
+        std::vector<std::string> destroy;
         Statement* deferred{ nullptr }; // a `defer`'s statement instead
     };
     std::vector<std::vector<Destructible>> m_destroyScopes;

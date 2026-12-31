@@ -1,0 +1,9 @@
+<define>
+fn main(): i32 {
+    let a: [i32, 3] = [1, 2, 3];
+    let sum = 0;
+    let i: u32 = 2;
+    while i >= 0 => { sum += a[i]; i -= 1; }
+    return sum;
+}
+<!define>

@@ -1,0 +1,8 @@
+<define>
+fn main(): i32 {
+    let a: [i32, 3] = [1, 2, 3];
+    let i: i64 = 4294967296;             // 0 as an i32, but not as an index
+    if i32(i) < 3 => return a[i];
+    return 0;
+}
+<!define>

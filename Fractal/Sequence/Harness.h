@@ -1,12 +1,14 @@
 // Harness.h
-// `Fractal run file args...` and `Fractal test`: each compiles the program
-// with a main program the compiler writes.
+// `Fractal run file args...` and the examples of `Fractal test`: each compiles
+// the program with code the compiler writes.
 // Copyright (c) 2025-present, Stylianos Kementzetzidis
 
 #pragma once
 #include "Common.h"
 #include "Error/Error.h"
 #include "Parser/Nodes.h"
+
+#include <functional>
 
 namespace Fractal {
 
@@ -39,27 +41,21 @@ private:
     std::filesystem::path m_folder; // for the source of the generated main program
 };
 
-// Runs every `example`. The program's own main code doesn't run.
+// Runs every `example` of a test build (BuildOptions::runTests): each becomes
+// a function, called by the program's `main` (see combineFiles) in a process
+// they share, started again after one that ends it.
 class TestHarness : public Harness {
 public:
-    explicit TestHarness(const std::filesystem::path& folder) : m_folder{ folder } {}
+    // `selected`: which examples to run, by their text.
+    explicit TestHarness(std::function<bool(const std::string&)> selected) : m_selected{ std::move(selected) } {}
     bool prepare(std::vector<ProgramFile>& files, size_t& mainFile, ErrorHandler& errorHandler) override;
-    // Runs the examples, starting again after one that ends the program.
     void run(const std::filesystem::path& program);
-    // Prints the results (`document`: the build's JSON, printed with them);
-    // returns the exit code.
-    int report(bool built, const std::string* document) const;
+    // Prints the failures and a count, if there are examples to run.
+    void report() const;
+    const std::vector<ExampleCase>& examples() const { return m_examples; }
 private:
-    struct Example {
-        std::string text;
-        Position position;
-        bool ran{ false }, passed{ false };
-        std::string got, expected; // for `a == b` that doesn't hold
-        std::string output;        // what it printed, such as a run-time error
-        int exitCode{ 0 };         // if it ended the program
-    };
-    std::filesystem::path m_folder;
-    std::vector<Example> m_examples;
+    std::function<bool(const std::string&)> m_selected;
+    std::vector<ExampleCase> m_examples;
 };
 
 } // namespace Fractal

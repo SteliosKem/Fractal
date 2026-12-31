@@ -13,6 +13,16 @@ set(FRACTAL_CORE_SOURCES
     Error/Position.h
     Error/Error.h
     Error/Error.cpp
+    Error/Codes.h
+    Error/Codes.cpp
+
+    Lsp/Keywords.h
+    Lsp/Keywords.cpp
+    Lsp/Server.h
+    Lsp/Server.cpp
+
+    Sequence/Packages.h
+    Sequence/Packages.cpp
 
     Lexer/Token.h
     Lexer/Lexer.h

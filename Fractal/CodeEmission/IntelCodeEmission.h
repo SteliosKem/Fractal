@@ -12,6 +12,8 @@ namespace Fractal {
 	// The assembly symbol for a function or global: escaped for NASM (generic
 	// instances like `List<i64>.push`), with `_` in front on macOS.
 	std::string assemblySymbol(const std::string& name, Platform platform);
+	// Whether NASM has its own meaning for `name`.
+	bool isNasmWord(const std::string& name);
 
 	class IntelCodeEmission : public CodeEmitter {
 	public:
@@ -21,8 +23,20 @@ namespace Fractal {
 		const std::string& output() const override;
 		// Debug info (`Fractal -g`): after each line marker, a NASM `%line`
 		// directive naming the absolute source file, so `nasm -g` writes a
-		// DWARF line table. Markers name files relative to `root`.
-		void setDebugLines(const std::filesystem::path& root) { m_debugRoot = root; m_debugLines = true; }
+		// DWARF line table. Markers name files relative to `root`, and files
+		// outside it (the standard library's, in `libraries`) by name.
+		void setDebugLines(const std::filesystem::path& root,
+		                   std::vector<std::filesystem::path> libraries = {}) {
+			m_debugRoot = root;
+			m_debugLibraries = std::move(libraries);
+			m_debugLines = true;
+		}
+		// The file on disk a line marker's name means (see setDebugLines).
+		std::filesystem::path debugPath(const std::string& file) const;
+		// Windows with debug info: the DWARF, as GNU assembler source to
+		// assemble and link with the program (`gcc x.o x.debug.s`); empty
+		// otherwise. See writeGasDwarf.
+		const std::string& debugAssembly() const;
 	private:
 		// -- FROM INSTRUCTION LIST --
 		void emitInstruction(const Instruction* instruction);
@@ -57,6 +71,7 @@ namespace Fractal {
 		// convention difference between PE/ELF and Mach-O is the leading
 		// underscore on every C symbol on Mac.
 		std::string mangle(const std::string& name) const;
+		int m_stackProbes{ 0 }; // labels made for large frames (Windows)
 
 		void write(const std::string& text);
 		void writeLine(const std::string& line);
@@ -75,6 +90,7 @@ namespace Fractal {
 		std::string m_output;
 		bool m_debugLines{ false };
 		std::filesystem::path m_debugRoot{};
+		std::vector<std::filesystem::path> m_debugLibraries{};
 		void writeSourceLine(uint32_t line, const std::string& file);
 
 		// DWARF line information written by the compiler itself (macOS). NASM's
@@ -103,6 +119,14 @@ namespace Fractal {
 		bool m_frameless{ false };
 		uint64_t m_stackAlloc{ 0 };
 		bool ownDwarf() const;
+		std::string debugAddressLabel();
+		void writeUnwindInfo();
+		// Windows: the DWARF as GNU assembler source (see debugAssembly).
+		std::string m_debugAssembly;
+		template <typename FileIndex>
+		void writeGasDwarf(const std::vector<const DebugFunction*>& functions,
+		                   const std::vector<std::string>& dirs, const std::vector<std::string>& files,
+		                   const std::vector<size_t>& fileDirs, FileIndex& fileIndex);
 		void writeDwarf();
 	};
 }

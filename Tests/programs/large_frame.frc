@@ -1,0 +1,10 @@
+<define>
+// 40000 bytes of locals: more than the stack's guard page on Windows.
+fn deep(a: i64, b: i64, c: i64, d: i64, e: i64): i64 {
+    let big: [i64, 5000];
+    big[0] = a + b + c + d + e;
+    return big[0];
+}
+fn page(n: i32): i32 { let one: [i32, 1024]; one[0] = n; return one[0]; }
+fn main(): i32 { return i32(deep(1, 2, 3, 4, 5)) + page(27); }   // 42
+<!define>

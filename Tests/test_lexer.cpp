@@ -187,6 +187,17 @@ TEST_CASE("lexer: line numbers advance on newlines") {
     CHECK_EQ((int)tokens[2].position.line, 3);
 }
 
+TEST_CASE("lexer: Windows (CRLF) line endings") {
+    bool err;
+    auto tokens = lex("a\r\nb // note\r\nc\r\n", err, "crlf");
+    CHECK(!err);
+    REQUIRE(tokens.size() == 4); // a b c EOF
+    CHECK_EQ(tokens[1].value, std::string("b"));
+    CHECK_EQ((int)tokens[0].position.line, 1);
+    CHECK_EQ((int)tokens[1].position.line, 2);
+    CHECK_EQ((int)tokens[2].position.line, 3);
+}
+
 TEST_CASE("lexer: unknown character reports an error") {
     bool err;
     auto tokens = lex("`", err, "unknown");
@@ -289,4 +300,28 @@ TEST_CASE("lexer: a comment that never ends is an error") {
     CHECK(err);
     lex("let a /**/ b /* c */", err, "closed_comment");
     CHECK(!err);
+}
+
+TEST_CASE("lexer: a character outside ASCII is reported whole, once") {
+    Fractal::ErrorHandler err;
+    auto path = writeSource("1 \xC3\xA9 \xE2\x80\x9C 2 \xF0\x9F\x99\x82 \x80", "non_ascii");
+    Fractal::Lexer lexer(&err);
+    CHECK(!lexer.analyze(path));
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    REQUIRE_EQ(err.errorCount(), (size_t)4);
+    std::string text;
+    for (const auto &e : err.errors()) text += e.message + "\n";
+    CHECK(text.find("Unknown character '\xC3\xA9'") != std::string::npos);
+    CHECK(text.find("Unknown character '\xE2\x80\x9C'") != std::string::npos);
+    CHECK(text.find("Unknown character '\xF0\x9F\x99\x82'") != std::string::npos);
+    CHECK(text.find("Unknown character '\\x80' (the file isn't UTF-8 text)") != std::string::npos);
+}
+
+TEST_CASE("lexer: a byte-order mark at the start of the file is skipped") {
+    bool err = false;
+    auto tokens = lex("\xEF\xBB\xBFreturn 1;", err, "bom");
+    CHECK(!err);
+    REQUIRE(!tokens.empty());
+    CHECK_EQ(tokens[0].value, std::string("return"));
 }

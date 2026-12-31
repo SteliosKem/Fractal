@@ -279,6 +279,7 @@ ExpressionPtr Parser::nud(const Token& token) {
         case IDENTIFIER:
             return expressionIdentifier(token);
         case THIS: // inside a method: the hidden pointer parameter
+        case SUPER: // `super.f(...)`: the parent's f, on this object
             return std::make_unique<Identifier>(token);
         case LEFT_BRACKET:
             return expressionArray(token);
@@ -1131,7 +1132,12 @@ DefinitionPtr Parser::parseDefinitionAt() {
         case CONST:    return definitionVariable(true);
         case CLASS:    return definitionClass();
         case ENUM:     return definitionEnum();
-        default:       return atWord("example") ? definitionExample() : nullptr;
+        // `test "name" { ... }` (`test` is a keyword only here).
+        case IDENTIFIER:
+            if (currentToken().value == "test" && peek().type == STRING_LITERAL)
+                return definitionTest();
+            return atWord("example") ? definitionExample() : nullptr;
+        default:       return nullptr;
     }
 }
 
@@ -1227,6 +1233,27 @@ DefinitionPtr Parser::classOperator() {
                       name.position });
     if (symbol == "-" && unary) function->nameToken.value = "operator-()"; // `-x`, not `x - y`
     return definition;
+}
+
+// test "name" { ... }: a function without parameters, run by `Fractal test`.
+DefinitionPtr Parser::definitionTest() {
+    Token keyword = currentToken();
+    advance();
+    Token name = currentToken();
+    advance();
+    if (name.value.empty()) reportError({ "A test needs a name", name.position });
+    if (!match(LEFT_BRACE)) {
+        reportError({ "Expected '{' and the test's code after its name", currentToken().position });
+        return nullptr;
+    }
+    // Errors about the whole test point at `test "name"`.
+    Token nameToken{ IDENTIFIER, "test", keyword.position };
+    nameToken.position.endIndex = name.position.endIndex;
+    auto function = std::make_unique<FunctionDefinition>(
+        nameToken, ParameterList{}, std::make_shared<FundamentalType>(BasicType::Null),
+        parseStatement());
+    function->testName = name.value;
+    return function;
 }
 
 DefinitionPtr Parser::definitionFunction() {
@@ -1381,7 +1408,22 @@ DefinitionPtr Parser::definitionClass() {
     Token* nameToken = &name;
     consume(IDENTIFIER, "Expected class name");
     genericParameters(name, GenericDefinition::Kind::Class);
-    consume(LEFT_BRACE, "Expected '{' after class name");
+
+    // `inherits Parent` (or a generic instance: `inherits List<i32>`).
+    TypePtr parentType;
+    if (match(INHERITS)) {
+        advance();
+        if (match(IDENTIFIER)) {
+            parentType = parseType();
+        } else {
+            reportError({ "Expected the parent class's name after 'inherits', found "
+                              + describe(currentToken()),
+                          currentToken().position });
+        }
+        consume(LEFT_BRACE, "Expected '{' after the parent class");
+    } else {
+        consume(LEFT_BRACE, "Expected '{' after class name");
+    }
 
     MemberList classMembers;
 
@@ -1390,8 +1432,24 @@ DefinitionPtr Parser::definitionClass() {
             ClassDecoration access = match(PUBLIC) ? ClassDecoration::Public : ClassDecoration::Private;
             const uint32_t line = currentToken().position.line;
             advance();
+            // `public virtual f()` / `public override f()`: methods only.
+            Token dispatch{};
+            if (match(VIRTUAL) || match(OVERRIDE)) {
+                dispatch = currentToken();
+                advance();
+            }
             DefinitionPtr def = classMember();
             if (def == nullptr) break;
+            if (dispatch.type != NO_TYPE) {
+                if (auto* method = dynamic_cast<FunctionDefinition*>(def.get())) {
+                    method->isVirtual = dispatch.type == VIRTUAL;
+                    method->isOverride = dispatch.type == OVERRIDE;
+                } else {
+                    reportError({ dynamic_cast<GenericDefinition*>(def.get())
+                                      ? "A method with type parameters can't be '" + dispatch.value + "'"
+                                      : "Only methods can be '" + dispatch.value + "'", dispatch.position });
+                }
+            }
             if (def->line == 0) def->line = line; // for line markers
             classMembers.push_back({ std::move(def), access });
         } else {
@@ -1404,7 +1462,7 @@ DefinitionPtr Parser::definitionClass() {
 
     consume(RIGHT_BRACE, "Expected '}'");
 
-    return std::make_unique<ClassDefinition>(*nameToken, std::move(classMembers));
+    return std::make_unique<ClassDefinition>(*nameToken, std::move(classMembers), std::move(parentType));
 }
 
 bool Parser::parse(const TokenList& tokens) {

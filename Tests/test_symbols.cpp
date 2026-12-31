@@ -284,3 +284,80 @@ TEST_CASE("symbols: enums with their layout, and variants with what they carry")
     CHECK(referenceAt(s, "app.frc", 8, 11) == "enumerator Num");   // a bare name in a match arm
     CHECK(referenceAt(s, "app.frc", 8, 35) == "enumerator Num");   // extract(Num)
 }
+
+TEST_CASE("symbols: a class's parent, and inherited members") {
+    bool ok = false;
+    const char *source =
+        "<define>\n"                                     // 1
+        "class P { public x: i64; }\n"                   // 2
+        "class C inherits P { }\n"                       // 3
+        "<!define>\n"                                    // 4
+        "let c: C;\n"                                    // 5
+        "return i32(c.x);\n";                            // 6
+    json doc = symbolsOf("inherits", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    const json *c = definition(s, "class", "C");
+    REQUIRE(c != nullptr);
+    CHECK((*c)["inherits"] == "P");
+    CHECK((*c)["layout"]["fields"][0]["name"] == "x");
+    const json *p = definition(s, "class", "P");
+    REQUIRE(p != nullptr);
+    CHECK(!p->contains("inherits"));
+    CHECK(referenceAt(s, "app.frc", 3, 18) == "class P");  // the parent's name
+    CHECK(referenceAt(s, "app.frc", 6, 14) == "field x");  // declared in P
+}
+
+TEST_CASE("symbols: /// doc comments above a definition") {
+    bool ok = false;
+    const char *source =
+        "<define>\n"
+        "/// A point.\n"
+        "///\n"
+        "///   Indented.\n"
+        "class P {\n"
+        "    /// Across.\n"
+        "    public x: i64;\n"
+        "}\n"
+        "// Just a comment.\n"
+        "fn plain(a: i64): i64 { return a; }\n"
+        "/// Twice.\r\n"
+        "fn twice(a: i64): i64 { return a * 2; }\n"
+        "<!define>\n"
+        "/// Kept.\n"
+        "let k = twice(plain(1));\n"
+        "return i32(k);\n";
+    json doc = symbolsOf("docs", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    const json &s = doc["symbols"];
+    const json *p = definition(s, "class", "P");
+    REQUIRE(p != nullptr);
+    CHECK((*p)["doc"] == "A point.\n\n  Indented.");
+    CHECK((*definition(s, "field", "x"))["doc"] == "Across.");
+    CHECK(!definition(s, "function", "plain")->contains("doc"));
+    CHECK((*definition(s, "function", "twice"))["doc"] == "Twice.");
+    CHECK(!definition(s, "parameter", "a")->contains("doc")); // its function's line
+    CHECK((*definition(s, "local", "k"))["doc"] == "Kept.");
+}
+
+TEST_CASE("symbols: a method names the one it overrides") {
+    const char *source =
+        "<define>\n"
+        "class A { public virtual f(): i32 { return 1; } }\n"
+        "class B inherits A { }\n"
+        "class C inherits B { public override f(): i32 { return 2; } }\n"
+        "<!define>\n"
+        "let c = C { };\n"
+        "return c.f();\n";
+    bool ok = false;
+    json doc = symbolsOf("overrides", {{"app.frc", source}}, ok);
+    REQUIRE(ok);
+    int base = -1, child = -1;
+    for (const json &d : doc["symbols"]["definitions"]) {
+        if (d["kind"] != "method") continue;
+        if (d["container"] == "A") { base = d["id"]; CHECK(!d.contains("overrides")); }
+        if (d["container"] == "C") child = d.value("overrides", -2);
+    }
+    CHECK(base >= 0);
+    CHECK_EQ(child, base);
+}

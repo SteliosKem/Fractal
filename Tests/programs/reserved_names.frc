@@ -1,0 +1,22 @@
+// Names NASM has its own meaning for: registers, sizes and directives.
+<external>
+fn abs(n: i32): i32;
+<!external>
+<define>
+let far: i32 = 1;
+let Section: i32 = 2;
+let dx: i32 = 3;
+let numbers: [i32, 2] = [4, 5];
+class Byte { public n: i32 = 6; public virtual at(): i32 { return n; } }
+fn to(n: i32): i32 { return n + 1; }
+fn r8(): i32 { return 7; }
+fn xmm0(): i32 { return 8; }
+fn static(): i32 { return 9; }
+fn wait(p: (i32)): i32 { @p += 1; return @p; }
+fn add(): i32 { return 0; }
+fn main(): i32 {
+    let b: Byte;
+    let rel = &b;
+    return far + Section + dx + numbers[1] + to(-1) + r8() + xmm0() + static() + wait(&far) + rel->at() + add() + abs(-2);  // 45
+}
+<!define>

@@ -77,9 +77,14 @@ Fractal build                      Build the project in the cwd
 Fractal run                        Build and run the project in the cwd
 Fractal run <file> [args...]       Run a file; the args are the values its `expects`
                                    asks for, in order or as --name value
-Fractal test [file]                Run every `example` of the project or file
+Fractal test                       Run the tests and examples of the project in the cwd
+Fractal test <file>                Run the tests and examples of a file
 Fractal -f <file>                  Compile a single .frc source file
 Fractal -f <file> -o <out>         Compile a single file to a custom output dir
+Fractal test -f <file> [-o <out>]  The same, keeping the test program like -f does
+Fractal explain <code>             What an error code (E0010, W0001) means
+Fractal explain --all              Every code (with --json: a JSON array)
+Fractal lsp                        A language server on stdin/stdout, for editors
 
 Options:
   -v, --verbose          Print tokens, AST, IR, register assignment and asm
@@ -91,6 +96,8 @@ Options:
   --diagnostics-format <text|json>
                          How errors and warnings are reported (default text)
   --json                 Same as --diagnostics-format json
+  --report <file>        Also write the JSON document to <file>; the text
+                         output stays (an editor's terminal shows the run)
   --check                Only report errors and warnings: write no files,
                          don't assemble or link (for editors)
   -g                     Debug build: a DWARF line table (nasm -g), every
@@ -99,17 +106,18 @@ Options:
   --std / --no-std       Compile with / without the standard library
                          (default: the project's "Std"; off for -f)
   --std-path <dir>       Where the standard library is (also FRACTAL_STD_PATH)
+  --filter <text>        Fractal test: only the tests whose name contains <text>
+                         and the examples whose code does
+  --exact                With --filter: only those that are exactly <text>
 ```
 
 **`Fractal run`** prints what the file's code returns: with `expects(n: i32): i32;
 return n * n;` in `square.frc`, `Fractal run square.frc 5` prints 25. Arguments
 can be numbers, bools, text and enum values; a wrong or missing one shows the
 usage. Compiler options go before the file. `run <file>` and `test <file>` use
-the standard library unless the file declares C functions itself.
-
-**`Fractal test --json`** adds an `examples` array to the diagnostics document:
-`file`, `line`, `column`, `text`, `ran`, `passed`, and for failures `got` and
-`expected` (for `a == b`), `output` and `exitCode`.
+the standard library unless the file declares C functions itself, and leave no
+files behind. `test -f <file>` works like `-f`: without the standard library
+unless `--std` is given, with the program written beside the file.
 
 **`--performance-notes`** reports, for each loop of the optimized program, the
 index checks, large copies, allocations and function calls that remain, why, and
@@ -121,6 +129,10 @@ By default errors and warnings go to stderr as text, located as
 `file:line:column` (1-based), with the line and the offending range
 underlined, any notes (e.g. where a duplicate name was first defined) and a
 summary line. Colors are used only on a terminal.
+
+Each error and warning has a code, shown as `Error[E0010]: Undefined name 'y'`.
+`Fractal explain E0010` (or `e10`) prints what it means, with an example and
+the usual fix; `Fractal explain --all` lists every code.
 
 #### Machine-readable diagnostics (JSON)
 
@@ -141,6 +153,7 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
       "severity": "error",
       "stage": "analyzer",
       "message": "Variable 'x' is already defined in local scope",
+      "code": "E0012",
       "file": "/abs/path/src/main.frc",
       "range": {
         "start": { "line": 4, "column": 9, "offset": 49 },
@@ -171,11 +184,14 @@ stderr instead. The exit code is still 0 on success and 1 on failure.
 | `diagnostics` | Sorted: diagnostics without a file first, then by file and position. |
 | `severity` | `"error"`, `"warning"`, or `"hint"` (only with `--performance-notes`). |
 | `stage` | Which pass reported it: `lexer`, `parser`, `analyzer`, `codegen` or `build` (configuration, missing files, `nasm`/`gcc`). |
+| `code` | The error code (`E0012`, `W0001`), or absent for a message without one. `Fractal explain <code> --json` gives `code`, `title` and `explanation`. |
 | `file` | Absolute path, or `null` when the diagnostic has no location. Usually the source file; configuration errors point into `build_config.json`. |
 | `range` | `null` or `start`/`end`. `line` and `column` are 1-based; `offset` is a 0-based byte offset into the file. `end` is exclusive, so the range covers bytes `[start.offset, end.offset)`; it can be empty (e.g. "expected ';'" at end of file). Columns count bytes, and a tab counts as one. |
 | `sourceLine` | The whole line `range.start` is on, without its line ending. |
 | `notes` | Related locations, each with `message`, `file`, `range`, `sourceLine`. |
 | `detail` | Present only when there is more to say than the message, e.g. the output of a failed `nasm`/`gcc` run, or the accepted values of a config key. |
+| `tests` | Every `test "name" { ... }` of the program (once the files are parsed), in the order they run: `name`, `file`, `range` (covering `test "name"`) and `status`: `"notRun"`, or after `Fractal test` ran it `"passed"` / `"failed"` with `exitCode`, `milliseconds` and `output` (what it printed, stdout and stderr together). |
+| `examples` | With `Fractal test`: every `example` of the program: `text`, `file`, `range` (the whole line) and `status` like a test's. One that failed has `got` and `expected` (for `a == b`), what it printed in `output`, and `exitCode` if it ended the program. |
 
 For editors using the Language Server Protocol, subtract 1 from `line` and
 `column` to get LSP's 0-based positions (exact for ASCII source).
@@ -205,11 +221,61 @@ linking.
 
 | Field | Meaning |
 |---|---|
-| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), global, constant, parameter, local and `example` (its text is the name). `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it). `file`/`range` are where the name is defined (`range` covers the name), or `null`. |
+| `definitions` | Every class, field, method, enum, enum value (`kind: "enumerator"`, with `signature` `"Red = 0"` and the enum as `container`), function, file function (`kind: "file"`: a file's top-level code, `main` for the main file), test (`kind: "test"`, named and with the `signature` `test "name"`), `example` (its text is the name), global, constant, parameter and local. `type` is the declared or inferred type (a function's or method's return type); `signature` is `name(params): type` for functions and methods (without the hidden `this`); `container` is the class of a field or method; `private`, `external` and `const` appear when true. Classes have their `layout` (as the code generator uses it; a child's starts with its inherited fields), and `inherits`, the parent class's name, when they have one. A method that overrides a parent's has `overrides`, the `id` of the one it replaces. Each instance of a generic (`Box<i32>`, `Box<bool>`) has definitions of its own, at the same place. `file`/`range` are where the name is defined (`range` covers the name), or `null`. `doc` is its documentation: the `///` lines right above it, without the `///` (and one space), joined with line breaks. |
 | `references` | Every use of a name, with the `id` of the `definition` it resolves to: variables, parameters, calls, fields and methods (through `.` and `->`, and by name inside methods), object literals' classes and fields, and class names in type annotations (`let p: (Vec)`, `[Vec, 4]`, parameter, field and return types). |
 | `types` | The type of every name in an expression (variables, calls, fields, method calls), as the analyzer resolved it, e.g. `Vec`, `(Vec)`, `[i32, 4]`. |
 
 Ranges use the same format as diagnostics' ranges.
+
+### Language server (`Fractal lsp`)
+
+`Fractal lsp` speaks the Language Server Protocol on stdin/stdout, so any
+editor with an LSP client gets:
+
+- **Diagnostics** as you type: each change runs the same check as
+  `--check --symbols`, in process, with the editor's unsaved text (open
+  files are read from the editor, the rest from disk). A file of a project
+  (a folder with build_config.json whose sources contain it) is checked
+  with the whole project, and every file's problems are published. Each
+  diagnostic has its `code` (`Fractal explain <code>`) and its notes as
+  related information.
+- **Go to Definition**, **Find References** (across the project's files),
+  **Hover** (the definition as Fractal, its type and its `///` doc, or
+  what a keyword does), the
+  file's **symbols** (functions, classes, methods, fields, enums, globals,
+  tests) and **Rename** (a method together with those it overrides and
+  those that override it; refused for keywords, C functions, names from a
+  library or package, and a file's own code — rename the file).
+
+Positions are LSP's (0-based, UTF-16); documents are synced whole
+(`"change": 1`). Single files are checked without the standard library
+unless the client's `initializationOptions` say `{"singleFileStd": true}`.
+
+VS Code: the extension in [vscode-fractal](vscode-fractal/README.md) starts it.
+
+Neovim (0.11+):
+
+```lua
+vim.filetype.add({ extension = { frc = "fractal" } })
+vim.lsp.config("fractal", { cmd = { "Fractal", "lsp" }, filetypes = { "fractal" }, root_markers = { "build_config.json" } })
+vim.lsp.enable("fractal")
+```
+
+Helix (`languages.toml`):
+
+```toml
+[language-server.fractal]
+command = "Fractal"
+args = ["lsp"]
+
+[[language]]
+name = "fractal"
+scope = "source.fractal"
+file-types = ["frc"]
+roots = ["build_config.json"]
+comment-token = "//"
+language-servers = ["fractal"]
+```
 
 ### Quick start — your first project
 
@@ -258,6 +324,43 @@ file under `src/` (subfolders included) is part of the program too; see
 | `BuildPath`    | Output directory for intermediate `.asm`/`.o` and binaries. |
 | `Architecture` | `x86_64-intel-win` or `x86_64-intel-mac`.                   |
 | `Std`          | Optional. `true`: compile with the [standard library](#standard-library). `Fractal create` sets it. |
+| `Packages`     | Optional. The project's [packages](#packages): `{"name": {"git": url, "rev": tag/branch/commit}}`. `Fractal add` writes it. |
+| `PackagesPath` | Optional. Where packages are cloned (default `packages`), relative to the project root or absolute. |
+
+### Packages
+
+A package is Fractal code from a git repository: a library of definitions
+(functions, classes, enums) the program can use.
+
+```sh
+Fractal add https://github.com/me/vec-math.git            # newest commit
+Fractal add https://github.com/me/vec-math.git --rev v1.2 # a tag, branch or commit
+Fractal add <url> --name vec                               # another name
+Fractal fetch                                              # after a clone of the project
+Fractal remove vec-math
+Fractal packages                                           # what the project uses (--json for editors)
+```
+
+- `add` clones the repository into `packages/<name>`, lists it in
+  build_config.json and pins the exact commit in `fractal.lock`. Commit
+  build_config.json and fractal.lock; ignore `packages/` (like
+  `node_modules`).
+- `fetch` makes every package's folder match fractal.lock (cloning what's
+  missing), so everyone builds the same code; a package added by hand to
+  build_config.json is pinned at what it fetched. Building never fetches:
+  a package that isn't there is an error that says to run `Fractal fetch`.
+- A package's sources are its own SourcePath (if it has a build_config.json;
+  its main file, its own program, is left out), else its `src/`, else its
+  folder. They're compiled like the standard library: definitions only
+  (`Package files can only contain definitions`), and only what the
+  program uses ends up in it.
+- The packages a package lists in its own build_config.json come with it,
+  into the same `packages/` folder and fractal.lock. When two packages need
+  different versions of another one, `add` / `fetch` say so; add the version
+  to use to the project itself, whose choice always wins. `remove` also
+  deletes the packages nothing needs any more.
+- Private repositories work through git's own credentials; git is never
+  left waiting for a password (`GIT_TERMINAL_PROMPT=0`).
 
 ---
 
@@ -300,6 +403,9 @@ return 0;                   // the exit code; without it the program exits with 
 - Encoding: UTF-8
 - Single-line comments: `// ...`
 - Multi-line comments: `/* ... */`
+- Doc comments: `/// ...` lines right above a definition (function, method,
+  class, field, enum, global, constant, local) document it. They're ordinary
+  comments to the compiler; `--symbols` gives them to editors as `doc`.
 
 ### File structure
 
@@ -360,6 +466,51 @@ let n: i32 = square(7);     // 49
 
 `Fractal -f file.frc` compiles a single file; that file is the main file.
 
+### Tests
+
+A `test` in `<define>` is code that checks the program, run by
+`Fractal test` instead of the program itself:
+
+```frc
+<define>
+fn add(a: i64, b: i64): i64 {
+    return a + b;
+}
+
+test "adds negative numbers" {
+    assert(add(-2, -3) == -5, "-2 + -3 should be -5");
+}
+<!define>
+```
+
+```
+$ Fractal test math.frc
+test "adds negative numbers" ... ok
+
+1 passed, 0 failed
+```
+
+- A test passes if it finishes, and fails if it stops the program: `assert`
+  and `panic` from the standard library (exit code 1), an index out of
+  bounds (101), `exit(n)` with any other code than 0, or a crash. Its
+  output is shown when it fails.
+- Each test runs in a process of its own, so one that fails or crashes
+  doesn't stop the others, and globals start fresh in every test.
+- Tests take no parameters and return nothing (`return;` ends one early).
+  They can be in any file of a project and use everything in it; they run
+  in the order of the files, the main file first.
+- `test` is a keyword only before a name in quotes, so it is still a valid
+  name for variables and functions.
+- `Fractal test` builds the tests as a program of their own
+  (`<name>-tests`, beside the program), without the main file's code: its
+  `main` runs the test numbered by the `FRACTAL_TEST` environment variable.
+  Other builds check the tests but leave them out. `--filter <text>` runs
+  the tests whose name contains `<text>` (`--exact`: named `<text>`);
+  `--check` checks them and lists them without running any.
+- [Examples](#examples) run after the tests, with the same options. The exit
+  code is 1 if a test or an example failed.
+- A test that never ends is never stopped: press Ctrl-C.
+
 ### Types
 
 | Keyword       | Meaning                          | Codegen status |
@@ -368,7 +519,7 @@ let n: i32 = square(7);     // 49
 | `u8` / `u16`  | 8/16-bit unsigned integers (a `u8` is a byte or character) | full; widened with zeros; arithmetic in i32 |
 | `i32`         | 32-bit signed integer            | full           |
 | `i64`         | 64-bit signed integer            | full           |
-| `u32` / `u64` | unsigned integers                | full; `/ % >>` and comparisons are unsigned |
+| `u32` / `u64` | unsigned integers                | full: `/` `%` `>>` and comparisons are unsigned, and results wrap |
 | `f32` / `f64` | floating-point                   | full: arithmetic, comparisons, conversions, C calls (`sqrt`, `printf("%f")`) |
 | `bool`        | `true` / `false`                 | full; 4 bytes; converts to and from integers (see below) |
 | `str`         | pointer to a NUL-terminated string | full: literals, passing to C, `s[i]` (a `u8`, readable and assignable); converts to and from `(u8)` |
@@ -407,7 +558,7 @@ enum Color { Red, Green, Blue }     // 0, 1, 2
 @external                   // links against a symbol provided elsewhere (libc, etc.)
 fn printf(fmt: str, value: i32): i32;
 
-@internal                   // marks a definition as module-private
+@internal                   // only this file can use it (its name is still taken)
 fn helper(): i32 { return 0; }
 ```
 
@@ -652,6 +803,124 @@ let g: Counter;              // a class whose init() takes no arguments: runs it
 - Globals of a class with `init()` aren't supported (it would have to run
   before the program).
 
+#### Inheritance
+
+```frc
+class Shape {
+    public id: i32 = 7;
+    private area2: i64 = 0;
+    public setArea(a: i64) { area2 = a * 2; }
+    public area(): i64 { return area2 / 2; }
+}
+
+class Rect inherits Shape {
+    public w: i64 = 0;
+    public h: i64 = 0;
+    public fill() { setArea(w * h); }     // an inherited method, by name
+}
+
+fn areaOf(s: (Shape)): i64 { return s->area(); }
+
+let r = Rect { w: 3, h: 4 };              // id is 7: Shape's initial value
+r.fill();
+areaOf(&r);                               // 12: a (Rect) is a (Shape)
+```
+
+- `class Child inherits Parent` gives the child every field and method of
+  its parent, and of the parent's parent, and so on. Only one parent per
+  class. The parent can be a generic instance (`inherits List<i32>`), and a
+  generic class can inherit (`class Named<T> inherits Box<T>`).
+- **Layout:** a child's object starts with its parent's whole object (same
+  offsets, padding included), then its own fields. A `(Child)` pointer
+  converts implicitly to a pointer to any class it inherits from. Nothing
+  converts the other way, and objects don't convert by value (`let s: Shape
+  = r;` is an error).
+- **Methods:** an inherited method is the parent's own function
+  (`r.area()` is `Shape.area(&r)`), so it only sees the parent's part of the
+  object. A child can't redefine an inherited field, or an inherited method
+  that isn't virtual.
+- **Private members** are usable only inside the methods of the class that
+  declares them, not those of classes inheriting them (`Rect` reaches
+  `area2` only through `setArea` and `area`).
+
+#### Virtual methods and `super`
+
+```frc
+class Shape {
+    public virtual area(): i64 { return 0; }
+    public virtual name(): i32 { return 1; }
+    public describe(): i64 { return area() * 10 + i64(name()); }   // runs the object's area()
+}
+
+class Rect inherits Shape {
+    public w: i64 = 0;
+    public h: i64 = 0;
+    public override area(): i64 { return w * h; }
+    public override name(): i32 { return super.name() + 1; }       // Shape's name(), plus one
+}
+
+let r = Rect { w: 3, h: 4 };
+let s: (Shape) = &r;
+s->area();                                // 12: Rect's area, through a (Shape)
+r.describe();                             // 122
+```
+
+- `public virtual f()` can be replaced in a class that inherits it with
+  `public override f()`, which must take the same parameters, return the
+  same type and keep the same access (public or private). An override is
+  virtual too, so its own children can override it again. `override`
+  without an inherited virtual method to replace is an error, and so is
+  redefining a virtual method without `override`.
+- **Which version runs:** through a pointer (`s->area()`, and a member's
+  name alone inside a method, which is `this->area()`), through `@p` or
+  `p[i]`, the version of the object's own class, looked up when the call
+  runs. On a variable, field or array element (`r.area()`), whose class is
+  known exactly, the call goes straight to that class's version.
+- **`super.f(args)`**, inside a method of a class that inherits, calls the
+  parent's version of `f` (its own or the one it inherits) on the same
+  object, without looking it up: an override can build on what it
+  replaces. `super` reaches methods only.
+- **Objects:** a class with virtual methods (its own or inherited) has a
+  hidden 8-byte field, a pointer to its class's table of virtual methods
+  (the vtable). The first class in the chain to declare a virtual method
+  places it, aligned to 8, after its parent's fields, and every class below
+  it uses the same spot. Every new object gets its class's table; copying an
+  object sets the copy's table to the copy's class (`let plain: Shape = @s;`
+  of a `Rect` is a plain `Shape`). Such classes are no longer laid out like
+  the matching C struct.
+- While a parent's `init()` runs for a child's object, virtual calls already
+  run the child's versions (the object's class is set before any `init()`).
+
+#### Constructors and destructors of children
+
+```frc
+class Buffer {
+    public size: i64;
+    public init(size: i64) { this->size = size; }
+    public destroy() { }
+}
+class Named inherits Buffer {
+    public name: str;
+    public init(name: str, size: i64) { super.init(size); this->name = name; }
+    public destroy() { }              // runs first, then Buffer's
+}
+class Plain inherits Buffer { }       // Plain(16): Buffer's init()
+```
+
+- **`init()`:** a child without its own `init()` is made with its parent's
+  (`Plain(16)`). A child's own `init()` runs its parent's first: written as
+  `super.init(args);`, which must be its first statement, or added by itself
+  when the parent's `init()` can be called without arguments (otherwise it's
+  an error to leave out). `super.init` can't appear anywhere else.
+- **`destroy()`:** a child's object runs its class's own `destroy()`, then
+  its parent's, and so on up to the first class; a class without its own
+  just runs its ancestors'. `super.destroy()` is an error.
+- Methods with type parameters are inherited, but can't be `virtual`,
+  overridden or called with `super`. Other `super` calls can use named
+  arguments and defaults.
+- `init()` and `destroy()` can't be `virtual` or `override`. A child of a
+  class with `destroy()` is never copied either (see above).
+
 #### How objects are passed
 
 Between Fractal functions: an object argument is copied by the caller into
@@ -714,7 +983,7 @@ expr;
 | Category       | Operators                                   | Status |
 | -------------- | ------------------------------------------- | ------ |
 | Arithmetic     | `+`  `-`  `*`  `/`  `%`                     | full (integers); `%` has the sign of the left side, like C |
-| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign; a shift has its left side's type |
+| Bitwise        | `&`  `\|`  `^`  `<<`  `>>`                  | full (integers); `>>` keeps the sign (of an unsigned number it fills with zeros); a shift has its left side's type |
 | Pointer arithmetic | `p + n`  `n + p`  `p - n`  `p - q`      | full; `n` counts elements, `p - q` gives elements |
 | Comparison     | `==`  `!=`  `<`  `>`  `<=`  `>=`            | full; result is `bool` |
 | Logical        | `and`  `or`  `!`                            | full; short-circuit; result is `bool`; any non-zero number or pointer is true |
@@ -919,9 +1188,22 @@ Constants can use other constants, in any order, also as array sizes
 ### Examples
 
 `example square(3) == 9;` inside `<define>` states something that must hold.
-`Fractal test` runs them all and shows what didn't; other builds only check
-that they compile. Each one that ends the program (a failed bounds check, a
-`panic`) counts as failed and the rest still run.
+`Fractal test` runs them after the [tests](#tests) and shows what didn't; other
+builds only check that they compile. Each one that ends the program (a failed
+bounds check, a `panic`) counts as failed and the rest still run. Use an example
+for one line that shows what a function does, and a test for anything longer:
+
+```
+$ Fractal test math.frc
+test "adds negative numbers" ... ok
+
+1 passed, 0 failed
+FAILED  math.frc:9: example square(3) == 10
+        got 9, expected 10
+1 of 2 examples hold
+```
+
+All examples run in one process, so they share globals; each test has its own.
 
 ### Semantic rules
 
@@ -933,7 +1215,13 @@ that they compile. Each one that ends the program (a failed bounds check, a
 - Global variables are initialized with a constant: a number, bool, enum value
   or `&null`, or an expression of constants. Strings aren't possible.
 - `if` / `while` conditions, `and`, `or` and `!` take numbers or pointers.
-- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`.
+- Arithmetic takes numbers; mixed `i32` / `i64` operands widen to `i64`. As in
+  C, a signed and an unsigned number of the same size are both treated as
+  unsigned (so `u32(1) > -1` is false). `n >= 0` and `n < 0` on an unsigned
+  number give a warning: they never change.
+- A definition marked `@internal` can only be named in its own file. Other
+  files can still use what that file shares, also when it is made with the
+  internal one.
   Pointers allow only the pointer arithmetic listed above.
 - A function call is not assignable (`f() = 1` is an error).
 - Arrays: `let a: [i32, 3] = [1, 2, 3];`, `let a = [1, 2, 3];` (size and

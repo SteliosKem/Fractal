@@ -155,15 +155,28 @@ namespace Fractal {
 		// The field's initial value, if it has one: its scalars in memory
 		// order (one for a scalar field, every element for an array field),
 		// each the size of the field's innermost element type.
-		std::vector<int64_t> initial;
+		std::vector<int64_t> initial{};
+		// The class that declares the field: the layout's own class, or the
+		// ancestor it was inherited from. Only that class's methods can use a
+		// private field.
+		std::string owner{};
+		// Set on the hidden `$vtable` field: its initial value is the address
+		// of this symbol (the class's vtable) instead of `initial`.
+		std::string initialSymbol{};
 	};
 
 	// A method is compiled as the function `symbol` ("Class.method"), whose
-	// first parameter is the hidden `this` pointer.
+	// first parameter is the hidden `this` pointer. An inherited method keeps
+	// its ancestor's symbol: a child's object starts with its parent's fields,
+	// so a pointer to it is a valid `this` for the parent's methods.
 	struct StructMethod {
 		std::string name;
 		std::string symbol;
 		bool isPrivate = false;
+		std::string owner{}; // the class that declares it (see StructField::owner)
+		// A virtual method's entry in the vtable, or -1. An override keeps the
+		// slot of the method it replaces (and `symbol` becomes its own).
+		int slot = -1;
 	};
 
 	struct EnumInfo;
@@ -175,12 +188,25 @@ namespace Fractal {
 		// Set for an enum whose variants carry values: it is laid out as an
 		// object (a tag field, then room for the largest value).
 		const EnumInfo* enumInfo = nullptr;
+		// `class Child inherits Parent`: the parent's layout. The child's
+		// fields start with a copy of the parent's (same offsets), then its own.
+		const StructLayout* parent = nullptr;
 		std::vector<StructField> fields;
 		std::deque<StructMethod> methods; // stay where they are as generic methods add instances
 		std::vector<StructMethod> genericMethods; // with type parameters of their own (no symbol)
 		int64_t size = 0;
 		int64_t alignment = 1;
 		State state = State::Pending;
+		// A class with virtual methods (its own or inherited): its objects
+		// hold the address of `vtableSymbol` at byte `vtableOffset` (the hidden
+		// `$vtable` field, placed by the first class in the chain that has
+		// virtual methods), and `vtable` lists the function of each slot.
+		int64_t vtableOffset = -1;
+		std::string vtableSymbol;
+		std::vector<std::string> vtable;
+		// The destroy() functions to run, in order, when an object goes away:
+		// its class's own, then its parent's, and so on. Empty: none.
+		std::vector<std::string> destroyChain;
 
 		const StructField* find(const std::string& fieldName) const {
 			for (const auto& field : fields)
@@ -188,14 +214,23 @@ namespace Fractal {
 			return nullptr;
 		}
 		bool hasMethod(const std::string& methodName) const {
+			return findGenericMethod(methodName) || findMethod(methodName);
+		}
+		const StructMethod* findGenericMethod(const std::string& methodName) const {
 			for (const auto& method : genericMethods)
-				if (method.name == methodName) return true;
-			return findMethod(methodName) != nullptr;
+				if (method.name == methodName) return &method;
+			return nullptr;
 		}
 		const StructMethod* findMethod(const std::string& methodName) const {
 			for (const auto& method : methods)
 				if (method.name == methodName) return &method;
 			return nullptr;
+		}
+		// This class, or one it inherits from (directly or not), is `other`.
+		bool isOrDerivesFrom(const StructLayout* other) const {
+			for (const StructLayout* l = this; l; l = l->parent)
+				if (l == other) return true;
+			return false;
 		}
 	};
 
@@ -477,6 +512,24 @@ namespace Fractal {
 	    }
 	}
 
+	// A float constant as an integer of type `type`, toward zero (its bits: a
+	// u64 can be above INT64_MAX). Out of range gives what the CPU would.
+	inline int64_t floatToInteger(double value, const TypePtr& type) {
+	    const double limit = 9223372036854775808.0; // 2^63
+	    if (isFundamental(type, BasicType::U64) && value >= limit && value < 2 * limit)
+	        return (int64_t)(uint64_t)value;
+	    if (!(value >= -limit && value < limit)) return INT64_MIN;
+	    return (int64_t)value;
+	}
+
+	// The type two integers combine to, like C: the wider one's, and with
+	// the same width the unsigned one's.
+	inline TypePtr combinedInteger(const TypePtr& a, const TypePtr& b) {
+	    int x = (int)isNumType(a), y = (int)isNumType(b);
+	    if (x != y) return x > y ? a : b;
+	    return isUnsignedType(b) ? b : a;
+	}
+
 	// Size in bytes of a value of `type` in memory. Same as typeSize() for
 	// scalars; an array [T, N] takes N elements of T laid out contiguously.
 	inline int64_t typeByteSize(TypePtr type) {
@@ -515,12 +568,19 @@ namespace Fractal {
 		int64_t offset;
 		Size size;
 		int64_t value;
+		// Not empty: the piece is the address of this symbol (a vtable), not
+		// `value`.
+		std::string symbol{};
 	};
 
-	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value)>;
+	// `symbol` not empty: the scalar is that symbol's address (a vtable
+	// pointer, 8 bytes) and `value` is 0.
+	using InitialValueFn = std::function<void(int64_t offset, Size size, int64_t value,
+	                                          const std::string& symbol)>;
 
 	// Calls `fn` for every scalar with an initial value inside an object (or
 	// array of objects) of `type` placed at byte `base`, in memory order.
+	// Objects of classes with virtual methods include their vtable pointer.
 	inline void forEachInitialValue(const TypePtr& type, int64_t base, const InitialValueFn& fn) {
 		if (isArrayType(type)) {
 			auto array = static_pointer_cast<const ArrayType>(type);
@@ -532,11 +592,14 @@ namespace Fractal {
 		}
 		const StructLayout* layout = structLayout(type);
 		if (!layout) return;
+		static const std::string none;
 		for (const auto& field : layout->fields) {
-			if (!field.initial.empty()) {
+			if (!field.initialSymbol.empty()) {
+				fn(base + field.offset, Size::QWord, 0, field.initialSymbol);
+			} else if (!field.initial.empty()) {
 				Size size = typeSize(leafElementType(field.type));
 				for (size_t k = 0; k < field.initial.size(); k++)
-					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k]);
+					fn(base + field.offset + (int64_t)k * (int64_t)size, size, field.initial[k], none);
 			} else {
 				forEachInitialValue(field.type, base + field.offset, fn);
 			}

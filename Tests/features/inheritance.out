@@ -1,0 +1,13 @@
+[area][area][area] 90 100 60
+8 shape 2 7 shape 9
+[area] 180 a square a shape
+[area] 95 13 false
+[area][area] 91 generic
+300
+[area] 150
+[area] 100 4
+[area]90 -1
+deferred ~child ~parent 1
+~second deferred ~child ~parent 2
+1 2
+exit 0

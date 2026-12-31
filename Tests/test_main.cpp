@@ -30,8 +30,8 @@ static void useTempFolder(const std::filesystem::path &dir) {
 int main(int argc, char **argv) {
     size_t shard = 0, shards = 1;
     std::string filter;
-    for (int i = 1; i + 1 < argc; i += 2) {
-        const std::string option = argv[i], value = argv[i + 1];
+    for (int i = 1; i < argc; i += 2) {
+        const std::string option = argv[i], value = i + 1 < argc ? argv[i + 1] : "";
         if (option == "--filter") {
             filter = value;
         } else if (option == "--shard") {
@@ -40,6 +40,9 @@ int main(int argc, char **argv) {
                 shard = std::stoul(value.substr(0, slash));
                 shards = std::stoul(value.substr(slash + 1));
             }
+        } else {
+            std::cerr << "Unknown option " << option << "\nUsage: fractal_tests [--shard I/N] [--filter TEXT]\n";
+            return 1;
         }
     }
     if (shards == 0 || shard >= shards) {

@@ -4,6 +4,7 @@
 
 #include "Sequence.h"
 #include "Harness.h"
+#include "Sequence/Packages.h"
 #include "Utilities.h"
 
 #include "Analysis/SemanticAnalyzer.h"
@@ -31,27 +32,39 @@ static std::string quote(const std::filesystem::path &p) {
 // Runs `cmd`, capturing what it prints. On failure reports an error whose
 // detail is that output; on success the output (e.g. a linker warning) is
 // passed through to stderr in text mode and dropped in JSON mode.
-static bool runCommand(const std::string &cmd, const std::string &what,
-                       ErrorHandler &errorHandler, const BuildOptions &options) {
+// Runs `shellCommand` (stderr should be redirected to stdout) and returns its
+// exit code, with what it printed in `output`. `signal` is set (POSIX) if it
+// was killed by one. False if it couldn't be started.
+static bool capture(const std::string &shellCommand, std::string &output, int &rc,
+                    int *signal = nullptr) {
 #if defined(_WIN32) || defined(_WIN64)
-    FILE *pipe = _popen((cmd + " 2>&1").c_str(), "r");
+    FILE *pipe = _popen(shellCommand.c_str(), "r");
 #else
-    FILE *pipe = popen((cmd + " 2>&1").c_str(), "r");
+    FILE *pipe = popen(shellCommand.c_str(), "r");
 #endif
-    if (!pipe) {
-        errorHandler.reportError({"Could not run " + what + ": " + cmd, Position{}});
-        return false;
-    }
-    std::string output;
+    if (!pipe) return false;
     char buffer[4096];
     while (size_t n = std::fread(buffer, 1, sizeof buffer, pipe))
         output.append(buffer, n);
 #if defined(_WIN32) || defined(_WIN64)
-    int rc = _pclose(pipe);
+    rc = _pclose(pipe);
+    (void)signal;
 #else
     int status = pclose(pipe);
-    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (signal) *signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
 #endif
+    return true;
+}
+
+static bool runCommand(const std::string &cmd, const std::string &what,
+                       ErrorHandler &errorHandler, const BuildOptions &options) {
+    std::string output;
+    int rc = 0;
+    if (!capture(cmd + " 2>&1", output, rc)) {
+        errorHandler.reportError({"Could not run " + what + ": " + cmd, Position{}});
+        return false;
+    }
     if (rc != 0) {
         Error error{what + " failed (exit " + std::to_string(rc) + "): " + cmd, Position{}};
         error.detail = output;
@@ -60,6 +73,76 @@ static bool runCommand(const std::string &cmd, const std::string &what,
     }
     if (!options.jsonDiagnostics) std::cerr << output;
     return true;
+}
+
+// Whether `--filter` picks the test (or the example) called `name`.
+static bool selected(const std::string &name, const BuildOptions &options) {
+    if (options.testFilter.empty()) return true;
+    return options.exactTest ? name == options.testFilter
+                             : name.find(options.testFilter) != std::string::npos;
+}
+
+// Runs each selected test in a process of its own (FRACTAL_TEST says which),
+// so a test that panics, fails a bounds check or crashes stops only itself.
+// Passed: exit code 0. Prints the results unless the output is JSON.
+static void runTests(const std::filesystem::path &binary, std::vector<TestCase> &tests,
+                     const BuildOptions &options) {
+    const bool text = !options.jsonDiagnostics;
+    size_t passed = 0, failed = 0;
+    for (size_t i = 0; i < tests.size(); i++) {
+        TestCase &test = tests[i];
+        if (!selected(test.name, options)) continue;
+        const std::string number = std::to_string(i);
+#if defined(_WIN32) || defined(_WIN64)
+        _putenv_s("FRACTAL_TEST", number.c_str());
+        // cmd.exe drops the outer quotes and keeps the ones around the path.
+        const std::string command = "\"" + quote(binary) + " 2>&1\"";
+#else
+        setenv("FRACTAL_TEST", number.c_str(), 1);
+        const std::string command = quote(binary) + " 2>&1";
+#endif
+        if (text) std::cout << "test \"" << test.name << "\" ... " << std::flush;
+        auto start = std::chrono::steady_clock::now();
+        int rc = 0, signal = 0;
+        if (!capture(command, test.output, rc, &signal)) {
+            rc = -1;
+            test.output = "Could not run " + binary.string();
+        }
+        test.milliseconds = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        test.exitCode = signal ? 128 + signal : rc;
+        test.status = rc == 0 && !signal ? TestCase::Status::Passed : TestCase::Status::Failed;
+        if (test.status == TestCase::Status::Passed) {
+            passed++;
+            if (text) std::cout << "ok\n";
+            continue;
+        }
+        failed++;
+        if (!text) continue;
+        std::cout << "FAILED (";
+        if (signal) std::cout << "killed by signal " << signal;
+        else if ((unsigned)rc >= 0xC0000000u)
+            // A Windows exception, e.g. 0xC0000005 (access violation).
+            std::cout << "crashed, 0x" << std::hex << std::uppercase << (unsigned)rc << std::dec;
+        else std::cout << "exit code " << rc;
+        std::cout << ")\n";
+        // What it printed, indented.
+        std::string line;
+        for (char c : test.output) {
+            if (c == '\r') continue;
+            if (c != '\n') { line += c; continue; }
+            std::cout << "    " << line << "\n";
+            line.clear();
+        }
+        if (!line.empty()) std::cout << "    " << line << "\n";
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    _putenv_s("FRACTAL_TEST", "");
+#else
+    unsetenv("FRACTAL_TEST");
+#endif
+    if (!text) return;
+    if (passed + failed) std::cout << "\n" << passed << " passed, " << failed << " failed\n";
 }
 
 // Position of byte `offset` in `text`, a file at `path`, for diagnostics
@@ -129,7 +212,7 @@ println("Hello from Fractal!");
 // its variables live ([rbp + offset]; `indirect`: the slot holds the
 // value's address), plus the globals. Debuggers use it to show variables,
 // since the assembly carries no DWARF variable information.
-static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::filesystem::path& root,
+static std::string debugMapJson(const CodeGenerator& codeGenerator, const IntelCodeEmission& emitter,
                                 Platform platform) {
     auto symbol = [&](const std::string& name) { return assemblySymbol(name, platform); };
     json functions = json::array();
@@ -139,7 +222,7 @@ static std::string debugMapJson(const CodeGenerator& codeGenerator, const std::f
             variables.push_back({{"name", v.name}, {"type", v.type}, {"line", v.line},
                                  {"offset", v.offset}, {"size", v.size}, {"indirect", v.indirect}});
         functions.push_back({{"name", f.name}, {"symbol", symbol(f.name)},
-                             {"file", f.file.empty() ? json(nullptr) : json((root / f.file).lexically_normal().string())},
+                             {"file", f.file.empty() ? json(nullptr) : json(emitter.debugPath(f.file).lexically_normal().string())},
                              {"line", f.line}, {"variables", variables}});
     }
     json globals = json::array();
@@ -201,6 +284,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
                             ErrorHandler &errorHandler,
                             std::filesystem::path &produced,
                             const std::vector<std::filesystem::path> &libraries = {},
+                            const std::vector<std::filesystem::path> &packages = {},
                             Harness *harness = nullptr) {
     SemanticAnalyzer semanticAnalyzer(&errorHandler);
     CodeGenerator codeGenerator(&errorHandler);
@@ -220,6 +304,8 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     bool parsed = true;
     std::vector<std::filesystem::path> all = sources;
     all.insert(all.end(), libraries.begin(), libraries.end());
+    // Packages are libraries too: definitions only, kept only where used.
+    all.insert(all.end(), packages.begin(), packages.end());
     for (size_t i = 0; i < all.size(); i++) {
         const auto &source = all[i];
         const bool library = i >= sources.size();
@@ -234,6 +320,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
         files.push_back(std::move(parser.program()));
         files.back().sourcePath = source;
         files.back().isLibrary = library;
+        files.back().isPackage = i >= sources.size() + libraries.size();
     }
     semanticAnalyzer.setLibraryFiles({libraries.begin(), libraries.end()});
     if (!parsed || errorHandler.hasErrors()) return false;
@@ -241,8 +328,14 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     errorHandler.setStage(Stage::Analyzer);
     ProgramFile program;
     size_t mainFile = 0;
+    // A test build's examples become a file of their own.
+    TestHarness examples([&](const std::string &text) { return selected(text, options); });
+    if (options.runTests) harness = &examples;
     if (harness && !harness->prepare(files, mainFile, errorHandler)) return false;
-    if (!combineFiles(files, mainFile, program, &errorHandler)) return false;
+    const bool combined = combineFiles(files, mainFile, program, &errorHandler, options.runTests);
+    errorHandler.setTests(program.tests);
+    if (options.runTests) errorHandler.setExamples(examples.examples());
+    if (!combined) return false;
     if (!hasMain(program)) {
         Position start;
         start.sourceFilePath = sourceFile;
@@ -267,6 +360,14 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
         if (options.verbose)
             std::cout << "Analysis Completed\n\n-- IR --\n" << IR::toString(codeGenerator.ir())
                       << "-- Registers --\n" << codeGenerator.allocationSummary() << '\n';
+        if (options.runTests && !options.jsonDiagnostics) { // `test --check`: only list them
+            auto list = [&](const std::string &kind, const std::string &name, const std::string &shown, const Position &at) {
+                if (selected(name, options))
+                    std::cout << at.sourceFilePath.filename().string() << ":" << at.line << ": " << kind << " " << shown << "\n";
+            };
+            for (const TestCase &t : program.tests) list("test", t.name, "\"" + t.name + "\"", t.position);
+            for (const ExampleCase &e : examples.examples()) list("example", e.text, e.text, e.position);
+        }
         return true;
     }
     errorHandler.setStage(Stage::Build);
@@ -281,28 +382,38 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     std::error_code absError;
     std::filesystem::path absoluteRoot = std::filesystem::absolute(
         sourceRoot.empty() ? sourceFile.parent_path() : sourceRoot, absError);
-    if (options.debugInfo) emitter.setDebugLines(absoluteRoot);
+    if (options.debugInfo) {
+        std::vector<std::filesystem::path> notOurs = libraries;
+        notOurs.insert(notOurs.end(), packages.begin(), packages.end());
+        emitter.setDebugLines(absoluteRoot, notOurs);
+    }
     std::string asmOutput = emitter.emit(&codeGenerator.instructions(),
                                          codeGenerator.genObjects(), platform);
     if (options.verbose) std::cout << asmOutput;
 
     std::filesystem::create_directories(outDir);
 
-    std::string stem = sourceFile.stem().string();
+    // The tests are a program of their own, beside the real one.
+    std::string stem = sourceFile.stem().string() + (options.runTests ? "-tests" : "");
     std::filesystem::path asmPath = outDir / (stem + ".asm");
     std::filesystem::path objPath = outDir / (stem + ".o");
 
     writeFile(asmOutput, asmPath);
     if (options.debugInfo)
-        writeFile(debugMapJson(codeGenerator, absoluteRoot, platform), outDir / (stem + ".debug.json"));
+        writeFile(debugMapJson(codeGenerator, emitter, platform), outDir / (stem + ".debug.json"));
 
     bool ok = false;
     std::filesystem::path binPath = outDir / (platform == Platform::Win ? stem + ".exe" : stem);
+    // Windows, -g: the DWARF, as GNU assembler source that gcc assembles and
+    // links with the program (see IntelCodeEmission::writeGasDwarf).
+    std::filesystem::path dwarfPath = outDir / (stem + ".debug.s");
+    const bool dwarf = platform == Platform::Win && !emitter.debugAssembly().empty();
+    if (dwarf) writeFile(emitter.debugAssembly(), dwarfPath);
     if (platform == Platform::Win) {
-        ok = runCommand(std::string("nasm -f win64 ") + (options.debugInfo ? "-g -F cv8 " : "")
-                            + quote(asmPath) + " -o " + quote(objPath),
+        ok = runCommand("nasm -f win64 " + quote(asmPath) + " -o " + quote(objPath),
                         "Assembler (nasm)", errorHandler, options)
-          && runCommand("gcc " + quote(objPath) + " -o " + quote(binPath),
+          && runCommand("gcc " + quote(objPath) + (dwarf ? " " + quote(dwarfPath) : "") + " -o "
+                            + quote(binPath),
                         "Linker (gcc)", errorHandler, options);
     } else {
         // -g: the compiler writes the DWARF itself (see IntelCodeEmission::writeDwarf).
@@ -315,9 +426,25 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
     if (!options.keepAsm) {
         std::error_code ec;
         std::filesystem::remove(asmPath, ec);
+        if (dwarf) std::filesystem::remove(dwarfPath, ec);
     }
 
     if (ok) produced = binPath;
+    if (ok && options.runTests) {
+        std::vector<TestCase> tests = program.tests;
+        runTests(binPath, tests, options);
+        examples.run(binPath);
+        if (!options.jsonDiagnostics) {
+            examples.report();
+            auto ran = [](const auto &t) { return t.status != TestCase::Status::NotRun; };
+            if (std::none_of(tests.begin(), tests.end(), ran)
+                && std::none_of(examples.examples().begin(), examples.examples().end(), ran))
+                std::cout << (tests.empty() && examples.examples().empty() ? "No tests or examples found.\n"
+                                                                          : "Nothing matches the filter.\n");
+        }
+        errorHandler.setTests(std::move(tests));
+        errorHandler.setExamples(examples.examples());
+    }
     return ok;
 }
 
@@ -326,7 +453,7 @@ static bool compilePipeline(const std::vector<std::filesystem::path> &sources,
 // In JSON mode everything else written to stdout (e.g. -v dumps) goes to
 // stderr, so stdout holds only the JSON.
 template <typename Build>
-static bool runBuild(const BuildOptions &options, Build &&build, std::string *document = nullptr) {
+static bool runBuild(const BuildOptions &options, Build &&build) {
     ErrorHandler errorHandler;
     std::filesystem::path produced;
     if (options.symbols) errorHandler.enableSymbols();
@@ -334,25 +461,26 @@ static bool runBuild(const BuildOptions &options, Build &&build, std::string *do
     std::streambuf *savedStdout = nullptr;
     if (options.jsonDiagnostics) savedStdout = std::cout.rdbuf(std::cerr.rdbuf());
     bool ok = build(errorHandler, produced) && !errorHandler.hasErrors();
+    auto failed = [](const auto &t) { return t.status == TestCase::Status::Failed; };
+    const bool testsPassed = std::none_of(errorHandler.tests().begin(), errorHandler.tests().end(), failed)
+        && std::none_of(errorHandler.examples().begin(), errorHandler.examples().end(), failed);
     if (savedStdout) std::cout.rdbuf(savedStdout);
 
+    if (!options.reportPath.empty())
+        writeFile(errorHandler.toJson(ok ? produced : std::filesystem::path{}), options.reportPath);
     if (options.jsonDiagnostics) {
-        const std::string text = errorHandler.toJson(ok ? produced : std::filesystem::path{});
-        if (document) *document = text; // the caller adds to it
-        else std::cout << text << std::flush;
+        std::cout << errorHandler.toJson(ok ? produced : std::filesystem::path{}) << std::flush;
     } else {
         errorHandler.outputWarnings();
         errorHandler.outputErrors();
         errorHandler.outputSummary();
     }
-    return ok;
+    return ok && testsPassed;
 }
 
-// buildProject(), or with a harness the program it makes from the project,
-// built into `target`.
-static bool projectBuild(const std::filesystem::path &projectDir, const BuildOptions &options, Harness *harness,
-                         const std::filesystem::path &target, std::filesystem::path &output,
-                         std::string *document = nullptr) {
+// buildProject(), with the program's path in `output`.
+static bool projectBuild(const std::filesystem::path &projectDir, const BuildOptions &options,
+                         std::filesystem::path &output) {
     return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
         std::filesystem::path configPath = projectDir / "build_config.json";
         if (!std::filesystem::exists(configPath)) {
@@ -363,9 +491,10 @@ static bool projectBuild(const std::filesystem::path &projectDir, const BuildOpt
 
         Project project{};
         std::string config = readFile(configPath);
+        json configDoc;
         try {
-            json doc = json::parse(config);
-            doc.get_to(project);
+            configDoc = json::parse(config);
+            configDoc.get_to(project);
         } catch (const json::parse_error &e) {
             // Malformed JSON: point at the byte where parsing failed.
             Error error{"Invalid build_config.json: " + std::string(e.what()),
@@ -415,7 +544,7 @@ static bool projectBuild(const std::filesystem::path &projectDir, const BuildOpt
         std::vector<std::filesystem::path> sources{ mainFile };
         sources.insert(sources.end(), others.begin(), others.end());
 
-        std::filesystem::path outDir = target.empty() ? projectDir / project.outPath / "intermediate" : target;
+        std::filesystem::path outDir = projectDir / project.outPath / "intermediate";
 
         std::vector<std::filesystem::path> libraries;
         if (options.standardLibrary.value_or(project.standardLibrary)) {
@@ -426,21 +555,26 @@ static bool projectBuild(const std::filesystem::path &projectDir, const BuildOpt
                 return false;
             }
         }
+        std::string packageError;
+        std::vector<std::filesystem::path> packages = packageSources(projectDir, configDoc, packageError);
+        if (!packageError.empty()) {
+            errorHandler.reportError({packageError, Position{}});
+            return false;
+        }
         bool ok = compilePipeline(sources, srcDir, outDir, platform, options, errorHandler, produced,
-                                  libraries, harness);
+                                  libraries, packages);
         output = produced;
         return ok;
-    }, document);
+    });
 }
 
 bool buildProject(const std::filesystem::path &projectDir, const BuildOptions &options) {
     std::filesystem::path output;
-    return projectBuild(projectDir, options, nullptr, {}, output);
+    return projectBuild(projectDir, options, output);
 }
 
 static bool fileBuild(const std::filesystem::path &sourceFile, const std::filesystem::path &outDir,
-                      const BuildOptions &options, Harness *harness, std::filesystem::path &output,
-                      std::string *document = nullptr) {
+                      const BuildOptions &options, Harness *harness, std::filesystem::path &output) {
     return runBuild(options, [&](ErrorHandler &errorHandler, std::filesystem::path &produced) {
         if (!std::filesystem::exists(sourceFile)) {
             errorHandler.reportError(
@@ -454,6 +588,8 @@ static bool fileBuild(const std::filesystem::path &sourceFile, const std::filesy
         std::filesystem::path target = outDir.empty()
             ? sourceFile.parent_path()
             : outDir;
+        // A file in the current folder has no parent path.
+        if (target.empty()) target = ".";
 
         std::vector<std::filesystem::path> libraries;
         if (options.standardLibrary.value_or(false)) {
@@ -465,10 +601,10 @@ static bool fileBuild(const std::filesystem::path &sourceFile, const std::filesy
             }
         }
         bool ok = compilePipeline({ sourceFile }, {}, target, platform, options, errorHandler, produced,
-                                  libraries, harness);
+                                  libraries, {}, harness);
         output = produced;
         return ok;
-    }, document);
+    });
 }
 
 bool buildSingleFile(const std::filesystem::path &sourceFile,
@@ -511,7 +647,7 @@ int runProgram(const std::filesystem::path &sourceFile, const std::vector<std::s
             std::cerr << "A project's program takes no arguments; name a file whose 'expects' describes them\n";
             return EXIT_FAILURE;
         }
-        if (!projectBuild(std::filesystem::current_path(), options, nullptr, {}, program)) return EXIT_FAILURE;
+        if (!projectBuild(std::filesystem::current_path(), options, program)) return EXIT_FAILURE;
     } else {
         if (!options.standardLibrary) options.standardLibrary = !declaresExternals(sourceFile);
         RunHarness harness(sourceFile, arguments, folder.path());
@@ -521,21 +657,11 @@ int runProgram(const std::filesystem::path &sourceFile, const std::vector<std::s
     return runExecutable(program);
 }
 
-int testProgram(const std::filesystem::path &sourceFile, BuildOptions options) {
-    options.checkOnly = false;
+bool testFile(const std::filesystem::path &sourceFile, BuildOptions options) {
+    options.runTests = true;
+    if (!options.standardLibrary) options.standardLibrary = !declaresExternals(sourceFile);
     TemporaryFolder folder;
-    std::filesystem::path program;
-    std::string document;
-    TestHarness harness(folder.path());
-    bool built;
-    if (sourceFile.empty()) {
-        built = projectBuild(std::filesystem::current_path(), options, &harness, folder.path(), program, &document);
-    } else {
-        if (!options.standardLibrary) options.standardLibrary = !declaresExternals(sourceFile);
-        built = fileBuild(sourceFile, folder.path(), options, &harness, program, &document);
-    }
-    if (built) harness.run(program);
-    return harness.report(built, options.jsonDiagnostics ? &document : nullptr);
+    return buildSingleFile(sourceFile, folder.path(), options);
 }
 
 } // namespace Fractal

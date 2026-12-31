@@ -37,6 +37,9 @@ struct GlobalVariable {
     std::string type{};   // its source type, for debuggers (-g)
     // A function value that captures nothing: holds this function's address.
     std::string function{};
+    // 8-byte addresses of symbols at byte offsets (in place of the values
+    // there): vtables, and the vtable pointers of objects in the data.
+    std::vector<std::pair<int64_t, std::string>> addresses{};
 };
 
 namespace IR {

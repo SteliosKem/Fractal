@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -31,6 +32,32 @@ struct TestCase {
 inline std::vector<TestCase> &registry() {
     static std::vector<TestCase> r;
     return r;
+}
+
+// Where std::system's shell (cmd.exe on Windows) discards output.
+#ifdef _WIN32
+inline const std::string NOWHERE = "NUL";
+#else
+inline const std::string NOWHERE = "/dev/null";
+#endif
+
+// Runs a command line; std::system's result. cmd.exe drops the first and last
+// quote of a line that starts with one, so there it gets a pair to drop.
+inline int shell(const std::string &command) {
+#ifdef _WIN32
+    return std::system(("\"" + command + "\"").c_str());
+#else
+    return std::system(command.c_str());
+#endif
+}
+
+// Whether `tool` can be run.
+inline bool toolOnPath(const std::string &tool) {
+#ifdef _WIN32
+    return shell("where " + tool + " > NUL 2>&1") == 0;
+#else
+    return shell("which " + tool + " > /dev/null 2>&1") == 0;
+#endif
 }
 
 // Per-test failure counter. Reset between tests by the runner.

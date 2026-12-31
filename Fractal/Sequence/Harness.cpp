@@ -4,9 +4,9 @@
 #include "Harness.h"
 #include "Lexer/Lexer.h"
 #include "Parser/Clone.h"
+#include "Parser/CombineFiles.h"
 #include "Parser/Parser.h"
 #include "Utilities.h"
-#include "json.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -23,6 +23,15 @@ namespace {
 
 std::string quoted(const std::filesystem::path& path) { return "\"" + path.string() + "\""; }
 
+void setVariable(const char* name, const std::string& value) { // empty: removed
+#if defined(_WIN32) || defined(_WIN64)
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) unsetenv(name);
+    else setenv(name, value.c_str(), 1);
+#endif
+}
+
 int exitCode(int status) {
 #if defined(_WIN32) || defined(_WIN64)
     return status;
@@ -31,11 +40,28 @@ int exitCode(int status) {
 #endif
 }
 
-// Generated code is written to a file, so errors in it can show it.
+// Runs `program`, with what it prints in `output`. False if it can't start.
+bool runCaptured(const std::filesystem::path& program, std::string& output, int& code) {
+#if defined(_WIN32) || defined(_WIN64)
+    // cmd.exe drops the outer quotes and keeps the ones around the path.
+    FILE* pipe = _popen(("\"" + quoted(program) + " 2>&1\"").c_str(), "r");
+#else
+    FILE* pipe = popen((quoted(program) + " 2>&1").c_str(), "r");
+#endif
+    if (!pipe) return false;
+    char buffer[4096];
+    while (size_t n = std::fread(buffer, 1, sizeof buffer, pipe)) output.append(buffer, n);
+#if defined(_WIN32) || defined(_WIN64)
+    code = exitCode(_pclose(pipe));
+#else
+    code = exitCode(pclose(pipe));
+#endif
+    return true;
+}
+
 bool parseText(const std::string& text, const std::filesystem::path& path, ErrorHandler& errorHandler, ProgramFile& out) {
-    writeFile(text, path);
     Lexer lexer(&errorHandler);
-    if (!lexer.analyze(path)) return false;
+    if (!lexer.analyzeText(text, path)) return false;
     Parser parser(&errorHandler);
     if (!parser.parse(lexer.getTokenList())) return false;
     out = std::move(parser.program());
@@ -123,6 +149,8 @@ bool RunHarness::prepare(std::vector<ProgramFile>& files, size_t& mainFile, Erro
     if (!callText(name, *file.expects, call, errorHandler)) return false;
     const bool returns = !isFundamental(file.expects->returnType, BasicType::Null);
     ProgramFile generated;
+    // Written to a file, so an error about an argument can show the call.
+    writeFile(returns ? "$\"{" + call + "}\\n\";\n" : call + ";\n", m_folder / "run.frc");
     if (!parseText(returns ? "$\"{" + call + "}\\n\";\n" : call + ";\n", m_folder / "run.frc", errorHandler, generated))
         return false;
     printStrings(generated.statements);
@@ -210,18 +238,14 @@ bool TestHarness::prepare(std::vector<ProgramFile>& files, size_t& mainFile, Err
             if (auto* f = functionOf(definition.get())) declared.insert(f->nameToken.value);
             auto* example = dynamic_cast<ExampleDefinition*>(definition.get());
             if (!example || file.isLibrary) continue;
-            m_examples.push_back(Example{ example->text, example->token.position, false, false, {}, {}, {}, 0 });
+            m_examples.push_back({ example->text, example->token.position });
             expressions.push_back(std::move(example->expression));
             definition = nullptr;
         }
         std::erase_if(file.definitions, [](const DefinitionPtr& d) { return !d; });
     }
-    // The program's own main code: only functions named after files stay.
-    if (!files[mainFile].expects) files[mainFile].statements.clear();
-    std::erase_if(files[mainFile].definitions, [](const DefinitionPtr& d) {
-        auto* f = functionOf(d.get());
-        return f && f->nameToken.value == "main";
-    });
+    if (m_examples.empty()) return true;
+    (void)mainFile; // stays: combineFiles leaves its code out of a test build
 
     std::string externals;
     for (const auto& [name, declaration] : { std::pair<std::string, std::string>{ "getenv", "fn getenv(name: str): (null);" },
@@ -240,9 +264,10 @@ bool TestHarness::prepare(std::vector<ProgramFile>& files, size_t& mainFile, Err
     text += "<!define>\nlet from: i32 = 0;\nlet first = getenv(\"FRACTAL_EXAMPLE\");\n"
             "if first != &null => from = atoi(first);\n";
     for (size_t i = 0; i < m_examples.size(); i++)
-        text += "if from <= " + std::to_string(i) + " => example" + std::to_string(i) + "();\n";
+        if (m_selected(m_examples[i].text))
+            text += "if from <= " + std::to_string(i) + " => example" + std::to_string(i) + "();\n";
     ProgramFile generated;
-    if (!parseText(text, m_folder / "test.frc", errorHandler, generated)) return false;
+    if (!parseText(text, std::string(ExamplesFunction) + ".frc", errorHandler, generated)) return false;
 
     // Put each example's expression in its function (names with a `$` can't
     // clash with the program's).
@@ -280,45 +305,37 @@ bool TestHarness::prepare(std::vector<ProgramFile>& files, size_t& mainFile, Err
             if (auto* call = dynamic_cast<ExpressionStatement*>(test->ifBody.get()))
                 if (auto* c = dynamic_cast<Call*>(call->expression.get())) c->funcToken.value = "$" + c->funcToken.value;
     files.push_back(std::move(generated));
-    mainFile = files.size() - 1;
     return true;
 }
 
 void TestHarness::run(const std::filesystem::path& program) {
-    size_t first = 0;
-    while (first < m_examples.size()) {
-#if defined(_WIN32) || defined(_WIN64)
-        _putenv_s("FRACTAL_EXAMPLE", std::to_string(first).c_str());
-        FILE* pipe = _popen((quoted(program) + " 2>&1").c_str(), "r");
-#else
-        setenv("FRACTAL_EXAMPLE", std::to_string(first).c_str(), 1);
-        FILE* pipe = popen((quoted(program) + " 2>&1").c_str(), "r");
-#endif
-        if (!pipe) return;
+    std::vector<size_t> chosen;
+    for (size_t i = 0; i < m_examples.size(); i++)
+        if (m_selected(m_examples[i].text)) chosen.push_back(i);
+    setVariable("FRACTAL_TEST", "-1");
+    size_t next = 0; // in `chosen`
+    while (next < chosen.size()) {
+        setVariable("FRACTAL_EXAMPLE", std::to_string(chosen[next]));
         std::string output;
-        char buffer[4096];
-        while (size_t n = std::fread(buffer, 1, sizeof buffer, pipe)) output.append(buffer, n);
-#if defined(_WIN32) || defined(_WIN64)
-        const int code = exitCode(_pclose(pipe));
-#else
-        const int code = exitCode(pclose(pipe));
-#endif
-        size_t at = output.find(Start);
-        size_t last = first;
+        int code = 0;
+        if (!runCaptured(program, output, code)) break;
+        size_t current = next;
         bool finished = false;
-        while (at != std::string::npos) {
+        for (size_t at = output.find(Start); at != std::string::npos;) {
             const size_t line = output.find('\n', at);
-            const size_t next = output.find(Start, line);
-            last = (size_t)std::atoll(output.c_str() + at + std::string(Start).size());
-            if (last >= m_examples.size() || line == std::string::npos) break;
-            Example& example = m_examples[last];
-            example.ran = true;
-            std::string text = output.substr(line + 1, next == std::string::npos ? next : next - line - 1);
+            if (line == std::string::npos) break;
+            const size_t following = output.find(Start, line);
+            const size_t number = (size_t)std::atoll(output.c_str() + at + std::string(Start).size());
+            const auto found = std::find(chosen.begin(), chosen.end(), number);
+            if (found == chosen.end()) break;
+            current = (size_t)(found - chosen.begin());
+            ExampleCase& example = m_examples[number];
+            const std::string text = output.substr(line + 1, following == std::string::npos ? following : following - line - 1);
             const size_t pass = text.find(Pass), fail = text.find(Fail);
             finished = pass != std::string::npos || fail != std::string::npos;
-            example.passed = pass != std::string::npos;
+            example.status = pass != std::string::npos ? TestCase::Status::Passed : TestCase::Status::Failed;
             example.output = text.substr(0, std::min(pass, fail));
-            if (!example.passed && fail != std::string::npos) {
+            if (fail != std::string::npos) {
                 const size_t start = text.find(':', fail + std::string(Fail).size()) + 1;
                 const size_t end = text.find(End, start), between = text.find(And, start);
                 if (between != std::string::npos && end != std::string::npos) {
@@ -326,54 +343,34 @@ void TestHarness::run(const std::filesystem::path& program) {
                     example.expected = text.substr(between + std::string(And).size(), end - between - std::string(And).size());
                 }
             }
-            at = next;
+            at = following;
         }
-        if (finished && last + 1 == m_examples.size() && code == 0) return;
-        // The program ended during an example: that one failed.
-        Example& example = m_examples[std::min(last, m_examples.size() - 1)];
-        if (!finished || code != 0) {
-            example.ran = true;
-            example.passed = false;
+        if (!finished || code != 0) { // the program ended during an example: that one failed
+            ExampleCase& example = m_examples[chosen[current]];
+            example.status = TestCase::Status::Failed;
             example.exitCode = code;
         }
-        first = last + 1;
+        next = current + 1;
     }
+    setVariable("FRACTAL_EXAMPLE", "");
+    setVariable("FRACTAL_TEST", "");
 }
 
-int TestHarness::report(bool built, const std::string* document) const {
-    size_t passed = 0;
-    nlohmann::json list = nlohmann::json::array();
-    auto lineOf = [](const Position& p) { return p.line; };
-    auto columnOf = [](const Position& p) { return p.startIndex >= p.lineIndexOffset ? p.startIndex - p.lineIndexOffset + 1 : 1; };
-    for (const Example& example : m_examples) {
-        passed += example.passed;
-        nlohmann::json one{ { "file", std::filesystem::absolute(example.position.sourceFilePath).string() },
-                            { "line", lineOf(example.position) }, { "column", columnOf(example.position) },
-                            { "text", example.text }, { "ran", example.ran }, { "passed", example.passed } };
-        if (!example.got.empty() || !example.expected.empty()) {
-            one["got"] = example.got;
-            one["expected"] = example.expected;
-        }
-        if (!example.output.empty()) one["output"] = example.output;
-        if (example.exitCode) one["exitCode"] = example.exitCode;
-        list.push_back(one);
-        if (document || !built || example.passed) continue;
-        std::cout << "FAILED  " << example.position.sourceFilePath.filename().string() << ":" << lineOf(example.position)
+void TestHarness::report() const {
+    size_t passed = 0, ran = 0;
+    for (const ExampleCase& example : m_examples) {
+        if (example.status == TestCase::Status::NotRun) continue;
+        ran++;
+        if (example.status == TestCase::Status::Passed) { passed++; continue; }
+        std::cout << "FAILED  " << example.position.sourceFilePath.filename().string() << ":" << example.position.line
                   << ": example " << example.text << "\n";
-        if (one.contains("got")) std::cout << "        got " << example.got << ", expected " << example.expected << "\n";
-        if (!example.output.empty()) std::cout << "        printed: " << example.output << (example.output.back() == '\n' ? "" : "\n");
+        if (!example.got.empty() || !example.expected.empty())
+            std::cout << "        got " << example.got << ", expected " << example.expected << "\n";
+        if (!example.output.empty())
+            std::cout << "        printed: " << example.output << (example.output.back() == '\n' ? "" : "\n");
         if (example.exitCode) std::cout << "        ended the program (exit code " << example.exitCode << ")\n";
     }
-    const bool ok = built && passed == m_examples.size();
-    if (document) {
-        nlohmann::json all = nlohmann::json::parse(*document);
-        all["examples"] = list;
-        std::cout << all.dump(2) << "\n";
-    } else if (built) {
-        if (m_examples.empty()) std::cout << "No examples to check: write `example f(2) == 4;` inside <define>\n";
-        else std::cout << passed << " of " << m_examples.size() << " examples hold\n";
-    }
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (ran) std::cout << passed << " of " << ran << " examples hold\n";
 }
 
 } // namespace Fractal

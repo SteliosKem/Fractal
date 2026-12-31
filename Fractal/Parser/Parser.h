@@ -119,6 +119,7 @@ namespace Fractal {
 		TypePtr unitAfter(BasicType type);
 		std::vector<TypePtr> typeArguments();
 		DefinitionPtr definitionEnum();
+		DefinitionPtr definitionTest();
 		StatementPtr statementMatch();
 		ExpressionPtr expressionObject(const Token& classToken);
 		ExpressionPtr expressionCast(const Token& token, TypePtr target);

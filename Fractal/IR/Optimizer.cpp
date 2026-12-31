@@ -1722,7 +1722,7 @@ bool callDirectly(Function& f, const std::unordered_map<std::string, std::string
 void useConstantGlobals(Program& program) {
     std::unordered_map<std::string, const GlobalVariable*> constants;
     for (const auto& g : program.globals)
-        if (g.values.size() == 1) constants[g.name] = &g;
+        if (g.values.size() == 1 && g.addresses.empty() && g.function.empty()) constants[g.name] = &g;
     for (const auto& f : program.functions)
         for (const auto& in : f.body) {
             for (const Value* v : {&in.dst, &in.dst2})
@@ -1747,29 +1747,35 @@ void dropUnused(Program& program) {
     if (!byName.count("main")) return;
     std::unordered_set<std::string> reached{"main"};
     std::vector<const Function*> work{byName["main"]};
-    std::unordered_map<std::string, std::string> records;
-    for (const auto& g : program.globals)
-        if (!g.function.empty()) records[g.name] = g.function;
+    std::unordered_map<std::string, const GlobalVariable*> globals;
+    for (const auto& g : program.globals) globals[g.name] = &g;
+    std::unordered_set<std::string> named; // globals the kept code uses
     auto reach = [&](const std::string& name) {
         if (auto it = byName.find(name); it != byName.end() && reached.insert(name).second) work.push_back(it->second);
+    };
+    // A global, with what its data points at: a function value's code, an
+    // object's vtable and the methods in it.
+    std::function<void(const std::string&)> name = [&](const std::string& symbol) {
+        auto it = globals.find(symbol);
+        if (it == globals.end() || !named.insert(symbol).second) return;
+        if (!it->second->function.empty()) reach(it->second->function);
+        for (const auto& [offset, target] : it->second->addresses) {
+            reach(target);
+            name(target);
+        }
     };
     while (!work.empty()) {
         const Function* f = work.back();
         work.pop_back();
         for (const auto& in : f->body) {
             if (in.op == Op::Call) reach(in.label);
-            if (in.a.kind == ValueKind::Global) // a function used as a value
-                if (auto it = records.find(in.a.symbol); it != records.end()) reach(it->second);
+            for (const Value* v : {&in.dst, &in.dst2, &in.a, &in.b, &in.index})
+                if (v->kind == ValueKind::Global) name(v->symbol);
+            for (const auto& arg : in.args)
+                if (arg.kind == ValueKind::Global) name(arg.symbol);
         }
     }
     std::erase_if(program.functions, [&](const Function& f) { return !reached.count(f.name); });
-
-    std::unordered_set<std::string> named;
-    for (const auto& f : program.functions)
-        for (const auto& in : f.body) {
-            for (const Value* v : {&in.dst, &in.dst2, &in.a, &in.b, &in.index}) named.insert(v->symbol);
-            for (const auto& arg : in.args) named.insert(arg.symbol);
-        }
     std::erase_if(program.globals, [&](const GlobalVariable& g) { return !named.count(g.name); });
 }
 

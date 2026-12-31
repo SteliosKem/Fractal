@@ -2376,6 +2376,280 @@ generic library functions, a 2D array, each call in a loop getting a fresh
 array (with and without register allocation and `-g`), and the errors. The
 analyzer test that said `f([1, 2])` is an error now checks it's allowed.
 
+---
+
+# Inheritance, first step: `class Child inherits Parent`
+
+- **What a child gets:** every field and method of its parent and the
+  parent's ancestors. One parent per class; the parent may be a generic
+  instance (`inherits List<i32>`), and a generic class may inherit
+  (`class Named<T> inherits Box<T>`, which the instance resolves).
+- **Layout:** a copy of the parent's layout (same offsets), then the
+  child's own fields from the parent's whole size, padding included, so a
+  write through a `(Parent)` never reaches the child's fields. Inherited
+  fields keep the parent's initial values. A `(Child)` pointer converts
+  implicitly to a pointer to any ancestor; nothing converts downwards, and
+  objects don't convert by value.
+- **Methods:** an inherited method keeps its symbol (`Shape.area`); the
+  child's object is a valid `this` for it. Calls are chosen from the static
+  type: no virtual dispatch yet.
+- **Private members** are usable only in the methods of the class that
+  declares them, not in a child's.
+- **Errors:** inheriting from itself (directly or in a cycle), from an
+  unknown type, an enum or a non-class type; redefining an inherited member
+  (no overriding yet), with a note at the inherited one; inheriting from a
+  class with `init()` or `destroy()` (a child wouldn't run them yet). A child
+  may have its own `init()` and `destroy()`.
+- **How:** `inherits` is a keyword; the parser reads the parent with
+  `parseType` into `ClassDefinition::parentType`. `SemanticAnalyzer::
+  inheritLayout` resolves it and copies its fields and methods;
+  `StructLayout::parent` links the layouts, and `StructField::owner` /
+  `StructMethod::owner` name the declaring class (privacy checks, error
+  messages, and `--symbols` references to inherited fields).
+  `analyzeFieldInitials` checks a parent's initial values before its child's,
+  in any definition order. `tryCast` accepts the upward pointer conversion
+  (a no-op: the parent is at offset 0). `--symbols` gives a class's
+  `inherits`. The VS Code grammar highlights `inherits Parent`.
+
+**Tests: 411 → 419:** `Tests/programs/inheritance.frc` (inherited fields,
+methods and initial values over two levels, upward pointer conversions,
+copies and comparisons of a child; with and without register allocation),
+the analyzer (layout, members, privacy, redefinition, every error, generic
+parents and children) and `--symbols` (`inherits`, references to inherited
+fields). gcc isn't installed here, so the e2e test is skipped in this
+environment; the program was linked with MSVC's `link.exe` and returns 42
+both ways.
+
+---
+
+# Virtual methods, `super`, and init / destroy chains
+
+- **Overriding:** `public virtual f()` in a class; `public override f()` in
+  a class inheriting it, with the same parameters, return type and access.
+  Errors: overriding a method that isn't virtual (naming where to add
+  `virtual`), `override` with nothing to replace, redefining a virtual
+  method without `override`, a different signature or access (with a note
+  at the original), and `virtual` / `override` on init(), destroy() or a
+  field.
+- **Dispatch:** a call through a pointer (`p->f()`, `f()` / `this->f()` in
+  a method), `@p` or `p[i]` loads the function from the object's vtable; a
+  call on a variable, field, array element or new object, whose class is
+  exact, stays direct.
+- **`super.f(args)`:** the parent's version of f (own or inherited), called
+  directly on `this`. Only method calls; not `super.destroy()`.
+- **init():** a child without one is made with its parent's. A child's own
+  must start with `super.init(args);` (the only place it's allowed), or gets
+  `super.init();` added when the parent's takes no arguments.
+- **destroy():** the class's own, then each ancestor's (`destroyChain`); a
+  class without its own runs its ancestors'.
+- **Objects:** the first class in a chain with a virtual method gets a hidden
+  `$vtable` field (8-aligned, after its parent's fields); classes below use
+  the same offset. Its "initial value" is the address of the class's vtable
+  (`StructField::initialSymbol`), so every way of making an object sets it:
+  locals and their arrays, object literals and `Class(args)`, fields, and
+  globals (an address in the data, `GlobalVariable::addresses`). A copy
+  (`let`, assignment, argument, return) resets the copy's pointer to its own
+  class, so a `Shape` copied from a `Rect` through a pointer is a `Shape`.
+  Virtual calls inside a parent's init() already reach the child's versions.
+- **How:** `virtual`, `override` and `super` are keywords. `StructMethod::
+  slot` and `StructLayout::vtable` / `vtableOffset` / `vtableSymbol`
+  (`SemanticAnalyzer::addMethod`); overrides are checked once all
+  signatures are declared (`checkOverrides`; generic instances made earlier
+  wait in `m_overrideChecks`). `Call::virtualSlot` / `vtableOffset` make the
+  IRBuilder load `[[this + offset] + 8 * slot]` and emit an IR `Call` with no
+  label and the address in `a`; the CodeGenerator moves it to r11 before the
+  arguments and emits `call r11`. Each class's vtable is a global of `dq`
+  addresses (`Class.$vtable`), and its functions are kept by `pruneUnused`
+  and compiled for generic instances (`useMethod`). `analyzeSuperCall`,
+  `chainInit` (inserts `super.init()`), `IRBuilder::callDestroy` (runs the
+  chain), `resetVtable` (after copies). The VS Code grammar highlights the
+  new keywords.
+
+**Tests: 419 → 424:** `Tests/programs/virtual_methods.frc` (overrides over
+three levels, dispatch through pointers, `this`, an array of pointers and
+`@p`, `super.name()`, `super.init(s, s)`, a copy through a pointer, the
+order of a three-level init / destroy chain) and `virtual_edges.frc` (a
+vtable added below a class without one, global objects and arrays of them,
+a 100-element array, objects in fields and returned by value, a private
+override, a virtual method returning an object, generic parents and
+children, an inherited destroy()), both with and without register
+allocation; analyzer tests for the vtable layout, every overriding error,
+`super`, and the init / destroy chains. gcc isn't installed here, so the e2e
+tests are skipped in this environment: both programs (and every existing
+e2e program) were linked with MSVC's `link.exe` and return what the tests
+expect, the new ones also with `-g`.
+
+# Tests: `test "name" { ... }` and `Fractal test`
+
+```frc
+<define>
+test "adds negative numbers" {
+    assert(add(-2, -3) == -5, "-2 + -3 should be -5");
+}
+<!define>
+```
+
+- **Running:** `Fractal test` (a project) or `Fractal test -f file.frc`
+  builds the tests as `<name>-tests` and runs each in its own process, so a
+  failed `assert`, a `panic`, a bounds error or a crash stops only that test.
+  Exit code 0 passes. Text output: `test "name" ... ok` / `FAILED (exit code
+  1)` with what it printed, then a count; the exit code is 1 if any failed.
+  `--filter <text>` (`--exact`) picks tests; with `--check` they're only
+  checked. `--report <file>` also writes the JSON document to a file (for
+  any build), so an editor can show the text run in a terminal and still
+  read the results.
+- **Other builds** check the tests too (errors say `Test 'name'`) but leave
+  them out of the program.
+- **JSON:** a `tests` list (name, file, range of `test "name"`, status, and
+  after a run the exit code, time and output). `--symbols` lists tests as
+  `kind: "test"`.
+- **How:** `test` is recognized only before a string inside `<define>`
+  (`Parser::definitionTest`), so it stays a valid name. A test is a
+  `FunctionDefinition` with `testName`; `combineFiles` names it
+  `__test_<n>`, warns about two tests with one name, and marks it
+  `fromLibrary` outside test builds so `pruneUnused` drops it. In a test
+  build, the main file's code is left out (a `fn main` is renamed), and
+  `addTestMain` parses a generated `main` (`Lexer::analyzeText`) that calls
+  the test numbered `atoi(getenv("FRACTAL_TEST"))`, declaring the two C functions unless
+  the program does. `runTests` (Sequence.cpp) runs the tests and fills
+  `ErrorHandler::setTests`.
+
+Also fixed: `<algorithm>` is included in Common.h (g++ didn't compile the
+analyzer, code generator and emitter without it), and `Fractal -f file.frc`
+for a file in the current folder no longer stops with "cannot create
+directories".
+
+**Tests: 424 → 434:** `Tests/test_tests.cpp`: parsing (`test` still a name,
+a missing body), naming and leaving tests out, the duplicate warning, the
+test build's `main`, the JSON list and an error inside a test; with nasm and
+gcc, a run (passing, an assert, a bounds error, `return;`, output captured,
+the main file's code not run, the program still built separately) and
+filters. Its toolchain check also works on Windows (`where`), where these
+tests ran with WinLibs gcc and nasm.
+
+# Doc comments
+
+```frc
+/// Adds two numbers.
+fn add(a: i64, b: i64): i64 { return a + b; }
+```
+
+- `///` lines right above a definition document it. The compiler treats them
+  as comments; with `--symbols` each definition that has them carries `doc`
+  (the lines without `///` and one space, joined with `\n`). Parameters and
+  a file's own code have none (a comment above a function isn't theirs).
+- The VS Code grammar colors `///` as documentation.
+- **Tests: 434 → 435** (`symbols: /// doc comments above a definition`).
+
+# Error codes and `Fractal explain`
+
+```
+Error[E0022]: Cannot use '+' between 'i32' and 'str'
+main.frc:4:12:      return a + "hi";
+...
+For what a code means, run: Fractal explain <code>
+```
+
+- Every error and warning has a code: `E0001`–`E0120` for errors,
+  `W0001`–`W0004` for warnings. The text output shows it as `Error[E0022]:`,
+  and the JSON diagnostics carry it as `"code"`.
+- `Fractal explain E0022` prints what the code means, with an example and a
+  fix. The code can be written `e22` or `E0022`. `explain --all` lists every
+  code, and with `--json` both print JSON (`code`, `title`, `explanation`).
+  An unknown code exits with 1.
+- The codes are given in one place, `Error/Codes.cpp`: a table of codes and
+  ordered rules matching the messages. Messages stay as they were, so a
+  diagnostic no rule matches has no code. A test checks that every message
+  the compiler can report has one.
+- **Tests: 435 → 439** (`codes: …`).
+
+# A language server: `Fractal lsp`
+
+- `Fractal lsp` is a Language Server Protocol server on stdin/stdout
+  (`Lsp/Server.cpp`): diagnostics as the editor types (with their codes and
+  notes), Go to Definition, Find References, Hover (with `///` docs),
+  document symbols and Rename, across a project's files. See the README for
+  Neovim and Helix setups.
+- Each change runs the compiler's own check (`--check --symbols`) in
+  process. The editor's unsaved text reaches it through file overlays:
+  `setFileOverlay(path, text)` makes `readFile` / `readLine` return the
+  text instead of the file's (keyed by absolute path; on Windows any case
+  and slash).
+- On Windows, stdin and stdout are switched to binary for the server
+  (`Content-Length` counts bytes).
+- **Tests: 439 → 442** (`lsp: …`: URIs, diagnostics following unsaved text,
+  and definition / references / hover / symbols / rename in a project).
+
+# Packages: `Fractal add`, `fetch`, `remove`
+
+- `Fractal add <git-url> [--name n] [--rev r]` clones a repository into
+  `packages/<name>`, lists it under `"Packages"` in build_config.json and
+  pins its commit in `fractal.lock`; `Fractal fetch` brings every package
+  back to its locked commit; `Fractal remove <name>` undoes `add`
+  (`Sequence/Packages.cpp`). See the README's Packages section.
+- `Fractal build` compiles the packages' `.frc` files as libraries, like
+  the standard library: definitions only (`Package files can only contain
+  definitions`, E0005), unused ones left out. A package that isn't fetched
+  is an error (`Package 'x' isn't fetched: run 'Fractal fetch' in …`,
+  E0005); building never uses the network.
+- `"PackagesPath"` in build_config.json moves the packages' folder (an
+  editor checking a copy of the project points it at the real one).
+- git runs with quoted arguments that can't reach the shell (no quotes,
+  `$`, `%`, backticks or newlines; nothing starting with `-`), and
+  never waits for a password.
+- **Tests: 442 → 444** (`packages: …`, with a local repository: add at a
+  tag, build, fetch the locked commit rather than the newest, a package
+  with top-level code, remove).
+
+# Unsigned arithmetic, `@internal`, keyword hover, and the tests on Windows
+
+- **`u32` and `u64` are unsigned in arithmetic too:** `/`, `%`, `>>`,
+  `<` `<=` `>` `>=`, constant folding, and conversions to and from floats
+  (IR: `UDiv`, `UMod`, `UShiftRight`, `Below` … `AboveEqual`). Two integers
+  of one size, one of them unsigned, combine to the unsigned type like in C;
+  before, the right side's type won, so `u + 1` was an `i32`. **This changes
+  what existing programs with `u32` / `u64` do.** Comparing one with
+  `>= 0` or `< 0` warns (W0005), since it can't be negative.
+- **Bounds-check elimination** only trusts `i32` and `i64` variables:
+  unsigned ones wrap to large indexes, and `i8` / `i16` ones wrap early. It
+  also no longer looks through explicit narrowing (`i32(i) < a.size` says
+  nothing about a big `i`), which removed checks that were needed.
+- **`@internal` is enforced** (E0013): only the file that defines it can name
+  it. The code of a generic definition counts as being in its own file.
+- **`Fractal lsp`:** hovering a keyword explains it (`Lsp/Keywords.cpp`, the
+  same texts as the Fractal Editor). Rename refuses every keyword of the
+  lexer, instead of a separate list.
+- **Names the assembler reserves** (`abs`, `to`, `at`, `far`, `r8`,
+  `static`…) work on Windows and Linux: they're written `$abs` in NASM.
+- **Large stack frames on Windows** (4 KB of locals or more) touch each page
+  in order; a function with a big local array could crash before.
+- **The tests that run programs were skipped on Windows** (they looked for
+  the tools with `which … > /dev/null`, which cmd.exe can't run). They run
+  now.
+- **Tests: 444 → 450.**
+
+# Renaming methods, packages of packages, and characters outside ASCII
+
+- **Rename in `Fractal lsp`** renames a virtual method together with the ones
+  it overrides and the ones that override it; before, only one was renamed
+  and the program stopped compiling. `--symbols` has the link: `overrides`.
+- **Rename and Find References on a generic's members** cover every instance:
+  `Box<i32>` and `Box<bool>` have their own definitions, and only one's uses
+  were found. Names from the standard library or a package can't be renamed.
+- **Document symbols** list enum values (they looked for a kind that doesn't exist).
+- **Packages of packages** are fetched, pinned and compiled too, flat in
+  `packages/`. Two packages that need different versions of another are an
+  error, unless the project lists it itself. `remove` deletes what only the
+  removed package needed.
+- **"Unknown character"** shows the whole character (`é`, `“`), once,
+  instead of one error with half a character per byte. A UTF-8 byte-order
+  mark at the start of a file is skipped.
+- **`Fractal packages`** lists what a project uses (`--json` with each
+  package's files, for editors).
+- The test runner takes `--shard i/n`.
+- **Tests: 450 → 455.**
+- **The VS Code extension** (`vscode-fractal/`) runs `Fractal lsp`: errors,
+  navigation, hover and rename, next to the highlighting it had.
 
 ---
 
@@ -2526,3 +2800,45 @@ and `operator` have a meaning where they can appear, and new exit code 103.
   output in four build variants; the compiler ran clean under the address and
   undefined-behaviour sanitizers.
 - Not run on Windows.
+
+---
+
+# Merging `optimizer` with `compiler-hardening`
+
+Both branches grew from the same commit: one with the optimizer and the
+language features above, the other with inheritance, tests, packages, error
+codes and the language server.
+
+## Decisions
+
+| Both branches had | Now |
+|---|---|
+| `Fractal test`: tests on one, examples on the other | It runs the tests, then the examples. `--filter`, `--exact`, `--check`, `--report` and `--json` cover both. The exit code is 1 if either has a failure. |
+| `examples` in the JSON | Has the form of `tests` (`status`, `range`, ...) instead of `line`, `column`, `ran` and `passed`. |
+| `Fractal test <file>` and `-f <file>` | Both work. The first uses the standard library and leaves no files; the second behaves like `Fractal -f`. |
+| Unsigned arithmetic | One version. |
+
+## The features together
+
+- **Methods with type parameters** are inherited, but can't be overridden or
+  called with `super`: a table of virtual methods has one entry per method.
+- **`super.f(...)`** takes named arguments, defaults and conditions.
+- **`super.init()` is added** when all the parent's parameters have defaults.
+- **Virtual calls** check `where` when they run, not when compiling: the method
+  that runs may have another condition.
+- **The optimizer** knows a class's table of virtual methods is used, and
+  doesn't take it for a constant. `--performance-notes` names virtual calls.
+
+## Found on the way
+
+- A value in `$"..."` with a parameter whose type starts with a parenthesis,
+  such as `{total(shapes, fn(s: (Shape)) => s->area())}`, was read as an
+  unterminated string.
+- `fractal_tests` with an option it doesn't know ran every test; now it's an
+  error.
+- Every message has an error code, with new ones for units (E0025), named
+  arguments (E0026), `where` (E0027), `for` (E0032), `defer` (E0033), `?`
+  (E0034), function values (E0042), slices (E0051) and values in strings
+  (E0052). The language server and the VS Code grammar know the new keywords.
+
+**Tests: 455 and 445 → 493.** Not run on Windows.

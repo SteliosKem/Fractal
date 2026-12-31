@@ -58,8 +58,7 @@ JsonBuild buildJson(const std::string &source, const std::string &name,
 }
 
 bool haveTools() {
-    return std::system("which nasm > /dev/null 2>&1") == 0
-        && std::system("which gcc > /dev/null 2>&1") == 0;
+    return tf::toolOnPath("nasm") && tf::toolOnPath("gcc");
 }
 
 // The text that `range` covers in `source`, checked against line/column.

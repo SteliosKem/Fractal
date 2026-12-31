@@ -25,6 +25,10 @@
     "comments": {
       "patterns": [
         {
+          "name": "comment.line.documentation.fractal",
+          "match": "///.*$"
+        },
+        {
           "name": "comment.line.double-slash.fractal",
           "match": "//.*$"
         },
@@ -87,11 +91,22 @@
       ]
     },
     "class-definition": {
-      "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-      "captures": {
-        "1": { "name": "storage.type.class.fractal" },
-        "2": { "name": "entity.name.type.class.fractal" }
-      }
+      "patterns": [
+        {
+          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.class.fractal" },
+            "2": { "name": "entity.name.type.class.fractal" }
+          }
+        },
+        {
+          "match": "\\b(inherits)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.inherits.fractal" },
+            "2": { "name": "entity.other.inherited-class.fractal" }
+          }
+        }
+      ]
     },
     "enum-definition": {
       "match": "\\b(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
@@ -157,16 +172,30 @@
           "match": "\\b(let|fn|class|enum|const)\\b"
         },
         {
+          "comment": "Ordinary names except in these places",
+          "name": "keyword.control.fractal",
+          "match": "\\bdefer(?=\\s*[A-Za-z0-9_{@$])|(?<=[A-Za-z0-9_])\\s+in(?=\\s+[A-Za-z0-9_\\[(\"$])|(?<=[A-Za-z0-9_)\\]>])\\s+where(?=\\s+[A-Za-z0-9_(!])"
+        },
+        {
+          "name": "storage.type.fractal",
+          "match": "\\bexample(?=\\s+[A-Za-z0-9_(\"$!@])|(?<=public|private)\\s+operator(?=\\s*[^A-Za-z0-9_\\s:(])"
+        },
+        {
+          "comment": "test \"name\" { ... }: test is a keyword only before a string",
+          "name": "storage.type.test.fractal",
+          "match": "\\btest(?=\\s*\")"
+        },
+        {
           "name": "storage.modifier.fractal",
-          "match": "\\b(external|internal|global|private|public)\\b"
+          "match": "\\b(external|internal|global|private|public|virtual|override)\\b"
         },
         {
           "name": "keyword.operator.logical.fractal",
           "match": "\\b(and|or)\\b"
         },
         {
-          "name": "variable.language.this.fractal",
-          "match": "\\b(this)\\b"
+          "name": "variable.language.fractal",
+          "match": "\\b(this|super)\\b"
         }
       ]
     },

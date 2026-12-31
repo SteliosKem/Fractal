@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -110,6 +111,26 @@ namespace Fractal {
         // any body is analyzed, so definitions may be used before they appear.
         void declareTypes(Definition* d);
         void computeLayout(ClassDefinition& cls);
+        // `class Child inherits Parent`: copies the parent's fields and methods
+        // into the child's layout; its own fields continue at `offset`.
+        void inheritLayout(ClassDefinition& cls, int64_t& offset, int64_t& alignment);
+        // Reports a member redefining an inherited one (true if it does);
+        // the last argument ends the message.
+        using InheritedClash = std::function<bool(const std::string&, const Position&, const std::string&)>;
+        bool addMethod(ClassDefinition& cls, FunctionDefinition& method, bool isPrivate,
+                       const InheritedClash& inheritedClash);
+        static bool isSpecialMethod(const std::string& name); // init / destroy
+        void checkOverrides(ClassDefinition& cls);
+        // `super.f(args)` inside a method of a class that inherits: the
+        // parent's f, called on `this` without virtual dispatch.
+        void analyzeSuperCall(MemberAccess& node);
+        // A child's init(): starts by running its parent's init (an explicit
+        // `super.init(...)` first, or one added when it takes no arguments).
+        void chainInit(FunctionDefinition& init);
+        Position memberPosition(const std::string& owner, const std::string& name) const;
+        // Private members are usable only inside the methods of the class
+        // that declares them (`owner`), not those of classes inheriting them.
+        bool canUsePrivate(const std::string& owner) const;
         bool classNameClash(const std::string& what, const Token& nameToken);
         void declareFunctions(Definition* d);
 
@@ -141,6 +162,9 @@ namespace Fractal {
         void promoteSmall(ExpressionPtr* e);
         void declareEnum(EnumDefinition& node);
         bool typeNameTaken(const Token& name, const std::string& kind);
+        // False (after reporting) if `name`, used at `at`, is an @internal
+        // definition of another file.
+        bool canUseInternal(const std::string& name, const Position& at);
         std::vector<Note> firstDefinedHere(const std::string& name, const SymbolTable& table) const;
         void analyzeEnumValue(MemberAccess& node, const EnumDefinition& definition, bool payloadAnalyzed = false);
         void visit(GenericDefinition& node) override;
@@ -157,6 +181,9 @@ namespace Fractal {
         void computeEnumLayout(EnumDefinition& node);
         void ensureLayout(const std::string& name);
         void analyzeFieldInitial(ClassDefinition& cls, VariableDefinition& field);
+        // Checks every field's initial value once (a parent's before its
+        // child's, which copies them into its inherited fields).
+        bool analyzeFieldInitials(ClassDefinition& cls);
         bool isImplicitMember(const Token& name);
         void replaceWithThisMember(ExpressionPtr member, const Position& at);
 
@@ -294,12 +321,20 @@ namespace Fractal {
         std::unordered_map<std::string, GenericDefinition*> m_genericTypes{};
         std::unordered_map<std::string, GenericDefinition*> m_genericFunctions{};
         std::unordered_map<std::string, GenericDefinition*> m_genericMethods{}; // "Class.method"
+        std::unordered_map<std::string, Position> m_internal{}; // @internal definitions, by name
         std::vector<DefinitionPtr> m_instances{};
         std::unordered_map<std::string, Definition*> m_instanceCache{};
         std::map<std::string, InstanceOrigin> m_instanceOrigins{};
         std::vector<Definition*> m_pendingBodies{};
         std::unordered_map<std::string, FunctionDefinition*> m_lazyMethods{};
         int m_instantiationDepth{ 0 };
+        // Overrides are checked against the methods they replace once every
+        // signature is declared; instances made before that wait here.
+        bool m_functionsDeclared{ false };
+        std::vector<ClassDefinition*> m_overrideChecks{};
+        // The `super.init(...)` that may run: the first statement of the
+        // child's init() being analyzed.
+        const Expression* m_allowedSuperInit{ nullptr };
         // The type a value is about to be given (a declared variable, an
         // assignment's target, the return type), for `Option.None`.
         TypePtr m_expectedType{};
@@ -313,6 +348,7 @@ namespace Fractal {
         bool m_inTopLevelMain{ false };
         // Any file's top-level code (its return type comes from `expects`).
         bool m_inFileCode{ false };
+        bool m_inTest{ false }; // a `test "name" { ... }`
         std::vector<SymbolTable> m_localStack{};
 
         std::vector<uint8_t> m_loopStack{};

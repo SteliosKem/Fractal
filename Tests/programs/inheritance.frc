@@ -1,0 +1,51 @@
+<define>
+
+// Inheritance: a child's object starts with its parent's fields (same
+// offsets), the parent's methods work on it, and a pointer to a child
+// converts to a pointer to any class it inherits from. Exits with 42.
+
+class Shape {
+    public id: i32 = 7;
+    private area2: i64 = 0;
+
+    public setArea(a: i64) { area2 = a * 2; }
+    public area(): i64 { return area2 / 2; }
+}
+
+class Rect inherits Shape {
+    public w: i64 = 0;
+    public h: i64 = 0;
+
+    public fill() { setArea(w * h); }   // an inherited method, by name
+}
+
+class Square inherits Rect {
+    public side(): i64 { return w; }    // an inherited field, by name
+}
+
+fn areaOf(s: (Shape)): i64 { return s->area(); }
+
+<!define>
+
+let r: Rect;
+r.w = 3;
+r.h = 4;
+r.fill();
+if r.area() != 12 => return 1;
+if areaOf(&r) != 12 => return 2;            // (Rect) -> (Shape)
+if r.id != 7 => return 3;                   // the parent's initial value
+
+let q = Square { w: 5, h: 5, id: 1 };
+q.fill();
+let s: (Shape) = &q;                        // (Square) -> (Shape), two levels up
+if s->area() != 25 => return 4;
+let p: (Rect) = &q;
+if p->w != 5 or q.side() != 5 => return 5;
+if q.id != 1 => return 6;
+
+let copy = q;                               // objects of a child copy whole
+if copy != q => return 7;
+copy.h = 6;
+if copy == q => return 8;
+
+return 42;

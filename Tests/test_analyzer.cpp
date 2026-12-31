@@ -950,6 +950,306 @@ TEST_CASE("analyzer: locals and parameters hide members; members hide globals") 
           == "Undefined name 'x'");
 }
 
+TEST_CASE("analyzer: a child's layout starts with its parent's, padding included") {
+    // The child is defined first: layouts don't depend on order.
+    auto r = analyze("<define>\nclass C inherits P { public c: i32 = 3; }\n"
+                     "class P { public a: i64 = 1; private b: i32 = 2; }\n<!define>\nreturn 0;",
+                     "inherit_layout");
+    REQUIRE(r->analyzeOk);
+    const auto *p = layoutOf(*r, "P");
+    const auto *c = layoutOf(*r, "C");
+    REQUIRE(p != nullptr);
+    REQUIRE(c != nullptr);
+    CHECK(c->parent == p);
+    CHECK(p->parent == nullptr);
+    REQUIRE_EQ(c->fields.size(), size_t{3});
+    CHECK(c->fields[0].name == "a");
+    CHECK_EQ(c->fields[1].offset, (int64_t)8);
+    CHECK(c->fields[1].owner == "P");
+    CHECK(c->fields[1].isPrivate);
+    CHECK_EQ(c->fields[2].offset, (int64_t)16); // after all 16 bytes of P
+    CHECK(c->fields[2].owner == "C");
+    CHECK_EQ(c->size, (int64_t)24);
+    CHECK_EQ(c->alignment, (int64_t)8);
+    // Inherited fields keep the parent's initial values.
+    REQUIRE_EQ(c->fields[1].initial.size(), size_t{1});
+    CHECK_EQ(c->fields[1].initial[0], (int64_t)2);
+    CHECK_EQ(c->fields[2].initial[0], (int64_t)3);
+}
+
+TEST_CASE("analyzer: a child has its ancestors' fields and methods") {
+    const std::string classes =
+        "<define>\nclass A { public x: i64 = 0; public getX(): i64 { return x; } }\n"
+        "class B inherits A { public y: i64 = 0; public sum(): i64 { return x + getX() + y; } }\n"
+        "class C inherits B { public all(): i64 { return this->sum() + x; } }\n"
+        "fn takeA(a: (A)): i64 { return a->x; }\n<!define>\n";
+    CHECK(analyze(classes + "let c: C; c.x = 1; c.y = 2; return i32(c.getX() + c.sum() + c.all());",
+                  "inherit_members")->analyzeOk);
+    CHECK(analyze(classes + "let c = C { x: 1, y: 2 }; let p: (C) = &c; return i32(p->getX());",
+                  "inherit_literal")->analyzeOk);
+    // A pointer converts to a pointer to any ancestor, in arguments and lets.
+    CHECK(analyze(classes + "let c: C; let a: (A) = &c; let b: (B) = &c; a = b; return i32(takeA(&c));",
+                  "inherit_upcast")->analyzeOk);
+    // Not the other way, and objects don't convert at all.
+    CHECK(firstError(*analyze(classes + "let a: A; let c: (C) = &a; return 0;", "inherit_downcast"))
+              .find("(C)") != std::string::npos);
+    CHECK(!analyze(classes + "let c: C; let a: A = c; return 0;", "inherit_slice")->analyzeOk);
+    // A parent doesn't get its children's members.
+    CHECK(firstError(*analyze(classes + "let a: A; return i32(a.y);", "inherit_not_down"))
+          == "Class 'A' has no field 'y'");
+    CHECK(firstError(*analyze(classes + "let b: B; return i32(b.all());", "inherit_not_down_method"))
+          == "Class 'B' has no method 'all'");
+}
+
+TEST_CASE("analyzer: private members stay private to the class that declares them") {
+    const std::string parent =
+        "<define>\nclass P { private n: i64 = 0; private bump() { n = n + 1; } public get(): i64 { bump(); return n; } }\n";
+    CHECK(analyze(parent + "class C inherits P { public twice(): i64 { return get() + get(); } }\n<!define>\n"
+                           "let c: C; return i32(c.twice() + c.get());",
+                  "inherit_private_ok")->analyzeOk);
+    CHECK(firstError(*analyze(parent + "class C inherits P { public peek(): i64 { return n; } }\n<!define>\nreturn 0;",
+                              "inherit_private_field"))
+          == "Field 'n' of class 'P' is private; only its methods can use it");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public go() { bump(); } }\n<!define>\nreturn 0;",
+                              "inherit_private_method"))
+          == "Method 'bump' of class 'P' is private; only its methods can call it");
+    CHECK(firstError(*analyze(parent + "class C inherits P { }\n<!define>\nlet c = C { n: 1 }; return 0;",
+                              "inherit_private_literal"))
+          == "Field 'n' of class 'P' is private; only its methods can use it");
+}
+
+TEST_CASE("analyzer: inherited members can't be redefined") {
+    auto field = analyze("<define>\nclass P { public x: i32; }\nclass C inherits P { public x: i64; }\n<!define>\nreturn 0;",
+                         "inherit_redefine_field");
+    CHECK(firstError(*field)
+          == "'x' is already a member of class 'P', which 'C' inherits from; members can't be redefined");
+    REQUIRE(field->eh.errors().size() == 1);
+    CHECK(field->eh.errors()[0].notes.size() == 1);
+    auto method = analyze("<define>\nclass P { public f(): i32 { return 1; } }\nclass Q inherits P { }\n"
+                          "class C inherits Q { public f(): i32 { return 2; } }\n<!define>\nreturn 0;",
+                          "inherit_redefine_method");
+    CHECK(firstError(*method)
+          == "'f' is already a member of class 'P', which 'C' inherits from; members can't be redefined "
+             "(only virtual methods can be overridden)");
+    auto virtualMethod = analyze("<define>\nclass P { public virtual f(): i32 { return 1; } }\n"
+                                 "class C inherits P { public f(): i32 { return 2; } }\n<!define>\nreturn 0;",
+                                 "inherit_redefine_virtual");
+    CHECK(firstError(*virtualMethod)
+          == "'f' is already a member of class 'P', which 'C' inherits from; mark it 'override' to replace it");
+    auto fieldAsMethod = analyze("<define>\nclass P { public f: i32; }\n"
+                                 "class C inherits P { public override f(): i32 { return 2; } }\n<!define>\nreturn 0;",
+                                 "inherit_override_field");
+    CHECK(firstError(*fieldAsMethod)
+          == "'f' is already a member of class 'P', which 'C' inherits from; members can't be redefined");
+}
+
+TEST_CASE("analyzer: a vtable pointer goes where the first virtual method appears") {
+    auto r = analyze("<define>\nclass A { public a: i32 = 1; }\n"
+                     "class B inherits A { public b: i32 = 2; public virtual f(): i32 { return b; } }\n"
+                     "class C inherits B { public override f(): i32 { return 3; } public virtual g() { } }\n"
+                     "<!define>\nreturn 0;",
+                     "vtable_layout");
+    REQUIRE(r->analyzeOk);
+    const auto *a = layoutOf(*r, "A");
+    const auto *b = layoutOf(*r, "B");
+    const auto *c = layoutOf(*r, "C");
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    REQUIRE(c != nullptr);
+    CHECK_EQ(a->vtableOffset, (int64_t)-1);
+    CHECK(a->vtableSymbol.empty());
+    // B: A's 4 bytes, the vtable pointer at 8, then b.
+    CHECK_EQ(b->vtableOffset, (int64_t)8);
+    REQUIRE_EQ(b->fields.size(), size_t{3});
+    CHECK(b->fields[1].name == "$vtable");
+    CHECK(b->fields[1].initialSymbol == "B.$vtable");
+    CHECK_EQ(b->fields[2].offset, (int64_t)16);
+    CHECK_EQ(b->size, (int64_t)24);
+    REQUIRE_EQ(b->vtable.size(), size_t{1});
+    CHECK(b->vtable[0] == "B.f");
+    // C: the same pointer (now to C's vtable); f replaced, g added.
+    CHECK_EQ(c->vtableOffset, (int64_t)8);
+    CHECK(c->fields[1].initialSymbol == "C.$vtable");
+    REQUIRE_EQ(c->vtable.size(), size_t{2});
+    CHECK(c->vtable[0] == "C.f");
+    CHECK(c->vtable[1] == "C.g");
+    CHECK_EQ(c->findMethod("f")->slot, 0);
+    CHECK(c->findMethod("f")->owner == "C");
+    CHECK_EQ(c->size, (int64_t)24);
+}
+
+TEST_CASE("analyzer: overriding rules") {
+    const std::string parent =
+        "<define>\nclass P { public virtual f(x: i64): i64 { return x; } public g(): i32 { return 0; }\n"
+        "private virtual h() { } }\n";
+    CHECK(analyze(parent + "class C inherits P { public override f(x: i64): i64 { return x + 1; } "
+                           "private override h() { } }\n<!define>\nreturn 0;",
+                  "override_ok")->analyzeOk);
+    CHECK(firstError(*analyze(parent + "class C inherits P { public override g(): i32 { return 1; } }\n"
+                                       "<!define>\nreturn 0;",
+                              "override_not_virtual"))
+          == "'P.g' isn't virtual, so 'C' can't override it (mark it 'virtual' in 'P')");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public override k() { } }\n<!define>\nreturn 0;",
+                              "override_nothing"))
+          == "'k' is marked 'override', but 'C' inherits no method 'k'");
+    CHECK(firstError(*analyze("<define>\nclass C { public override k() { } }\n<!define>\nreturn 0;",
+                              "override_no_parent"))
+          == "'k' is marked 'override', but 'C' inherits no method 'k'");
+    auto params = analyze(parent + "class C inherits P { public override f(x: i32): i64 { return 1; } }\n"
+                                   "<!define>\nreturn 0;",
+                          "override_params");
+    CHECK(firstError(*params)
+          == "'f' must take the same parameters and return the same type as 'P.f', which it overrides");
+    REQUIRE(!params->eh.errors().empty());
+    CHECK(params->eh.errors()[0].notes.size() == 1);
+    CHECK(firstError(*analyze(parent + "class C inherits P { public override f(x: i64): i32 { return 1; } }\n"
+                                       "<!define>\nreturn 0;",
+                              "override_return"))
+          == "'f' must take the same parameters and return the same type as 'P.f', which it overrides");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public override h() { } }\n<!define>\nreturn 0;",
+                              "override_access"))
+          == "'h' must be private, like 'P.h', which it overrides");
+    CHECK(firstError(*analyze("<define>\nclass C { public virtual init() { } }\n<!define>\nreturn 0;",
+                              "virtual_init"))
+          == "init() can't be 'virtual'; a parent's init() runs by itself (or through super.init(...))");
+    auto field = analyze("<define>\nclass C { public virtual x: i32; }\n<!define>\nreturn 0;", "virtual_field");
+    CHECK(!field->parseOk);
+    CHECK(firstError(*field) == "Only methods can be 'virtual'");
+    // An override in a generic child, of a generic parent.
+    CHECK(analyze("<define>\nclass Box<T> { public v: T; public virtual get(): T { return v; } }\n"
+                  "class Twice<T> inherits Box<T> { public override get(): T { return v + v; } }\n<!define>\n"
+                  "let t: Twice<i64>; let b: (Box<i64>) = &t; return i32(b->get());",
+                  "override_generic")->analyzeOk);
+    CHECK(firstError(*analyze("<define>\nclass Box<T> { public v: T; public virtual get(): T { return v; } }\n"
+                              "class Bad inherits Box<i64> { public override get(): i32 { return 1; } }\n<!define>\n"
+                              "return 0;",
+                              "override_generic_bad"))
+          == "'get' must take the same parameters and return the same type as 'Box<i64>.get', which it overrides");
+}
+
+TEST_CASE("analyzer: super calls the parent's version of a method") {
+    const std::string parent =
+        "<define>\nclass P { public virtual f(): i64 { return 1; } private p() { } public n: i32; }\n";
+    CHECK(analyze(parent + "class C inherits P { public override f(): i64 { return super.f() + 1; } }\n"
+                           "<!define>\nreturn 0;",
+                  "super_ok")->analyzeOk);
+    CHECK(firstError(*analyze(parent + "<!define>\nreturn i32(super.f());", "super_outside"))
+          == "'super' can only be used in the methods of a class that inherits from another");
+    CHECK(firstError(*analyze("<define>\nclass A { public f(): i64 { return super.f(); } }\n<!define>\nreturn 0;",
+                              "super_no_parent"))
+          == "'super' can only be used in the methods of a class that inherits from another");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public g(): (P) { return super; } }\n<!define>\nreturn 0;",
+                              "super_alone"))
+          == "'super' only calls the parent's methods: super.method(...)");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public g(): i32 { return super.n; } }\n<!define>\nreturn 0;",
+                              "super_field"))
+          == "'super' only calls the parent's methods: super.method(...)");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public g() { super.q(); } }\n<!define>\nreturn 0;",
+                              "super_missing"))
+          == "Class 'P' has no method 'q'");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public g() { super.p(); } }\n<!define>\nreturn 0;",
+                              "super_private"))
+          == "Method 'p' of class 'P' is private; only its methods can call it");
+    CHECK(firstError(*analyze(parent + "class C inherits P { public g() { super.init(); } }\n<!define>\nreturn 0;",
+                              "super_no_init"))
+          == "Class 'P' has no init() to call");
+}
+
+TEST_CASE("analyzer: init() and destroy() chain through parents") {
+    const std::string withArgs =
+        "<define>\nclass P { public x: i64; public init(x: i64) { this->x = x; } public destroy() { } }\n";
+    // A child without init() is made with its parent's.
+    CHECK(analyze(withArgs + "class C inherits P { }\n<!define>\nlet c = C(3); return i32(c.x);",
+                  "chain_inherited_init")->analyzeOk);
+    // ... which needs its arguments.
+    CHECK(!analyze(withArgs + "class C inherits P { }\n<!define>\nlet c: C; return 0;",
+                   "chain_inherited_init_args")->analyzeOk);
+    // Its own init() must start with super.init(...) when the parent's takes arguments.
+    CHECK(analyze(withArgs + "class C inherits P { public y: i64; public init(v: i64) { super.init(v); y = v; } }\n"
+                             "<!define>\nlet c = C(3); return i32(c.x + c.y);",
+                  "chain_super_init")->analyzeOk);
+    auto missing = analyze(withArgs + "class C inherits P { public init(v: i64) { } }\n<!define>\nreturn 0;",
+                           "chain_missing_super_init");
+    CHECK(firstError(*missing) == "init() of class 'C' must start with super.init(...): 'P.init' takes arguments");
+    CHECK(firstError(*analyze(withArgs + "class C inherits P { public init(v: i64) { let y = v; super.init(v); } }\n"
+                                         "<!define>\nreturn 0;",
+                              "chain_late_super_init"))
+          == "init() of class 'C' must start with super.init(...): 'P.init' takes arguments");
+    CHECK(firstError(*analyze(withArgs + "class C inherits P { public init(v: i64) { super.init(v); super.init(v); } }\n"
+                                         "<!define>\nreturn 0;",
+                              "chain_twice_super_init"))
+          == "super.init(...) can only be the first statement of init()");
+    CHECK(firstError(*analyze(withArgs + "class C inherits P { public init() { super.init(1); } public f() { super.init(2); } }\n"
+                                         "<!define>\nreturn 0;",
+                              "chain_super_init_elsewhere"))
+          == "super.init(...) can only be the first statement of init()");
+    CHECK(firstError(*analyze(withArgs + "class C inherits P { public init() { super.init(\"s\"); } }\n<!define>\nreturn 0;",
+                              "chain_super_init_args"))
+          .find("Argument 1 of 'P.init' must be 'i64'") == 0);
+    CHECK(firstError(*analyze(withArgs + "class C inherits P { public destroy() { super.destroy(); } }\n"
+                                         "<!define>\nreturn 0;",
+                              "chain_super_destroy"))
+          == "A parent's destroy() runs by itself after the child's; it isn't called with super");
+    // A parent's init() without arguments runs by itself.
+    CHECK(analyze("<define>\nclass P { public init() { } }\nclass C inherits P { public init() { } }\n<!define>\n"
+                  "let c: C; return 0;",
+                  "chain_implicit_init")->analyzeOk);
+    // A child of a class with destroy() isn't copied either.
+    CHECK(!analyze(withArgs + "class C inherits P { }\n<!define>\nlet c = C(1); let d = c; return 0;",
+                   "chain_destroy_no_copy")->analyzeOk);
+    // A private init() of the parent: only its methods make children.
+    CHECK(firstError(*analyze("<define>\nclass P { private init() { } }\nclass C inherits P { }\n<!define>\n"
+                              "let c = C(); return 0;",
+                              "chain_private_init"))
+          == "init() of class 'P' is private; only its methods can make a 'C'");
+    // The destroy chain: the child's own, then its ancestors'.
+    auto r = analyze("<define>\nclass A { public destroy() { } }\nclass B inherits A { }\n"
+                     "class C inherits B { public destroy() { } }\n<!define>\nreturn 0;",
+                     "chain_destroy_layout");
+    REQUIRE(r->analyzeOk);
+    const auto *c = layoutOf(*r, "C");
+    REQUIRE(c != nullptr);
+    REQUIRE_EQ(c->destroyChain.size(), size_t{2});
+    CHECK(c->destroyChain[0] == "C.destroy");
+    CHECK(c->destroyChain[1] == "A.destroy");
+    const auto *b = layoutOf(*r, "B");
+    REQUIRE_EQ(b->destroyChain.size(), size_t{1});
+    CHECK(b->destroyChain[0] == "A.destroy");
+}
+
+TEST_CASE("analyzer: what a class can't inherit from") {
+    CHECK(firstError(*analyze("<define>\nclass C inherits Nope { }\n<!define>\nreturn 0;", "inherit_unknown"))
+          == "Unknown type 'Nope'");
+    CHECK(firstError(*analyze("<define>\nclass C inherits C { }\n<!define>\nreturn 0;", "inherit_self"))
+          == "Class 'C' cannot inherit from itself");
+    auto cycle = analyze("<define>\nclass A inherits B { }\nclass B inherits A { }\n<!define>\nreturn 0;",
+                         "inherit_cycle");
+    CHECK(!cycle->analyzeOk);
+    CHECK(firstError(*cycle).find("inherits from itself through") != std::string::npos);
+    CHECK(firstError(*analyze("<define>\nenum E { X, Y }\nclass C inherits E { }\n<!define>\nreturn 0;",
+                              "inherit_enum"))
+          == "'E' is not a class; 'C' can only inherit from a class");
+    // A child may have its own init() and destroy().
+    CHECK(analyze("<define>\nclass P { public x: i32; }\n"
+                  "class C inherits P { public init(v: i32) { x = v; } public destroy() { } }\n"
+                  "<!define>\nlet c = C(4); return c.x;",
+                  "inherit_child_init")->analyzeOk);
+    auto noName = analyze("<define>\nclass C inherits { }\n<!define>\nreturn 0;", "inherit_no_name");
+    CHECK(!noName->parseOk);
+    CHECK(firstError(*noName).find("Expected the parent class's name after 'inherits'") != std::string::npos);
+}
+
+TEST_CASE("analyzer: inheriting from and by generic classes") {
+    const std::string box =
+        "<define>\nclass Box<T> { public value: T; public get(): T { return value; } }\n";
+    CHECK(analyze(box + "class IntBox inherits Box<i32> { public twice(): i32 { return get() * 2; } }\n<!define>\n"
+                        "let b: IntBox; b.value = 4; let p: (Box<i32>) = &b; return b.twice() + p->get();",
+                  "inherit_from_generic")->analyzeOk);
+    CHECK(analyze(box + "class Named<T> inherits Box<T> { public id: i64; }\n<!define>\n"
+                        "let n: Named<i64>; n.value = 3; return i32(n.get() + n.id);",
+                  "inherit_generic_child")->analyzeOk);
+}
+
 TEST_CASE("analyzer: field initial values are checked constants") {
     auto r = analyze("<define>\nclass A { public x: i32 = 3; public p: (A) = &null; public xs: [i64, 3] = [1, -2, 3]; }\n"
                      "<!define>\nreturn 0;", "field_initial");

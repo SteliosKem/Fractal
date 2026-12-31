@@ -24,7 +24,14 @@ static Size sizeOf(const Expression& e) {
     return e.expressionType ? typeSize(e.expressionType) : Size::DWord;
 }
 
-static Cond comparison(TokenType type) {
+static Cond comparison(TokenType type, bool isUnsigned = false) {
+    switch (type) {
+    case LESS:          if (isUnsigned) return Cond::Below; break;
+    case LESS_EQUAL:    if (isUnsigned) return Cond::BelowEqual; break;
+    case GREATER:       if (isUnsigned) return Cond::Above; break;
+    case GREATER_EQUAL: if (isUnsigned) return Cond::AboveEqual; break;
+    default: break;
+    }
     switch (type) {
     case EQUAL_EQUAL:   return Cond::Equal;
     case BANG_EQUAL:    return Cond::NotEqual;
@@ -32,17 +39,6 @@ static Cond comparison(TokenType type) {
     case LESS_EQUAL:    return Cond::LessEqual;
     case GREATER:       return Cond::Greater;
     default:            return Cond::GreaterEqual;
-    }
-}
-
-// The same comparison on unsigned values.
-static Cond unsignedCond(Cond cond) {
-    switch (cond) {
-    case Cond::Less:         return Cond::Below;
-    case Cond::LessEqual:    return Cond::BelowEqual;
-    case Cond::Greater:      return Cond::Above;
-    case Cond::GreaterEqual: return Cond::AboveEqual;
-    default:                 return cond;
     }
 }
 
@@ -340,15 +336,20 @@ void IRBuilder::visit(VariableDefinition& node) {
             int64_t bytes = typeByteSize(node.variableType);
             std::vector<int64_t> image((size_t)bytes, 0); // one entry per byte
             bool any = false;
-            auto put = [&](int64_t offset, Size sz, int64_t value) {
+            auto put = [&](int64_t offset, Size sz, int64_t value, const std::string& symbol) {
                 any = true;
+                if (!symbol.empty()) { // a vtable pointer: the linker fills in its address
+                    global.addresses.push_back({offset, symbol});
+                    return;
+                }
                 for (int64_t k = 0; k < (int64_t)sz; k++) // little-endian
                     image[(size_t)(offset + k)] = (uint8_t)((uint64_t)value >> (8 * k));
             };
             // An initializer's pieces already include the initial values of
             // the fields it doesn't give.
             if (node.initializer)
-                for (const auto& piece : node.constantPieces) put(piece.offset, piece.size, piece.value);
+                for (const auto& piece : node.constantPieces)
+                    put(piece.offset, piece.size, piece.value, piece.symbol);
             else
                 forEachInitialValue(node.variableType, 0, put);
             global.elementSize = Size::Byte;
@@ -410,8 +411,8 @@ void IRBuilder::visit(VariableDefinition& node) {
         // Destroyed when its block ends (or on return / break / continue).
         if (const StructLayout* layout = structLayout(node.variableType);
             layout && !layout->enumInfo && !m_destroyScopes.empty()) {
-            if (const StructMethod* destroy = layout->findMethod("destroy"))
-                m_destroyScopes.back().push_back({{object, {}}, destroy->symbol});
+            if (!layout->destroyChain.empty())
+                m_destroyScopes.back().push_back({{object, {}}, layout->destroyChain});
         }
         return;
     }
@@ -444,6 +445,16 @@ void IRBuilder::visit(ClassDefinition& node) {
         if (auto* method = dynamic_cast<FunctionDefinition*>(definition.get());
             method && (!method->lazy || method->analyzed))
             definition->accept(*this);
+
+    // A class with virtual methods: its vtable, the address of each slot's
+    // function, in the data section.
+    const StructLayout& layout = node.layout;
+    if (layout.vtableSymbol.empty()) return;
+    GlobalVariable vtable{layout.vtableSymbol, Size::QWord,
+                          std::vector<int64_t>(layout.vtable.size(), 0), 0, ""}; // no type: not a variable (-g)
+    for (size_t slot = 0; slot < layout.vtable.size(); slot++)
+        vtable.addresses.push_back({8 * (int64_t)slot, layout.vtable[slot]});
+    m_program.globals.push_back(std::move(vtable));
 }
 
 void IRBuilder::visit(DecoratedDefinition& node) {
@@ -786,7 +797,7 @@ void IRBuilder::visit(BinaryOperation& node) {
     case LESS: case LESS_EQUAL: case GREATER: case GREATER_EQUAL:
     case EQUAL_EQUAL: case BANG_EQUAL: {
         Instruction in = make(Op::Compare, newTemp(Size::DWord), left, right);
-        in.cond = isUnsigned ? unsignedCond(comparison(op)) : comparison(op);
+        in.cond = comparison(op, isUnsigned);
         m_result = in.dst;
         emit(std::move(in));
         return;
@@ -1033,6 +1044,27 @@ void IRBuilder::buildCall(Call& node) {
     if (record) {
         emit(make(Op::Load, in.a, record));
         pushArg(record, false);
+    }
+    // A virtual method: the function at its slot of the receiver's vtable.
+    if (node.virtualSlot >= 0) {
+        Value receiver = in.args[result ? 1 : 0]; // `this` (after the result's address)
+        Value at = receiver;
+        if (node.vtableOffset != 0) {
+            at = newTemp(Size::QWord);
+            emit(make(Op::Add, at, receiver, Value::makeConstant(node.vtableOffset, Size::QWord)));
+        }
+        Value vtable = newTemp(Size::QWord);
+        emit(make(Op::Load, vtable, at));
+        Value entry = vtable;
+        if (node.virtualSlot != 0) {
+            entry = newTemp(Size::QWord);
+            emit(make(Op::Add, entry, vtable, Value::makeConstant(8 * (int64_t)node.virtualSlot, Size::QWord)));
+        }
+        Value function = newTemp(Size::QWord);
+        emit(make(Op::Load, function, entry));
+        in.label.clear();
+        in.a = function;
+        in.origin = newOrigin(IR::Origin::Kind::Call, node.funcToken.position, "virtual " + node.funcToken.value);
     }
     if (result) {
         emit(std::move(in));
@@ -1410,6 +1442,12 @@ Value IRBuilder::placeAddress(const Place& place, int64_t offset) {
     return result;
 }
 
+void IRBuilder::resetVtable(const Place& place, TypePtr type) {
+    const StructLayout* layout = structLayout(type);
+    if (!layout || layout->vtableOffset < 0 || layout->vtableSymbol.empty()) return;
+    storeConstant(place, layout->vtableOffset, Size::QWord, 0, layout->vtableSymbol);
+}
+
 // The scalars of a small plain object (no arrays or enum values inside), as
 // {offset, size}; false when it should be copied as 8-byte words instead.
 static bool scalarPieces(const TypePtr& type, int64_t base, std::vector<std::pair<int64_t, Size>>& out) {
@@ -1468,12 +1506,14 @@ void IRBuilder::copyObject(const Place& dst, const Place& src, const TypePtr& ty
     std::vector<std::pair<int64_t, Size>> pieces;
     if (isStructType(type) && scalarPieces(type, 0, pieces)) {
         for (const auto& [offset, size] : pieces) chunk(dst, src, offset, size);
+        resetVtable(dst, type);
         return;
     }
     // Small objects: one load and store per 8 bytes.
     if (bytes <= 128) {
         for (int64_t offset = 0; offset < whole; offset += 8) chunk(dst, src, offset, Size::QWord);
         tail(dst, src);
+        resetVtable(dst, type);
         return;
     }
 
@@ -1498,12 +1538,18 @@ void IRBuilder::copyObject(const Place& dst, const Place& src, const TypePtr& ty
     emit(jump(Op::Jump, loop));
     emit(jump(Op::Label, done));
     tail({{}, to}, {{}, from});
+    resetVtable(dst, type);
 }
 
-void IRBuilder::storeConstant(const Place& place, int64_t offset, Size size, int64_t value) {
+void IRBuilder::storeConstant(const Place& place, int64_t offset, Size size, int64_t value,
+                              const std::string& symbol) {
     Value constant = Value::makeConstant(value, size);
-    // x86 stores only 32-bit immediates (sign-extended).
-    if (size == Size::QWord && (value < INT32_MIN || value > INT32_MAX)) {
+    if (!symbol.empty()) {
+        // A vtable pointer: the address of the class's vtable.
+        constant = newTemp(Size::QWord);
+        emit(make(Op::AddressOf, constant, Value::makeGlobal(symbol, Size::QWord)));
+    } else if (size == Size::QWord && (value < INT32_MIN || value > INT32_MAX)) {
+        // x86 stores only 32-bit immediates (sign-extended).
         Value wide = newTemp(Size::QWord);
         emit(make(Op::Copy, wide, constant));
         constant = wide;
@@ -1517,13 +1563,13 @@ void IRBuilder::storeConstant(const Place& place, int64_t offset, Size size, int
 
 void IRBuilder::initializeObject(const Place& place, TypePtr type) {
     size_t count = 0;
-    forEachInitialValue(type, 0, [&](int64_t, Size, int64_t) { count++; });
+    forEachInitialValue(type, 0, [&](int64_t, Size, int64_t, const std::string&) { count++; });
     if (count == 0) return;
 
     // Few values (or a single object): store each one.
     if (count <= 64 || !isArrayType(type)) {
-        forEachInitialValue(type, 0, [&](int64_t offset, Size size, int64_t value) {
-            storeConstant(place, offset, size, value);
+        forEachInitialValue(type, 0, [&](int64_t offset, Size size, int64_t value, const std::string& symbol) {
+            storeConstant(place, offset, size, value, symbol);
         });
         return;
     }
@@ -1659,6 +1705,10 @@ void IRBuilder::buildObject(const Place& place, ObjectLiteral& literal) {
         bool given = std::any_of(literal.fields.begin(), literal.fields.end(),
                                  [&](const auto& f) { return f.name.value == field.name; });
         if (given) continue;
+        if (!field.initialSymbol.empty()) { // the vtable pointer
+            storeConstant(place, field.offset, Size::QWord, 0, field.initialSymbol);
+            continue;
+        }
         if (!field.initial.empty()) {
             Size size = typeSize(leafElementType(field.type));
             for (size_t k = 0; k < field.initial.size(); k++)
@@ -1667,8 +1717,8 @@ void IRBuilder::buildObject(const Place& place, ObjectLiteral& literal) {
         }
         Place at = shifted(place, field.offset);
         zeroFill(at, typeByteSize(field.type));
-        forEachInitialValue(field.type, 0, [&](int64_t offset, Size size, int64_t value) {
-            storeConstant(at, offset, size, value);
+        forEachInitialValue(field.type, 0, [&](int64_t offset, Size size, int64_t value, const std::string& symbol) {
+            storeConstant(at, offset, size, value, symbol);
         });
     }
     // Given fields, in the order they are written.
@@ -1692,11 +1742,14 @@ void IRBuilder::callDestroy(const Destructible& object) {
         visitStatement(object.deferred);
         return;
     }
-    Instruction in = make(Op::Call);
-    in.label = object.destroy;
-    in.args.push_back(placeAddress(object.place));
-    in.argFloat.push_back(false);
-    emit(std::move(in));
+    // The class's own destroy(), then each ancestor's.
+    for (const auto& destroy : object.destroy) {
+        Instruction in = make(Op::Call);
+        in.label = destroy;
+        in.args.push_back(placeAddress(object.place));
+        in.argFloat.push_back(false);
+        emit(std::move(in));
+    }
 }
 
 void IRBuilder::destroyScopes(size_t depth, const Value& keep) {
@@ -1921,6 +1974,13 @@ void IRBuilder::pruneUnused() {
             reached.insert(f.name);
             work.push_back(&f);
         }
+    // Functions named in the data (vtables) are reached too.
+    for (const auto& global : m_program.globals)
+        for (const auto& [offset, symbol] : global.addresses) {
+            used.insert(symbol);
+            auto callee = byName.find(symbol);
+            if (callee != byName.end() && reached.insert(symbol).second) work.push_back(callee->second);
+        }
     auto note = [&](const IR::Value& v) {
         if (v.kind != IR::ValueKind::Global) return;
         used.insert(v.symbol);
@@ -1977,7 +2037,7 @@ Value IRBuilder::convertFloat(Value value, const TypePtr& from, const TypePtr& t
         int64_t bits;
         if (isFundamental(to, BasicType::F32)) bits = (int64_t)std::bit_cast<uint32_t>((float)number);
         else if (isFloatType(to)) bits = std::bit_cast<int64_t>(number);
-        else bits = fitConstant((int64_t)number, to);
+        else bits = fitConstant(floatToInteger(number, to), to);
         return Value::makeConstant(bits, target);
     }
     if (isFloatType(from) && isFloatType(to)) {
@@ -1997,11 +2057,59 @@ Value IRBuilder::convertFloat(Value value, const TypePtr& from, const TypePtr& t
             value = wide;
         }
         Value result = newTemp(target);
+        if (isFundamental(from, BasicType::U64)) {
+            // The conversion is signed. From 2^63 on: half the value (its
+            // last bit kept, so it rounds the same), converted and doubled.
+            std::string big = newLabel("BigUnsigned"), end = newLabel("EndUnsigned");
+            Instruction test = make(Op::Compare, newTemp(Size::DWord), value, Value::makeConstant(0, Size::QWord));
+            test.cond = Cond::Less;
+            Value isBig = test.dst;
+            emit(std::move(test));
+            emit(jump(Op::JumpIfNotZero, big, isBig));
+            emit(make(Op::IntToFloat, result, value));
+            emit(jump(Op::Jump, end));
+            emit(jump(Op::Label, big));
+            Value half = newTemp(Size::QWord), last = newTemp(Size::QWord), odd = newTemp(Size::QWord);
+            emit(make(Op::UShiftRight, half, value, Value::makeConstant(1, Size::QWord)));
+            emit(make(Op::BitAnd, last, value, Value::makeConstant(1, Size::QWord)));
+            emit(make(Op::BitOr, odd, half, last));
+            Value halfResult = newTemp(target);
+            emit(make(Op::IntToFloat, halfResult, odd));
+            emit(make(Op::FAdd, result, halfResult, halfResult));
+            emit(jump(Op::Label, end));
+            return result;
+        }
         emit(make(Op::IntToFloat, result, value));
         return result;
     }
-    // A float to an integer: to i32 / i64, then narrower if needed.
-    Size through = (int)target < (int)Size::DWord ? Size::DWord : target;
+    // A float to a u64: from 2^63 on it doesn't fit the signed conversion,
+    // so convert what is above 2^63 and set the top bit.
+    if (isFundamental(to, BasicType::U64)) {
+        const Value limit = value.size == Size::QWord
+            ? Value::makeConstant(std::bit_cast<int64_t>(9223372036854775808.0), Size::QWord)
+            : Value::makeConstant((int64_t)std::bit_cast<uint32_t>(9223372036854775808.0f), Size::DWord);
+        std::string big = newLabel("BigUnsigned"), end = newLabel("EndUnsigned");
+        Value result = newTemp(Size::QWord);
+        Instruction test = make(Op::FCompare, newTemp(Size::DWord), value, limit);
+        test.cond = Cond::GreaterEqual;
+        Value isBig = test.dst;
+        emit(std::move(test));
+        emit(jump(Op::JumpIfNotZero, big, isBig));
+        emit(make(Op::FloatToInt, result, value));
+        emit(jump(Op::Jump, end));
+        emit(jump(Op::Label, big));
+        Value rest = newTemp(value.size), low = newTemp(Size::QWord), top = newTemp(Size::QWord);
+        emit(make(Op::FSub, rest, value, limit));
+        emit(make(Op::FloatToInt, low, rest));
+        emit(make(Op::Copy, top, Value::makeConstant(INT64_MIN, Size::QWord)));
+        emit(make(Op::BitXor, result, low, top));
+        emit(jump(Op::Label, end));
+        return result;
+    }
+    // A float to an integer: to i32 / i64 (a u32 needs i64's range), then
+    // narrower if needed.
+    Size through = isFundamental(to, BasicType::U32) ? Size::QWord
+                 : (int)target < (int)Size::DWord ? Size::DWord : target;
     Value integer = newTemp(through);
     emit(make(Op::FloatToInt, integer, value));
     if (through == target) return integer;

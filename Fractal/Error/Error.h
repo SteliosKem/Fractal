@@ -54,6 +54,29 @@ namespace Fractal {
 		// of a failed assembler or linker run.
 		std::string detail{};
 		Stage stage{ Stage::Build };
+		// Its error code (E0010…; Codes.h), found when it's reported; "" if none.
+		std::string code{};
+	};
+
+	// A `test "name" { ... }`, and how it went when `Fractal test` ran it.
+	struct TestCase {
+		std::string name;
+		Position position;   // its `test "name"`
+		std::string function; // what it is compiled as (`__test_<n>`)
+		enum class Status { NotRun, Passed, Failed } status{ Status::NotRun };
+		int exitCode{ 0 };
+		std::string output{};  // what it printed (stdout and stderr together)
+		double milliseconds{ 0 };
+	};
+
+	// An `example ...;`, and how it went when `Fractal test` ran it.
+	struct ExampleCase {
+		std::string text;
+		Position position;
+		TestCase::Status status{ TestCase::Status::NotRun };
+		std::string got{}, expected{}; // for `a == b` that doesn't hold
+		std::string output{};      // what it printed, such as a run-time error
+		int exitCode{ 0 };         // if it ended the program
 	};
 
 	enum class ErrorType {
@@ -98,6 +121,13 @@ namespace Fractal {
 		// `output` is the produced executable, or empty if none was produced.
 		// With symbols enabled, it also has a "symbols" object.
 		std::string toJson(const std::filesystem::path& output = {}) const;
+
+		// The program's tests (`Fractal test`), listed in the JSON as "tests".
+		void setTests(std::vector<TestCase> tests) { m_tests = std::move(tests); m_hasTests = true; }
+		const std::vector<TestCase>& tests() const { return m_tests; }
+		// Its examples, in a test build; "examples" in the JSON.
+		void setExamples(std::vector<ExampleCase> examples) { m_examples = std::move(examples); m_hasExamples = true; }
+		const std::vector<ExampleCase>& examples() const { return m_examples; }
 	private:
 		void print(const Error& error, ErrorType type) const;
 	private:
@@ -106,5 +136,9 @@ namespace Fractal {
 		std::vector<Error> m_hintList{};
 		Stage m_stage{ Stage::Build };
 		std::shared_ptr<SymbolIndex> m_symbols{};
+		std::vector<TestCase> m_tests{};
+		bool m_hasTests{ false };
+		std::vector<ExampleCase> m_examples{};
+		bool m_hasExamples{ false };
 	};
 }

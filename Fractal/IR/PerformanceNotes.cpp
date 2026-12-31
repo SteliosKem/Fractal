@@ -77,6 +77,11 @@ void reportPerformance(const Program& program, const std::set<std::filesystem::p
                 break;
             case Origin::Kind::Call: {
                 if (in.op != Op::Call) continue;
+                if (in.label.empty() && origin.reason.starts_with("virtual ")) {
+                    message = "This calls a virtual method on every turn of a loop; which class's version it is isn't "
+                              "known here, so its code can't be put in place of the call";
+                    break;
+                }
                 if (in.label.empty()) {
                     message = "This calls a function value on every turn of a loop; which function it is isn't known "
                               "here, so its code can't be put in place of the call";

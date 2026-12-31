@@ -1,0 +1,104 @@
+// Inheritance together with the other features: default and named arguments,
+// conditions, operators, generic methods, function values, defer, slices and
+// strings, in methods that are inherited, replaced and called with super.
+<define>
+class Shape {
+    public name: str;
+    public scale: i64 = 1;
+    public init(name: str = "shape", scale: i64 = 1 where scale > 0) {
+        this->name = name;
+        this->scale = scale;
+    }
+    public virtual area(times: i64 = 2, extra: i64 = 0): i64 { return scale * times + extra; }
+    public virtual describe(): str { return "a shape"; }
+    public operator +(other: i64): i64 { return area() + other; }
+    public operator ==(other: Shape): bool { return scale == other.scale; }
+    public apply<T>(f: fn(i64): T): T { return f(area()); }
+    public each(f: fn(i64)) { for i in 0..scale => f(i); }
+    public closure(): fn(i64): i64 {
+        let self = this;
+        return fn(n: i64): i64 { return self->area(n); };
+    }
+}
+class Square inherits Shape {
+    public side: i64;
+    public init(side: i64) {
+        super.init(scale: side, name: "square");
+        this->side = side;
+    }
+    public override area(times: i64 = 2, extra: i64 = 0): i64 {
+        defer print("[area]");
+        return super.area(extra: extra + side, times: times) * 10;
+    }
+    public override describe(): str { return "a square"; }
+}
+// No init of its own: the parent's runs with its defaults.
+class Plain inherits Shape { public extra: i32 = 7; }
+// Sets the parent up by itself: every parameter has a default.
+class Quiet inherits Shape {
+    public level: i32;
+    public init(level: i32) { this->level = level; }
+}
+class Tracked {
+    public label: str;
+    public init(label: str) { this->label = label; }
+    public destroy() { print($"~{label} "); }
+}
+class Child inherits Tracked {
+    public init() { super.init("parent"); }
+    public destroy() { print("~child "); }
+}
+// The only method is virtual: a table with one entry.
+class One { public virtual only(): i32 { return 1; } }
+class Two inherits One { public override only(): i32 { return 2; } }
+
+fn find(shapes: [(Shape)], name: str): Option<i64> {
+    for i, shape in shapes => if streq(shape->name, name) => return Option.Some(i);
+    return Option.None;
+}
+fn areaOf(shapes: [(Shape)], name: str): Option<i64> {
+    let at = find(shapes, name)?;
+    return Option.Some(shapes[at]->area());
+}
+fn total(shapes: [(Shape)], score: fn((Shape)): i64): i64 {
+    let sum: i64 = 0;
+    for shape in shapes => sum += score(shape);
+    return sum;
+}
+fn early(stop: bool): i32 {
+    let child = Child();
+    defer print("deferred ");
+    if stop => return 1;
+    let second = Tracked("second");
+    return 2;
+}
+example Square(3).side == 3;
+<!define>
+
+let square = Square(3);
+let shape = Shape(scale: 4);
+let plain = Plain();
+let quiet = Quiet(9);
+println($" {square.area()} {square.area(extra: 1)} {square.area(1)}");
+println($"{shape.area()} {shape.name} {plain.area()} {plain.extra} {quiet.name} {quiet.level}");
+
+let pointer: (Shape) = &square;
+println($" {pointer->area(times: 5)} {pointer->describe()} {shape.describe()}");
+println($" {square + 5} {shape + 5} {square == shape}");
+println($" {square.apply(fn(n: i64) => n + 1)} {square.apply::<str>(fn(n: i64): str { return "generic"; })}");
+let sum: i64 = 0;
+let at = &sum;
+square.each(fn(i: i64) { @at += i * 100; });
+println($"{sum}");
+let later = pointer->closure();
+println($" {later(4)}");
+
+let shapes: [(Shape), 3] = [&shape, &square, &plain];
+println($" {total(shapes, fn(s: (Shape)) => s->area())} {total(shapes[0..1], fn(s: (Shape)) => s->scale)}");
+println($"{unwrapOr(areaOf(shapes, "square"), i64(-1))} {unwrapOr(areaOf(shapes[2..], "square"), i64(-1))}");
+println($"{early(true)}");
+println($"{early(false)}");
+
+let one = One(); let two = Two();
+let either: (One) = &two;
+println($"{one.only()} {either->only()}");

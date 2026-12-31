@@ -82,9 +82,9 @@ namespace Fractal {
 		Less,
 		LessEqual,
 		Below,         // unsigned <
-		AboveEqual,    // unsigned >=
-		Above,         // unsigned >
 		BelowEqual,    // unsigned <=
+		Above,         // unsigned >
+		AboveEqual,    // unsigned >=
 		None
 	};
 

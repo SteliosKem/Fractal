@@ -136,6 +136,7 @@ TEST_CASE("features: function values and closures") { feature("functions"); }
 TEST_CASE("features: methods with type parameters") { feature("generic_methods"); }
 TEST_CASE("features: library functions that take functions") { feature("std_functions"); }
 TEST_CASE("features: units") { feature("units"); }
+TEST_CASE("features: inheritance with the other features") { feature("inheritance"); }
 
 TEST_CASE("features: failed slices and contracts stop the program") {
     if (!tools()) return;
@@ -197,6 +198,18 @@ TEST_CASE("features: errors with function values, operators and methods") {
     });
 }
 
+TEST_CASE("features: errors with inheritance and the other features") {
+    rejects({
+        {"class A { public virtual f<T>(x: T): T { return x; } }", ";", "A method with type parameters can't be 'virtual'"},
+        {"class A { public f<T>(x: T): T { return x; } }\nclass B inherits A { public g(): i32 { return super.f(1); } }", ";",
+         "has type parameters, so no class can override it"},
+        {"class A { public x: i32; public init(x: i32) { this->x = x; } }\nclass B inherits A { public init() { } }", ";", "super.init"},
+        {"class A { public init(x: i32 where x > 0) { } }\nclass B inherits A { public init() { super.init(0); } }", ";", "requires x > 0"},
+        {"class A { public f(a: i32): i32 { return a; } }\nclass B inherits A { public g(): i32 { return super.f(b: 1); } }", ";",
+         "has no parameter 'b'"},
+    });
+}
+
 TEST_CASE("features: units must match") {
     const std::string values = "let d: f64<m> = 5.0; let t: f64<s> = 2.0; let y = 2.0; ";
     const std::vector<std::pair<std::string, std::string>> cases = {
@@ -243,18 +256,58 @@ TEST_CASE("features: Fractal test runs the examples") {
     Fractal::writeFile(program("fn sq(x: i64): i64 { return x * x; }\nexample sq(3) == 9;\nexample sq(3) == 10;\n"
                                "fn at(i: i64): i32 { let a = [1, 2]; return a[i]; }\nexample at(4) == 1;\nexample sq(2) > 3;",
                                "println(\"not run\");"), file);
-    int code = 0;
-    const json doc = json::parse(capture([&] { code = Fractal::testProgram(file, options()); }));
-    CHECK_EQ(code, 1);
+    bool passed = true;
+    const json doc = json::parse(capture([&] { passed = Fractal::testFile(file, options()); }));
+    CHECK(!passed);
     const json &examples = doc["examples"];
     REQUIRE_EQ(examples.size(), (size_t)4);
-    CHECK(examples[0]["passed"].get<bool>());
-    CHECK(!examples[1]["passed"].get<bool>());
+    CHECK_EQ(examples[0]["status"].get<std::string>(), "passed");
+    CHECK_EQ(examples[1]["status"].get<std::string>(), "failed");
     CHECK_EQ(examples[1]["got"].get<std::string>(), "9");
     CHECK_EQ(examples[1]["expected"].get<std::string>(), "10");
-    CHECK_EQ(examples[1]["line"].get<int>(), 4);
+    CHECK_EQ(examples[1]["range"]["start"]["line"].get<int>(), 4);
     CHECK_EQ(examples[2]["exitCode"].get<int>(), 101); // it ended the program; the rest still ran
-    CHECK(examples[3]["passed"].get<bool>());
+    CHECK_EQ(examples[3]["status"].get<std::string>(), "passed");
+}
+
+TEST_CASE("features: Fractal test runs tests and examples together") {
+    if (!tools()) return;
+    fs::path file = folder("both") / "both.frc";
+    Fractal::writeFile(program("class Base { public virtual id(n: i32 = 1): i32 { return n; } }\n"
+                               "class Kid inherits Base { public override id(n: i32 = 1): i32 { return n * 2; } }\n"
+                               "@internal\nfn hidden(x: i32 where x > 0): i32 { return x + 1; }\n"
+                               "example hidden(1) == 2;\nexample Kid().id() == 2;\n"
+                               "test \"kid\" { assert(Kid().id(n: 4) == 8, \"8\"); }\n"
+                               "test \"hidden\" { println(\"said\"); assert(hidden(1) == 3, \"wrong\"); }",
+                               "println(\"not run\");"), file);
+    auto run = [&](const std::string &filter, bool exact, bool check, bool &ok) {
+        Fractal::BuildOptions o = options();
+        o.testFilter = filter;
+        o.exactTest = exact;
+        o.checkOnly = check;
+        const json doc = json::parse(capture([&] { ok = Fractal::testFile(file, o); }));
+        std::string all;
+        for (const char *kind : {"tests", "examples"})
+            for (const json &one : doc[kind]) all += one["status"].get<std::string>() + " ";
+        return all;
+    };
+    bool ok = true;
+    CHECK_EQ(run("", false, false, ok), "passed failed passed passed ");
+    CHECK(!ok);
+    CHECK_EQ(run("kid", false, false, ok), "passed notRun notRun notRun "); // the case counts
+    CHECK(ok);
+    CHECK_EQ(run("hidden", false, false, ok), "notRun failed passed notRun ");
+    CHECK_EQ(run("hidden(1) == 2", true, false, ok), "notRun notRun passed notRun ");
+    CHECK(ok);
+    CHECK_EQ(run("", false, true, ok), "notRun notRun notRun notRun ");
+    CHECK(ok);
+
+    Fractal::BuildOptions text = options();
+    text.jsonDiagnostics = false;
+    text.checkOnly = true;
+    CHECK_EQ(capture([&] { Fractal::testFile(file, text); }),
+             "both.frc:8: test \"kid\"\nboth.frc:9: test \"hidden\"\n"
+             "both.frc:6: example hidden(1) == 2\nboth.frc:7: example Kid().id() == 2\n");
 }
 
 TEST_CASE("features: symbols list examples and hide the compiler's variables") {

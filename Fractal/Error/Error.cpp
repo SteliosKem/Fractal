@@ -12,6 +12,7 @@
 #include <set>
 #include "json.hpp"
 #include "Analysis/SymbolIndex.h"
+#include "Error/Codes.h"
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
 #else
@@ -79,12 +80,18 @@ namespace Fractal {
 
 	void ErrorHandler::reportError(const Error& error) {
 		m_errorList.push_back(error);
-		m_errorList.back().stage = m_stage;
+		Error& added = m_errorList.back();
+		added.stage = m_stage;
+		if (added.code.empty())
+			if (const ErrorCode* code = errorCodeFor(added.message, m_stage, false)) added.code = code->code;
 	}
 
 	void ErrorHandler::reportWarning(const Error& error) {
 		m_warningList.push_back(error);
-		m_warningList.back().stage = m_stage;
+		Error& added = m_warningList.back();
+		added.stage = m_stage;
+		if (added.code.empty())
+			if (const ErrorCode* code = errorCodeFor(added.message, m_stage, true)) added.code = code->code;
 	}
 
 	void ErrorHandler::reportHint(const Error& error) {
@@ -114,6 +121,10 @@ namespace Fractal {
 		if (!m_warningList.empty())
 			summary += (summary.empty() ? "" : " and ") + plural(m_warningList.size(), "warning");
 		std::cerr << summary << " generated.\n";
+		bool coded = false;
+		for (const auto& e : m_errorList) coded = coded || !e.code.empty();
+		for (const auto& w : m_warningList) coded = coded || !w.code.empty();
+		if (coded) std::cerr << "For what a code means, run: Fractal explain <code>\n";
 	}
 
 	bool ErrorHandler::hasErrors() const {
@@ -142,6 +153,7 @@ namespace Fractal {
 		std::string _color = type == ErrorType::Error ? color(Color::Red) : color(Color::LightBlue);
 		out << _color << attribute(Attribute::Underlined)
 			<< (type == ErrorType::Error ? "Error" : type == ErrorType::Warning ? "Warning" : "Performance")
+			<< (error.code.empty() ? "" : "[" + error.code + "]")
 			<< attribute(Attribute::NotUnderlined) << ": " << attribute(Attribute::Reset);
 		out << color(Color::White) << error.message << attribute(Attribute::Reset) << '\n';
 		printSnippet(out, error.position, _color);
@@ -257,6 +269,7 @@ namespace Fractal {
 				j["severity"] = severity;
 				j["stage"] = stageName(error.stage);
 				j["message"] = error.message;
+				if (!error.code.empty()) j["code"] = error.code;
 				addLocation(j, error.position);
 				nlohmann::ordered_json notes = nlohmann::ordered_json::array();
 				for (const Note& note : error.notes) {
@@ -284,6 +297,33 @@ namespace Fractal {
 						{"line", line}, {"column", offset - lines.starts[line - 1] + 1}, {"offset", offset}};
 				};
 				j["range"] = { {"start", at(start)}, {"end", at(end)} };
+			}
+
+			// The documentation of the definition at `pos`: the `///` lines right
+			// above its line (one space after `///` dropped), or "".
+			std::string docAbove(const Position& pos) {
+				Lines& lines = linesOf(pos.sourceFilePath);
+				const std::string& text = source(pos.sourceFilePath);
+				size_t offset = std::min<size_t>(pos.startIndex, lines.size);
+				size_t line = (size_t)(std::upper_bound(lines.starts.begin(), lines.starts.end(), offset) - lines.starts.begin()); // 1-based
+				std::vector<std::string> doc;
+				for (size_t l = line - 1; l >= 1; l--) {
+					size_t begin = lines.starts[l - 1];
+					size_t end = l < lines.starts.size() ? lines.starts[l] : text.size();
+					std::string content = text.substr(begin, end - begin);
+					while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) content.pop_back();
+					size_t first = content.find_first_not_of(" \t");
+					if (first == std::string::npos || content.compare(first, 3, "///") != 0) break;
+					std::string part = content.substr(first + 3);
+					if (!part.empty() && part[0] == ' ') part.erase(0, 1);
+					doc.push_back(part);
+				}
+				std::string out;
+				for (auto it = doc.rbegin(); it != doc.rend(); ++it) {
+					if (it != doc.rbegin()) out += "\n";
+					out += *it;
+				}
+				return out;
 			}
 
 		private:
@@ -340,6 +380,8 @@ namespace Fractal {
 				if (!d.type.empty()) j["type"] = d.type;
 				if (!d.signature.empty()) j["signature"] = d.signature;
 				if (!d.container.empty()) j["container"] = d.container;
+				if (!d.inherits.empty()) j["inherits"] = d.inherits;
+				if (d.overrides >= 0) j["overrides"] = d.overrides;
 				if (d.isPrivate) j["private"] = true;
 				if (d.external) j["external"] = true;
 				if (d.isConst) j["const"] = true;
@@ -348,6 +390,11 @@ namespace Fractal {
 					j["range"] = nullptr;
 				} else {
 					writer.addRange(j, d.position);
+					// Parameters share their function's line: its comment isn't theirs.
+					if (d.kind != "parameter" && d.kind != "file") {
+						std::string doc = writer.docAbove(d.position);
+						if (!doc.empty()) j["doc"] = doc;
+					}
 				}
 				if (d.hasLayout) {
 					nlohmann::ordered_json fields = nlohmann::ordered_json::array();
@@ -415,6 +462,41 @@ namespace Fractal {
 		root["output"] = output.empty() ? nlohmann::ordered_json(nullptr) : nlohmann::ordered_json(output.string());
 		root["diagnostics"] = diagnostics;
 		if (m_symbols) root["symbols"] = symbolsJson(writer, *m_symbols);
+		if (m_hasTests) {
+			nlohmann::ordered_json tests = nlohmann::ordered_json::array();
+			for (const TestCase& test : m_tests) {
+				nlohmann::ordered_json j;
+				j["name"] = test.name;
+				writer.addRange(j, test.position);
+				j["status"] = test.status == TestCase::Status::Passed ? "passed"
+				            : test.status == TestCase::Status::Failed ? "failed" : "notRun";
+				if (test.status != TestCase::Status::NotRun) {
+					j["exitCode"] = test.exitCode;
+					j["milliseconds"] = test.milliseconds;
+					j["output"] = test.output;
+				}
+				tests.push_back(j);
+			}
+			root["tests"] = tests;
+		}
+		if (m_hasExamples) {
+			nlohmann::ordered_json examples = nlohmann::ordered_json::array();
+			for (const ExampleCase& example : m_examples) {
+				nlohmann::ordered_json j;
+				j["text"] = example.text;
+				writer.addRange(j, example.position);
+				j["status"] = example.status == TestCase::Status::Passed ? "passed"
+				            : example.status == TestCase::Status::Failed ? "failed" : "notRun";
+				if (!example.got.empty() || !example.expected.empty()) {
+					j["got"] = example.got;
+					j["expected"] = example.expected;
+				}
+				if (!example.output.empty()) j["output"] = example.output;
+				if (example.exitCode) j["exitCode"] = example.exitCode;
+				examples.push_back(j);
+			}
+			root["examples"] = examples;
+		}
 		// Invalid UTF-8 (e.g. in a quoted source token) must not throw.
 		return root.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace) + "\n";
 	}

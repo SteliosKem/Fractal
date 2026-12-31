@@ -30,7 +30,7 @@ struct StdBuild {
 };
 
 bool tools() {
-    return std::system("which nasm > /dev/null 2>&1") == 0 && std::system("which gcc > /dev/null 2>&1") == 0;
+    return tf::toolOnPath("nasm") && tf::toolOnPath("gcc");
 }
 
 // Builds `source` as a single file with the standard library (unless
@@ -67,13 +67,17 @@ StdBuild buildWithStd(const std::string &name, const std::string &source, bool u
 int run(const fs::path &binary, const std::string &input, std::string &output) {
     fs::path in = binary.string() + ".in", out = binary.string() + ".out";
     Fractal::writeFile(input, in);
-    int raw = std::system(("\"" + binary.string() + "\" < \"" + in.string() + "\" > \"" + out.string()
-                           + "\" 2>/dev/null").c_str());
+    int raw = tf::shell("\"" + binary.string() + "\" < \"" + in.string() + "\" > \"" + out.string()
+                        + "\" 2>" + tf::NOWHERE);
     std::ifstream file(out);
     std::stringstream text;
     text << file.rdbuf();
     output = text.str();
+#ifdef _WIN32
+    return raw;
+#else
     return (raw & 0x7f) != 0 ? -1 : (raw >> 8) & 0xff;
+#endif
 }
 
 std::string firstMessage(const json &doc) {
@@ -143,7 +147,7 @@ return 0;
 
 TEST_CASE("std: generic containers, strings, math, arrays and files") {
     if (!tools()) return;
-    const char *source = R"FRC(<define>
+    std::string source = R"FRC(<define>
 class Point { public x: i64 = 0; public y: i64 = 0; }
 enum Color { Red, Green, Blue }
 fn half(n: i64): Result<i64, str> {
@@ -281,6 +285,9 @@ let n = readInt();
 printf("readInt %lld %d\n", unwrap(n), isNone(readInt()));
 return 0;
 )FRC";
+    // A folder that exists on every system.
+    const std::string probe = "/tmp/";
+    source.replace(source.find(probe), probe.size(), fs::temp_directory_path().generic_string() + "/");
     auto build = buildWithStd("modules", source);
     REQUIRE(build.ok);
     std::string output;

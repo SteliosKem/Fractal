@@ -72,8 +72,16 @@ const json *variable(const json &f, const std::string &name) {
     return nullptr;
 }
 
+bool onPath(const std::string &tool) {
+#if defined(_WIN32) || defined(_WIN64)
+    return std::system(("where " + tool + " > nul 2>&1").c_str()) == 0;
+#else
+    return std::system(("which " + tool + " > /dev/null 2>&1").c_str()) == 0;
+#endif
+}
+
 bool toolsAvailable() {
-    return std::system("which nasm > /dev/null 2>&1") == 0 && std::system("which gcc > /dev/null 2>&1") == 0;
+    return onPath("nasm") && onPath("gcc");
 }
 
 } // namespace
@@ -103,6 +111,28 @@ TEST_CASE("debug: -g writes a DWARF line table with the absolute source path") {
         CHECK(lines.find("name: \"prog.frc\"") != std::string::npos);
         CHECK(lines.find("dir_index: 1") != std::string::npos);
     }
+#elif defined(_WIN32) || defined(_WIN64)
+    // NASM's win64 output has only CodeView: the DWARF is GNU assembler
+    // source (prog.debug.s) naming exported row labels, linked by gcc; and
+    // .pdata / .xdata, without which debuggers can't unwind our frames.
+    CHECK(b.assembly.find("%line") == std::string::npos);
+    CHECK(b.assembly.find("global ..@fractal_line_1\n..@fractal_line_1:") != std::string::npos);
+    CHECK(b.assembly.find("section .pdata") != std::string::npos);
+    CHECK(b.assembly.find("dd sum wrt ..imagebase") != std::string::npos);
+    std::string dwarf = Fractal::readFile(b.dir / "out" / "prog.debug.s");
+    CHECK(dwarf.find(".section .debug_line") != std::string::npos);
+    CHECK(dwarf.find(".secrel32 .Lfractal_abbrev") != std::string::npos);
+    CHECK(dwarf.find(".asciz \"prog.frc\"") != std::string::npos);
+    CHECK(dwarf.find(".asciz \"sum\"") != std::string::npos); // a subprogram
+    // gdb (MinGW's) finds line 6 of prog.frc in the executable.
+    if (onPath("gdb")) {
+        std::string dump = (b.dir / "lines.txt").string();
+        std::system(("gdb -q -batch -ex \"info line prog.frc:6\" \"" + (b.dir / "out" / "prog.exe").string()
+                     + "\" > \"" + dump + "\" 2>&1").c_str());
+        std::string lines = Fractal::readFile(dump);
+        CHECK(lines.find("Line 6 of \"") != std::string::npos);
+        CHECK(lines.find("starts at address") != std::string::npos);
+    }
 #else
     std::string path = fs::absolute(b.dir / "prog.frc").lexically_normal().string();
     CHECK(b.assembly.find("%line 6+0 " + path + "\n") != std::string::npos);
@@ -111,6 +141,9 @@ TEST_CASE("debug: -g writes a DWARF line table with the absolute source path") {
     REQUIRE(plain.ok);
     CHECK(plain.assembly.find("%line") == std::string::npos);
     CHECK(plain.assembly.find("__DWARF") == std::string::npos);
+    CHECK(plain.assembly.find("..@fractal_line") == std::string::npos);
+    CHECK(plain.assembly.find(".pdata") == std::string::npos);
+    CHECK(!fs::exists(plain.dir / "out" / "prog.debug.s"));
     CHECK(!fs::exists(plain.dir / "out" / "prog.debug.json"));
 }
 

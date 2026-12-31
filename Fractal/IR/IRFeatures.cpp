@@ -121,7 +121,7 @@ Value IRBuilder::call(const std::string& function, std::vector<Value> args, Size
 void IRBuilder::visit(ForStatement& node) { visitStatement(node.lowered.get()); }
 
 void IRBuilder::visit(DeferStatement& node) {
-    if (!m_destroyScopes.empty()) m_destroyScopes.back().push_back({{}, "", node.body.get()});
+    if (!m_destroyScopes.empty()) m_destroyScopes.back().push_back({{}, {}, node.body.get()});
 }
 
 void IRBuilder::visit(ContractStatement& node) {

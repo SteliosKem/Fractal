@@ -86,7 +86,8 @@ namespace Fractal {
 				// Spaces, tabs and carriage returns are just skipped
 			case ' ':
 			case '\t':
-			case '\r': // Windows line ends: "\r\n"
+			// The \r of a Windows (CRLF) line ending; the \n after it ends the line.
+			case '\r':
 				advance();
 				break;
 				// In case of a newline, increase the current line index
@@ -134,6 +135,8 @@ namespace Fractal {
 	}
 
 	Token Lexer::lex() {
+		// The byte-order mark some Windows editors start a UTF-8 file with.
+		if (m_currentSourceIndex == 0 && m_sourceCode.compare(0, 3, "\xEF\xBB\xBF") == 0) advance(3);
 		// Skip over any whitespace
 		handleWhitespace();
 
@@ -216,9 +219,24 @@ namespace Fractal {
 
 		// If this part of the code is reached, then the current character does not match any known one, so an adequate error is reported.
 
-		m_errorHandler->reportError({ "Unknown character '" + std::string(1, currentCharacter()) + "'", position });
+		// A character outside ASCII is several bytes: report (and skip) all of it.
+		const unsigned char lead = (unsigned char)currentCharacter();
+		const uint32_t expected = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+		std::string character(1, currentCharacter());
+		while (character.size() < expected && ((unsigned char)peek((uint32_t)character.size()) & 0xC0) == 0x80)
+			character += peek((uint32_t)character.size());
+		if (lead >= 0x80 && (lead < 0xC0 || character.size() < expected)) {
+			// Not UTF-8: show the byte.
+			static const char* const digits = "0123456789ABCDEF";
+			character = std::string("\\x") + digits[lead >> 4] + digits[lead & 15];
+			m_errorHandler->reportError({ "Unknown character '" + character + "' (the file isn't UTF-8 text)", position });
+			advance();
+			return Token{ SPECIAL_ERROR, "", position };
+		}
+		position.endIndex = position.startIndex + (int)character.size() - 1;
+		m_errorHandler->reportError({ "Unknown character '" + character + "'", position });
 		// Skip it and keep lexing, so every bad character is reported at once.
-		advance();
+		advance((uint32_t)character.size());
 		return Token{ SPECIAL_ERROR, "", position };
 	}
 
@@ -405,7 +423,7 @@ namespace Fractal {
 					if (currentCharacter() != '}') return unterminated();
 					break;
 				}
-				if (v == ':') { // `::`
+				if (v == ':' && peek() == ':') { // `::`
 					m_tokens.push_back(lex());
 					m_tokens.push_back(lex());
 					continue;
@@ -458,6 +476,10 @@ namespace Fractal {
 			return false;
 		}
 
+		return analyzeText(readFile(filepath), filepath);
+	}
+
+	bool Lexer::analyzeText(const std::string& source, const std::filesystem::path& filepath) {
 		// Reset every piece of per-file state so the lexer can be reused safely.
 		m_currentSourceIndex = -1;
 		m_currentCharacter = '\0';
@@ -466,7 +488,7 @@ namespace Fractal {
 		m_currentPosition.line = 1;
 		m_currentPosition.sourceFilePath = filepath;
 		m_filePath = filepath;
-		m_sourceCode = readFile(filepath);
+		m_sourceCode = source;
 		m_tokens.clear();
 
 		advance();

@@ -535,6 +535,11 @@ namespace Fractal {
 		// A call of a function value (a variable, field or element); null for
 		// a call of a named function.
 		ExpressionPtr callee;
+		// A virtual method called through a pointer (set by the analyzer):
+		// the function is entry `virtualSlot` of the vtable whose address is
+		// at byte `vtableOffset` of the receiver (the `this` argument).
+		int virtualSlot{ -1 };
+		int64_t vtableOffset{ 0 };
 	};
 
 	//
@@ -866,6 +871,15 @@ namespace Fractal {
 		// The function of a lambda: takes the function value's record as a
 		// hidden last parameter, which holds these.
 		std::vector<Capture> captures;
+		// `test "name" { ... }`: a test, named `testName`. combineFiles names
+		// its function `__test_<n>`; only `Fractal test` runs (and keeps) it.
+		std::string testName{};
+		// `public virtual f()`: children may override it; calls through a
+		// pointer go through the object's vtable. `public override f()`:
+		// replaces the virtual method `overrides` ("Parent.f") inherits.
+		bool isVirtual{ false };
+		bool isOverride{ false };
+		std::string overrides{};
 	};
 
 	// `fn(x: i32): i32 { ... }` / `fn(x: i32) => x * 2` as an expression.
@@ -1010,12 +1024,16 @@ namespace Fractal {
 
 	class ClassDefinition : public Definition {
 	public:
-		ClassDefinition(const Token& nameToken, MemberList definitions)
-			: className{ nameToken.value }, nameToken{ nameToken }, definitions{ std::move(definitions) } {}
+		ClassDefinition(const Token& nameToken, MemberList definitions, TypePtr parentType = nullptr)
+			: className{ nameToken.value }, nameToken{ nameToken }, definitions{ std::move(definitions) },
+			  parentType{ std::move(parentType) } {}
 		STMT_ACCEPT()
 		std::string getName() const override { return className; }
 		void print(uint8_t indent = 0) const override {
-			std::cout << "=>  " << "Class '" << className << "': {\n";
+			(void)indent;
+			std::cout << "=>  " << "Class '" << className << "'";
+			if (parentType) std::cout << " inherits " << parentType->typeName();
+			std::cout << ": {\n";
 			for (auto& [definition, decoration] : definitions) {
 				std::cout << (decoration == ClassDecoration::Private ? "private " : "public ");
 				definition->print();
@@ -1026,8 +1044,14 @@ namespace Fractal {
 		std::string className;
 		Token nameToken;
 		MemberList definitions;
+		// `class Child inherits Parent`: the parent class as written (a
+		// UserDefinedType, possibly a generic instance like List<i32>), or null.
+		TypePtr parentType;
 		// Filled in by the SemanticAnalyzer; types of this class point here.
 		StructLayout layout;
+		// Set once its fields' initial values are checked (a child needs its
+		// parent's first, to copy them into its inherited fields).
+		bool initialsChecked{ false };
 	};
 
 	class DecoratedDefinition : public Definition {
@@ -1068,5 +1092,9 @@ namespace Fractal {
 		// A standard library file: definitions only (no top-level code), and
 		// its functions are left out of programs that don't use them.
 		bool isLibrary{ false };
+		// A package's file (a library from the project's packages).
+		bool isPackage{ false };
+		// After combineFiles: every `test` of the program, in source order.
+		std::vector<TestCase> tests{};
 	};
 }

@@ -1037,7 +1037,8 @@ namespace Fractal {
             loads.push_back({operand(in.args[registerArgs[r]]), registers[r], in.args[registerArgs[r]].size});
         for (const auto& [index, number] : xmmArgs)
             loads.push_back({operand(in.args[index]), (Register)((int)Register::XMM0 + number), in.args[index].size});
-        // A function value: its code's address goes in rax.
+        // A call through an address (a function value, or a virtual method from
+        // its vtable): the address goes in rax.
         if (in.label.empty()) loads.push_back({operand(in.a), Register::AX, Size::QWord});
         emitParallelMoves(std::move(loads));
 
@@ -1050,7 +1051,8 @@ namespace Fractal {
         if (!windows && external)
             emit(move(intConst((int64_t)xmmArgs.size()), reg(Register::AX, Size::DWord)));
 
-        emit(call(in.label));
+        if (in.label.empty()) emit(text("call", {reg(Register::AX, Size::QWord)}));
+        else emit(call(in.label));
         if (in.noReturn) return;
 
         int64_t cleanup = alignPadding + 8 * (int64_t)stackArgs + shadowSpace;
