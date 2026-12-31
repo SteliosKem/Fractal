@@ -185,6 +185,7 @@ bool SemanticAnalyzer::arrangeArguments(ArgumentList& arguments, const Parameter
         if (target == count) return fail("'" + callee + "' has no parameter '" + argument->name + "'", argument->position);
         if (arranged[target])
             return fail("Argument '" + argument->name + "' of '" + callee + "' is given twice", argument->position);
+        if (SymbolIndex* symbols = index()) symbols->referToParameter(argument->position, parameter(target).nameToken.position);
         arranged[target] = std::move(argument);
     }
     for (size_t i = 0; i < count; i++) {

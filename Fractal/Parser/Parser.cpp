@@ -129,12 +129,19 @@ const Token& Parser::previous() const {
 // The source text of the tokens from `start` up to the current one, for
 // messages (`n > 0`).
 std::string Parser::textFrom(int32_t start) const {
+    // Spaces, line breaks and comments between tokens become one space.
     std::string text;
     for (int32_t i = start; i < m_currentIndex; i++) {
         const Token& token = m_tokenList[i];
         if (i > start && token.position.startIndex > m_tokenList[i - 1].position.endIndex) text += ' ';
-        text += token.type == STRING_LITERAL ? "\"" + token.value + "\""
-              : token.type == CHARACTER_LITERAL ? "'" + token.value + "'" : token.value;
+        text += token.written.empty() ? token.value : token.written;
+        if (token.type != INTERPOLATION_START) continue;
+        // The whole string is written: go to its end.
+        for (int depth = 1; depth > 0 && i + 1 < m_currentIndex;) {
+            const TokenType type = m_tokenList[++i].type;
+            if (type == INTERPOLATION_START) depth++;
+            else if (type == INTERPOLATION_END) depth--;
+        }
     }
     return text;
 }

@@ -2842,3 +2842,14 @@ codes and the language server.
   (E0052). The language server and the VS Code grammar know the new keywords.
 
 **Tests: 455 and 445 → 493.** Not run on Windows.
+
+## After the merge, for editors
+
+- **Named arguments** (`box(4, height: 2)`) are references to the parameter in
+  `--symbols` and the language server, so renaming it changes the calls too.
+- **An example's text** in the report is what the source says. Before, strings
+  lost their escapes, `$"..."` came out garbled and `0xFF` became `255`, so an
+  editor couldn't run that example with `--filter ... --exact`.
+- **Keyword and error explanations** no longer pass a number to `print`.
+
+**Tests: 493 → 495.**

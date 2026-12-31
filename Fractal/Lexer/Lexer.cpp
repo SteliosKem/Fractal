@@ -495,7 +495,19 @@ namespace Fractal {
 
 		// Lex until End of File
 		while (currentCharacter() != '\0')
-			m_tokens.push_back(lex());
+		{
+			const size_t first = m_tokens.size();
+			Token token = lex();
+			const Position& at = token.position;
+			// An interpolated string's first token is in the list already.
+			if (token.type == INTERPOLATION_END && first < m_tokens.size()) {
+				const uint32_t start = m_tokens[first].position.startIndex;
+				m_tokens[first].written = m_sourceCode.substr(start, at.endIndex - start);
+			} else if (token.type == STRING_LITERAL || token.type == CHARACTER_LITERAL
+			           || token.type == TYPE_INTEGER || token.type == TYPE_FLOAT)
+				token.written = m_sourceCode.substr(at.startIndex, at.endIndex - at.startIndex);
+			m_tokens.push_back(std::move(token));
+		}
 
 		// Always terminate the stream with an EOF token so downstream
 		// passes (Parser::parse) have a sentinel to stop on. Skip if lex()

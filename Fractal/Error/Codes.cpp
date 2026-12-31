@@ -222,9 +222,9 @@ function early, use `return`.
 R"(A `for` goes over a range of integers, an array, a slice, a string or an
 object with `size()` and `operator []`. A range needs an end and has one variable.
 
-    for i in 0..10 => print(i);          // 0 to 9; 0..=10 includes 10
-    for i, value in values => print(i);  // the index, then the element
-    for x in 3.5 => ;                    // Cannot loop over a value of type 'f64')" },
+    for i in 0..10 => sum += i;             // 0 to 9; 0..=10 includes 10
+    for i, value in values => sum += value; // the index, then the element
+    for x in 3.5 => ;                       // Cannot loop over a value of type 'f64')" },
 			{ "E0033", "defer",
 R"(A `defer` runs its code when the block it's in ends, however it ends. It has
 to be directly inside a block, and can't leave the function itself.
@@ -385,7 +385,7 @@ Enums with such variants can't be compared with == (match on them instead).
     enum Shape { Circle(f64), Empty }
     let s = Shape.Circle(2.0);
     match s {
-        Circle => print(s.extract(Circle)),
+        Circle(r) => println($"{r}");
         Empty => ;
     })" },
 			{ "E0072", "match",

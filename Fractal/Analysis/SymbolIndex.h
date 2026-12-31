@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Error/Position.h"
@@ -82,18 +83,38 @@ namespace Fractal {
             if (id < 0 || position.sourceFilePath.empty()) return;
             m_references.push_back({ position, id });
         }
+        // Refers to the parameter defined at `parameter`, which may not have
+        // been recorded yet (it is once its function's body is checked).
+        void referToParameter(const Position& position, const Position& parameter) {
+            if (position.sourceFilePath.empty()) return;
+            m_named.push_back({ position, parameter });
+        }
         void typeAt(const Position& position, const std::string& type) {
             if (type.empty() || position.sourceFilePath.empty()) return;
             m_types.push_back({ position, type });
         }
 
         const std::vector<SymbolDefinition>& definitions() const { return m_definitions; }
-        const std::vector<SymbolReference>& references() const { return m_references; }
+        std::vector<SymbolReference> references() const {
+            std::vector<SymbolReference> all = m_references;
+            for (const auto& [at, parameter] : m_named)
+                for (int id = 0; id < (int)m_definitions.size(); id++) {
+                    const SymbolDefinition& d = m_definitions[id];
+                    if (d.kind != "parameter" || d.position.startIndex != parameter.startIndex
+                        || d.position.sourceFilePath != parameter.sourceFilePath) continue;
+                    Position name = at; // only the name, not the value after it
+                    name.endIndex = name.startIndex + (uint32_t)d.name.size();
+                    all.push_back({ name, id });
+                    break;
+                }
+            return all;
+        }
         const std::vector<ExpressionTypeEntry>& types() const { return m_types; }
 
     private:
         std::vector<SymbolDefinition> m_definitions;
         std::vector<SymbolReference> m_references;
+        std::vector<std::pair<Position, Position>> m_named; // `name:` in a call, the parameter
         std::vector<ExpressionTypeEntry> m_types;
         std::unordered_map<std::string, int> m_keys;
     };

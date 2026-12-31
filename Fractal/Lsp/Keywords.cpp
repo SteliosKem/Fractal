@@ -45,7 +45,7 @@ count += 1;)"}},
         R"(const LIMIT: i32 = 100;)"}},
     {"fn", {"Function",
         "Defines a function: code with a name that can be called with arguments.",
-        "The type after the parameters is what it returns; without one it returns nothing. With one, every path must return a value. Functions can be used before they are defined. Methods in a class are written without fn.",
+        "The type after the parameters is what it returns; without one it returns nothing. With one, every path must return a value. Functions can be used before they are defined. Arguments can be given by name, and parameters can have defaults. Without a name, fn(x) => x * 2 is a function value. Methods in a class are written without fn.",
         R"(fn add(a: i32, b: i32): i32 {
     return a + b;
 })"}},
@@ -152,15 +152,15 @@ loop {
     if i == 10 => break;
 })"}},
     {"break", {"Leave the loop",
-        "Ends the innermost while or loop; the code after it runs next.",
+        "Ends the innermost while, for or loop; the code after it runs next.",
         "Objects made inside the loop are destroyed on the way out. In a match arm it still ends the loop around the match: arms never need a break.",
         R"(loop {
     n += 1;
     if n > 100 => break;
 })"}},
     {"continue", {"Next round",
-        "Skips the rest of this round of the innermost while or loop.",
-        "A while checks its condition again, and a loop starts over. Update a counter before continue, or the loop may never end.",
+        "Skips the rest of this round of the innermost while, for or loop.",
+        "A while checks its condition again, a for takes its next value, and a loop starts over. In a while, update the counter before continue, or the loop may never end.",
         R"(let i = 0;
 while i < 10 => {
     i += 1;
@@ -169,7 +169,7 @@ while i < 10 => {
 })"}},
     {"match", {"Choice by value",
         "Compares a value with several constants and runs the arm that is equal.",
-        "Works on integers, bools and enums. Only one arm runs, and else runs when none is equal. An arm can list several values, and name an enum's values alone (Red =>). You get a warning when an enum's value is left out.",
+        "Works on integers, bools and enums. Only one arm runs, and else runs when none is equal. An arm can list several values, and name an enum's values alone (Red =>). Text(t) => names the data a value carries. You get a warning when an enum's value is left out.",
         R"(match n {
     0 => n = 1;
     1, 2 => n = 10;
@@ -257,12 +257,12 @@ let first: u8 = text[0];)"}},
     {"for", {"Loop",
         "Repeats its body for each number in a range or each element of something.",
         "0..n stops before n, and 0..=n includes it. Over an array, a slice, a string or an object with size() and operator [], a name before the variable is the index. The variable is a copy, and can't be assigned to.",
-        R"(for i in 0..10 => print(i);
+        R"(for i in 0..10 => println($"{i}");
 for i, name in names => println($"{i}: {name}");)"}},
     {"in", {"Loop",
         "Comes between a for loop's variable and what it goes over.",
         "It's a keyword only there, so it can still be used as a name.",
-        R"(for i in 0..10 => print(i);)"}},
+        R"(for i in 0..10 => println($"{i}");)"}},
     {"defer", {"Run at the end",
         "Runs its code when the block it's in ends, however it ends.",
         "Several run in reverse order, along with the destroy() of the block's objects. It must be directly inside a block, and can't contain return. A program that ends early, as with exit or a failed check, doesn't run it.",

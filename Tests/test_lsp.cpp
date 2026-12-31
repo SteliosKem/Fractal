@@ -276,3 +276,25 @@ TEST_CASE("lsp: renaming a method covers its overrides and every instance of a g
     for (const json &s : symbols["result"]) red = red || (s["name"] == "Red" && s["kind"] == 22);
     CHECK(red);
 }
+
+TEST_CASE("lsp: renaming a parameter changes the calls that name it") {
+    const fs::path file = fs::temp_directory_path() / "fractal_lsp_named.frc";
+    const std::string source = "<define>\nfn box(w: i32, height: i32 = 1 where height > 0): i32 { return w * height; }\n<!define>\n"
+                               "let height = box(2, height: 3);\nlet b = box(w: height);\n";
+    Fractal::writeFile(source, file);
+    const std::string uri = Fractal::Lsp::pathToUri(file);
+    Client client;
+    client.request("initialize", {{"capabilities", json::object()}});
+    client.notify("textDocument/didOpen", {{"textDocument", {{"uri", uri}, {"languageId", "fractal"}, {"version", 1}, {"text", source}}}});
+    REQUIRE(client.diagnosticsFor(uri).empty());
+    json params = at(uri, 1, 16);
+    params["newName"] = "tall";
+    std::vector<std::pair<int, int>> places;
+    const json reply = client.request("textDocument/rename", params);
+    for (const json &e : reply["result"]["changes"][uri]) {
+        places.emplace_back(e["range"]["start"]["line"], e["range"]["start"]["character"]);
+        CHECK_EQ(e["range"]["end"]["character"].get<int>() - places.back().second, 6);
+    }
+    std::sort(places.begin(), places.end());
+    CHECK(places == (std::vector<std::pair<int, int>>{{1, 15}, {1, 37}, {1, 67}, {3, 20}}));
+}

@@ -270,6 +270,18 @@ TEST_CASE("features: Fractal test runs the examples") {
     CHECK_EQ(examples[3]["status"].get<std::string>(), "passed");
 }
 
+TEST_CASE("features: an example is reported as it's written") {
+    // Editors run one example by its text, so nothing in it may change.
+    fs::path file = folder("written") / "written.frc";
+    Fractal::writeFile(program("fn same(a: str, b: str): bool { return a[0] == b[0]; }\n"
+                               "example same(\"a\\n\\\"b\", $\"x{1 + 2}\\t{{y}}\") // why\n  or   0xFF == 1_0 ;\n", ""), file);
+    Fractal::BuildOptions o = options();
+    o.checkOnly = true;
+    const json doc = json::parse(capture([&] { Fractal::testFile(file, o); }));
+    REQUIRE_EQ(doc["examples"].size(), (size_t)1);
+    CHECK_EQ(doc["examples"][0]["text"].get<std::string>(), "same(\"a\\n\\\"b\", $\"x{1 + 2}\\t{{y}}\") or 0xFF == 1_0");
+}
+
 TEST_CASE("features: Fractal test runs tests and examples together") {
     if (!tools()) return;
     fs::path file = folder("both") / "both.frc";

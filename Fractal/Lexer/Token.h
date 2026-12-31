@@ -155,6 +155,10 @@ struct Token {
   std::string value{""};
 
   Position position{};
+
+  // As written in the source, for literals (`0xFF`, "a\n") whose value reads
+  // differently. An INTERPOLATION_START has its whole string.
+  std::string written{};
 };
 
 const std::unordered_map<std::string, TokenType> KEYWORD_MAP = {
